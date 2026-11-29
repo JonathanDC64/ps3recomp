@@ -1,18 +1,23 @@
 /*
- * ffmpeg_smoke.c -- the Windows check of ffmpeg-archive.yml. Built with clang-cl against the package's headers,
- * together with libs/codec/ffmpeg_runtime.c, and run with the package's DLLs beside it, where a game build puts
- * them. ps3_ffmpeg_get() must load them (the majors the headers name), and the MPEG-2 decoder and parser that
- * cellSail's movies use must open. Then the open formats a port's own sound and movies use: each decoder and parser
- * through the same functions, and libavformat's readers and libswresample from their DLLs (the majors the headers
- * name), opened here by name as a port would.
+ * ffmpeg_smoke.c -- the check of an FFmpeg package. Built against the package's headers, together with
+ * libs/codec/ffmpeg_runtime.c, and run with the package's libraries where a game build puts them. ps3_ffmpeg_get()
+ * must load them (the majors the headers name), and the MPEG-2 decoder and parser that cellSail's movies use must
+ * open.
+ *
+ * On Windows (ffmpeg-archive.yml: clang-cl, the DLLs beside it), then the open formats a port's own sound and movies
+ * use: each decoder and parser through the same functions, and libavformat's readers and libswresample from their
+ * DLLs (the majors the headers name), opened here by name as a port would. Elsewhere (a port's Mac package, whose
+ * FFmpeg has the MPEG-2 decoder only) the MPEG-2 check alone.
  */
 
 #include <stdio.h>
 
+#ifdef _WIN32
 #include <windows.h>
 
 #include <libavformat/version_major.h>
 #include <libswresample/version_major.h>
+#endif
 
 #include "ffmpeg_runtime.h"
 
@@ -22,6 +27,7 @@ static int fail(const char* what)
     return 1;
 }
 
+#ifdef _WIN32
 #define SMOKE_STR2(x) #x
 #define SMOKE_STR(x) SMOKE_STR2(x)
 
@@ -87,6 +93,7 @@ static int open_formats(const PS3FFmpeg* ff)
     printf("  resampler\n");
     return 0;
 }
+#endif /* _WIN32 */
 
 int main(void)
 {
@@ -113,8 +120,10 @@ int main(void)
     ff->avcodec_free_context(&ctx);
     printf("PASS: the MPEG-2 decoder and parser open\n");
 
+#ifdef _WIN32
     printf("The open formats:\n");
     if (open_formats(ff)) return 1;
     printf("PASS: the open formats' decoders, parsers, readers and resampler\n");
+#endif
     return 0;
 }

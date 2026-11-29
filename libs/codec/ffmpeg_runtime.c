@@ -202,10 +202,12 @@ static int fx_load(void)
     FX_RESOLVE(format, av_find_best_stream);
     FX_RESOLVE(format, av_read_frame);
     FX_RESOLVE(format, avformat_close_input);
+    FX_RESOLVE(format, av_guess_frame_rate);
     FX_RESOLVE(s_codec_lib, avcodec_parameters_to_context);
     FX_RESOLVE(s_codec_lib, av_packet_unref);
     FX_RESOLVE(s_util_lib, av_channel_layout_default);
     FX_RESOLVE(s_util_lib, av_channel_layout_copy);
+    FX_RESOLVE(s_util_lib, av_channel_layout_compare);
     FX_RESOLVE(s_util_lib, av_channel_layout_uninit);
     FX_RESOLVE(swr, swresample_version);
     FX_RESOLVE(swr, swr_alloc_set_opts2);
@@ -253,11 +255,31 @@ const PS3FFmpegFormats* ps3_ffmpeg_formats(void)
 #endif
     return s_fx_state > 0 ? &s_fx : NULL;
 }
+
+int ps3_ffmpeg_own_decoder(const AVCodec* codec)
+{
+    if (codec && codec == s_ff.avcodec_find_decoder(codec->id)) return 1;
+    static int said;   /* (a log line only: a race costs a line) */
+    if (!said) {
+        said = 1;
+        printf("[ffmpeg] libavformat gave a decoder (%s) that isn't the loaded libavcodec's: it loaded a libavcodec "
+               "of its own, so files in open formats aren't read\n", codec && codec->name ? codec->name : "none");
+    }
+    return 0;
+}
 #endif /* PS3RECOMP_FFMPEG_FORMATS */
+
+int ps3_ffmpeg_readers(void)
+{
+#ifdef PS3RECOMP_FFMPEG_FORMATS
+    return ps3_ffmpeg_formats() != NULL;
+#else
+    return 0;
+#endif
+}
 
 #else
 
-/* ISO C forbids an empty translation unit. */
-typedef int ps3_ffmpeg_runtime_disabled;
+int ps3_ffmpeg_readers(void) { return 0; }
 
 #endif /* PS3RECOMP_FFMPEG_RUNTIME */

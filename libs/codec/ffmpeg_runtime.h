@@ -21,9 +21,13 @@
  *
  * Files in open formats (ps3_ffmpeg_formats: libavformat's readers and
  * libswresample) are a second, optional table: built when the headers have
- * libavformat and libswresample, used when their libraries are found beside
+ * libavformat and libswresample of FFmpeg 5.1 or later (AVChannelLayout,
+ * swr_alloc_set_opts2), libavformat's from the same release as libavcodec's
+ * (the same major), and used when their libraries are found beside
  * libavcodec's. Without them the codec modules work as before, and only what
- * reads such files (a stand-in track's file, atrac_host.c) goes without.
+ * reads such files (a stand-in track's file, atrac_host.c; a movie in an open
+ * format, sail_movie.cpp) goes without. ps3_ffmpeg_readers says which, in
+ * every build.
  *
  * Run-time switches:
  *   PS3RECOMP_FFMPEG=0             never load FFmpeg (callback-only behaviour)
@@ -40,13 +44,23 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+#include <libavutil/version.h>
 
+/* The readers' headers, when they are there and new enough: FFmpeg 5.1 (libavutil 57.24, libswresample 4.5) or later,
+ * and libavformat's major libavcodec's (one release: a libavformat of another would load its own libavcodec). Older
+ * or mixed headers build without them, as headers without libavformat do. */
 #if defined(__has_include)
-#if __has_include(<libavformat/avformat.h>) && __has_include(<libswresample/swresample.h>)
+#if __has_include(<libavformat/avformat.h>) && __has_include(<libswresample/swresample.h>) && \
+    LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
+#include <libavformat/version.h>
+#include <libswresample/version.h>
+#if LIBAVFORMAT_VERSION_MAJOR == LIBAVCODEC_VERSION_MAJOR && \
+    LIBSWRESAMPLE_VERSION_INT >= AV_VERSION_INT(4, 5, 100)
 #define PS3RECOMP_FFMPEG_FORMATS 1
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libswresample/swresample.h>
+#endif
 #endif
 #endif
 
@@ -95,10 +109,12 @@ typedef struct PS3FFmpegFormats {
                                 const AVCodec** decoder, int flags);
     int  (*av_read_frame)(AVFormatContext* s, AVPacket* pkt);
     void (*avformat_close_input)(AVFormatContext** s);
+    AVRational (*av_guess_frame_rate)(AVFormatContext* ctx, AVStream* stream, AVFrame* frame);
     int  (*avcodec_parameters_to_context)(AVCodecContext* codec, const AVCodecParameters* par);
     void (*av_packet_unref)(AVPacket* pkt);
     void (*av_channel_layout_default)(AVChannelLayout* ch_layout, int nb_channels);
     int  (*av_channel_layout_copy)(AVChannelLayout* dst, const AVChannelLayout* src);
+    int  (*av_channel_layout_compare)(const AVChannelLayout* chl, const AVChannelLayout* chl1);
     void (*av_channel_layout_uninit)(AVChannelLayout* ch_layout);
     unsigned (*swresample_version)(void);
     int  (*swr_alloc_set_opts2)(SwrContext** ps, const AVChannelLayout* out_layout, enum AVSampleFormat out_fmt,
@@ -114,6 +130,11 @@ typedef struct PS3FFmpegFormats {
  * libraries). NULL when FFmpeg isn't loaded or the two libraries aren't
  * found; the outcome is printed once and then cached. */
 const PS3FFmpegFormats* ps3_ffmpeg_formats(void);
+
+/* 1 when `codec`, the decoder av_find_best_stream gave for a file, is our libavcodec's own for its ID. A libavformat
+ * that loaded another libavcodec would hand that library's decoders to ours: then 0 (said once), and the file isn't
+ * read. */
+int ps3_ffmpeg_own_decoder(const AVCodec* codec);
 #endif
 
 #ifdef __cplusplus
@@ -121,5 +142,19 @@ const PS3FFmpegFormats* ps3_ffmpeg_formats(void);
 #endif
 
 #endif /* PS3RECOMP_FFMPEG_RUNTIME */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 1 when this runtime reads sound and movie files in open formats (FLAC, Ogg, Opus, WebM: ps3_ffmpeg_formats), 0
+ * when it doesn't (built without the readers, PS3RECOMP_FFMPEG=0, or their libraries not found). In every build, for a
+ * port that makes a title's files name such a file (a mod's music) and must know first whether it will play. Loads
+ * FFmpeg on the first call, as a codec module's first use would. */
+int ps3_ffmpeg_readers(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PS3RECOMP_FFMPEG_RUNTIME_H */
