@@ -2,9 +2,11 @@
  * ps3recomp -- patch files (runtime/patch/ppu_patch.cpp)
  *
  * A small ELF: a code segment at 0x10000 (its first 0x800 bytes an executable section, the rest read-only data) and
- * a data segment at 0x20000 (0x100 bytes from the file, 0x200 in memory). Patch files for it check: the key, each
- * write type, the all-or-nothing rule, code and out-of-program writes left out, loads of anchors with an offset,
- * configurable values, a title ID before the key, the title's guard, and text that isn't a patch file.
+ * a data segment at 0x20000 (0x100 bytes from the file, 0x200 in memory). A second one has an SPU program in the
+ * read-only data. Patch files for them check: the key, each write type and RPCS3's names for them, the all-or-nothing
+ * rule, code, SPU and out-of-program writes left out, loads of anchors with an offset (and in each other), configurable
+ * values, the title ID before the key, the "Games" and "Group" rules, numbers and escapes as yaml-cpp reads them,
+ * values over several lines, the title's guard, two files in order, and text that isn't a patch file.
  *
  *   test_ppu_patch            the checks
  *   test_ppu_patch <out.elf>  writes the ELF (to check the key against another implementation)
@@ -14,6 +16,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <string>
@@ -32,7 +35,8 @@ void put64(std::vector<uint8_t>& b, size_t at, uint64_t v)
     put32(b, at + 4, (uint32_t)v);
 }
 
-std::vector<uint8_t> make_elf()
+/* with_spu: an SPU program's ELF image (0x100 bytes, by its program header) at 0x10C00, in the read-only data */
+std::vector<uint8_t> make_elf(bool with_spu)
 {
     const size_t ph = 64, sh = 64 + 2 * 56, code = 0x200, data = code + 0x1000;
     std::vector<uint8_t> e(data + 0x100, 0);
@@ -63,32 +67,49 @@ std::vector<uint8_t> make_elf()
     put64(e, sh + 64 + 32, 0x800);
     for (size_t i = 0; i < 0x1000; i += 4) put32(e, code + i, 0x60000000);   /* nop */
     for (size_t i = 0; i < 0x100; i++) e[data + i] = (uint8_t)i;
+    if (with_spu) {
+        const size_t s = code + 0xC00;
+        memset(&e[s], 0, 0x100);
+        memcpy(&e[s], "\x7F" "ELF", 4);
+        e[s + 4] = 1; e[s + 5] = 2; e[s + 6] = 1;   /* 32-bit, big-endian */
+        put16(e, s + 16, 2);
+        put16(e, s + 18, 23);                       /* EM_SPU */
+        put32(e, s + 28, 52);                       /* one program header, right after the ELF header */
+        put16(e, s + 42, 32);
+        put16(e, s + 44, 1);
+        put32(e, s + 52, 1);                        /* PT_LOAD: 0x80 bytes at 0x80 */
+        put32(e, s + 52 + 4, 0x80);
+        put32(e, s + 52 + 16, 0x80);
+        put32(e, s + 52 + 20, 0x80);
+    }
     return e;
 }
 
-std::vector<uint8_t> s_elf;
+std::vector<uint8_t> s_elf, s_spu_elf;
 std::vector<uint8_t> s_mem;
 std::string s_key;
 
 /* Fresh guest memory with the ELF's segments in it */
-void load()
+void load(const std::vector<uint8_t>& elf)
 {
     s_mem.assign(0x30000, 0xEE);
-    memcpy(&s_mem[0x10000], &s_elf[0x200], 0x1000);
-    memcpy(&s_mem[0x20000], &s_elf[0x1200], 0x100);
+    memcpy(&s_mem[0x10000], &elf[0x200], 0x1000);
+    memcpy(&s_mem[0x20000], &elf[0x1200], 0x100);
     memset(&s_mem[0x20100], 0, 0x100);
 }
 
-int run(const std::string& text)
+int run(const std::string& text, const std::vector<uint8_t>& elf = s_elf)
 {
-    load();
-    return ppu_patch_apply_text(text.data(), text.size(), "test.yml", s_elf.data(), s_elf.size(), s_mem.data());
+    load(elf);
+    return ppu_patch_apply_text(text.data(), text.size(), "test.yml", elf.data(), elf.size(), s_mem.data());
 }
 
-/* The text with the program's key in place of KEY */
-std::string with_key(std::string t)
+/* The text with the program's key in place of KEY, and the test game's "Games" (ABCD12345 01.00) in place of G */
+std::string with_key(std::string t, const std::string& key = s_key)
 {
-    for (size_t at; (at = t.find("KEY")) != std::string::npos;) t.replace(at, 3, s_key);
+    for (size_t at; (at = t.find("KEY")) != std::string::npos;) t.replace(at, 3, key);
+    for (size_t at; (at = t.find("    G\n")) != std::string::npos;)
+        t.replace(at, 6, "    Games:\n      \"Test\":\n        ABCD12345: [ 01.00 ]\n");
     return t;
 }
 
@@ -103,12 +124,30 @@ int guard(uint32_t addr, uint32_t size, char* why, size_t cap)
     return 0;
 }
 
+void write_file(const char* path, const std::string& text)
+{
+    FILE* f = fopen(path, "wb");
+    assert(f);
+    fwrite(text.data(), 1, text.size(), f);
+    fclose(f);
+}
+
+void set_env(const char* name, const char* value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
-    s_elf = make_elf();
+    s_elf = make_elf(false);
+    s_spu_elf = make_elf(true);
     if (argc > 1) {
         FILE* f = fopen(argv[1], "wb");
         assert(f);
@@ -123,6 +162,7 @@ int main(int argc, char** argv)
     /* (the same bytes through Python's hashlib, RPCS3's order: PPUModule.cpp ppu_load_exec) */
     assert(s_key == "PPU-20c67ffdf499d866f95b7e9a77035b941361fe47");
     assert(!ppu_patch_elf_key((const uint8_t*)"not an elf at all, not an elf at all, not an elf at all, not an elf!", 68, key));
+    ppu_patch_set_title("ABCD12345", "01.00");
 
     /* Each write type, comments, quoted names, a title's 'Games' block */
     int n = run(with_key(
@@ -147,7 +187,7 @@ int main(int argc, char** argv)
         "      - [ be64, 0x20028, 0x0102030405060708 ]\n"
         "      - [ lef64, 0x20030, 2.0 ]\n"
         "      - [ utf8, 0x20038, \"Hi\" ]\n"
-        "      - [ c_utf8, 0x2003A, 'Yo' ]\n"
+        "      - [ cutf8, 0x2003A, 'Yo' ]\n"
         "      - [ be32, 0x20180, 7 ]   # in the BSS\n"
         "      - [ be32, 0x10900, 0x3F800000 ]   # read-only data in the code segment\n"));
     assert(n == 1);
@@ -161,57 +201,76 @@ int main(int argc, char** argv)
     assert(rd32(0x20180) == 7 && rd32(0x10900) == 0x3F800000);
     printf("every write type: ok\n");
 
-    /* All or nothing: a code write leaves the patch out, data writes in it too */
+    /* All or nothing: a code write leaves the patch out, data writes in it too. The types that add code, RPCS3's
+     * debugger breakpoint, its C++ names for types (which it doesn't read), and entries it refuses are left out. */
     n = run(with_key(
         "Version: 1.2\n"
         "KEY:\n"
-        "  Code:\n"
-        "    Patch:\n"
-        "      - [ be32, 0x20010, 1 ]\n"
-        "      - [ be32, 0x10100, 0x4E800020 ]\n"
-        "  Outside:\n"
-        "    Patch:\n"
-        "      - [ be32, 0x2FFF0, 1 ]\n"
-        "  Across the end:\n"
-        "    Patch:\n"
-        "      - [ be32, 0x201FE, 1 ]\n"
-        "  Adds code:\n"
-        "    Patch:\n"
-        "      - [ alloc, 0x01000000, 0x100 ]\n"
-        "  Moves a file:\n"
-        "    Patch:\n"
-        "      - [ move_file, /dev_hdd0/a, /dev_hdd0/b ]\n"
-        "  Not a number:\n"
-        "    Patch:\n"
-        "      - [ be16, 0x20010, 0x10000 ]\n"
-        "  Fine:\n"
-        "    Patch:\n"
-        "      - [ be32, 0x20040, 5 ]\n"));
+        "  Code:\n    G\n    Patch:\n      - [ be32, 0x20010, 1 ]\n      - [ be32, 0x10100, 0x4E800020 ]\n"
+        "  Outside:\n    G\n    Patch:\n      - [ be32, 0x2FFF0, 1 ]\n"
+        "  Across the end:\n    G\n    Patch:\n      - [ be32, 0x201FE, 1 ]\n"
+        "  Adds code:\n    G\n    Patch:\n      - [ alloc, 0x01000000, 0x100 ]\n"
+        "  Adds code too:\n    G\n    Patch:\n      - [ calloc, 0x20010, 0x100 ]\n"
+        "  Jumps:\n    G\n    Patch:\n      - [ jumpl, 0x20010, 0x10000 ]\n"
+        "  Jumps to a function:\n    G\n    Patch:\n      - [ jumpf, 0x20010, \"cellGame:x\" ]\n"
+        "  A breakpoint:\n    G\n    Patch:\n      - [ bpex, 0x10100, 0 ]\n      - [ be32, 0x20010, 1 ]\n"
+        "  A C++ name:\n    G\n    Patch:\n      - [ c_utf8, 0x20010, Yo ]\n"
+        "  Another:\n    G\n    Patch:\n      - [ jump_link, 0x20010, 0x10000 ]\n"
+        "  A number for a type:\n    G\n    Patch:\n      - [ 14, 0x20010, 1 ]\n"
+        "  A decimal address:\n    G\n    Patch:\n      - [ be32, 131088, 1 ]\n"
+        "  No value:\n    G\n    Patch:\n      - [ utf8, 0x20010 ]\n"
+        "  A null value:\n    G\n    Patch:\n      - [ cutf8, 0x20010, ~ ]\n"
+        "  Moves a file:\n    G\n    Patch:\n      - [ move_file, /dev_hdd0/a, /dev_hdd0/b ]\n"
+        "  Not a number:\n    G\n    Patch:\n      - [ be16, 0x20010, 0x10000 ]\n"
+        "  Fine:\n    G\n    Patch:\n      - [ be32, 0x20040, 5 ]\n"));
     assert(n == 1);
     assert(rd32(0x20010) == 0x10111213 && rd32(0x10100) == 0x60000000 && rd32(0x20040) == 5);
-    printf("code, outside, across the end, alloc, move_file and too big: left out; the rest applied\n");
+    printf("code, outside, across the end, the types that add code, bpex, C++ names, number types, decimal addresses, "
+           "missing values, move_file and too big: left out; the rest applied\n");
 
-    /* Anchors and loads with an offset; configurable values; a title ID before the key; a block for another key */
+    /* SPU programs in the read-only data are code too; the bytes after one are data */
+    {
+        char spu_key[45];
+        assert(ppu_patch_elf_key(s_spu_elf.data(), s_spu_elf.size(), spu_key));
+        n = run(with_key("Version: 1.2\nKEY:\n"
+                         "  SPU:\n    G\n    Patch:\n      - [ be32, 0x10CFC, 1 ]\n"
+                         "  SPU header:\n    G\n    Patch:\n      - [ byte, 0x10BFF, 1 ]\n      - [ be16, 0x10BFF, 1 ]\n"
+                         "  After it:\n    G\n    Patch:\n      - [ be32, 0x10D00, 0x3F800000 ]\n",
+                         spu_key),
+                s_spu_elf);
+        assert(n == 1 && rd32(0x10CFC) == 0 && s_mem[0x10BFF] == 0 && rd32(0x10D00) == 0x3F800000);
+    }
+    printf("an SPU program in the read-only data: left out\n");
+
+    /* Anchors and loads with an offset (a load in a load: its own offset only, as RPCS3); a negative offset; values;
+     * the title ID before the key, and another title's */
     n = run(with_key(
         "Version: 1.2\n"
         "Anchors:\n"
         "  two: &two\n"
         "    - [ be32, 0x20100, 1 ]\n"
         "    - [ be32, 0x20104, 2 ]\n"
+        "  nest: &nest\n"
+        "    - [ load, *two, 0x30 ]\n"
         "  note: &note\n"
         "    \"A note on a line of its own,\n"
         "    and on the next\"\n"
         "PPU-0000000000000000000000000000000000000000:\n"
-        "  Not this one:\n"
-        "    Patch:\n"
-        "      - [ be32, 0x20000, 9 ]\n"
+        "  Not this one:\n    G\n    Patch:\n      - [ be32, 0x20000, 9 ]\n"
+        "WXYZ00000-KEY:\n"
+        "  Another title's:\n    G\n    Patch:\n      - [ be32, 0x20004, 9 ]\n"
         "ABCD12345-KEY:\n"
         "  Loads:\n"
+        "    G\n"
         "    Notes: *note\n"
         "    Patch:\n"
         "      - [ load, *two ]\n"
         "      - [ load, *two, 0x10 ]\n"
+        "      - [ load, *nest, 0x40 ]\n"
+        "  Negative:\n    G\n    Patch:\n      - [ load, *two, -0x10 ]\n"
+        "  A name for an offset:\n    G\n    Patch:\n      - [ load, *two, A ]\n"
         "  Configurable:\n"
+        "    G\n"
         "    Configurable Values:\n"
         "      A:\n"
         "        Type: long_range\n"
@@ -224,18 +283,107 @@ int main(int argc, char** argv)
         "          be32, 0x20124,\n"
         "          8 ]\n"));
     assert(n == 2);
-    assert(rd32(0x20000) == 0x00010203);
+    assert(rd32(0x20000) == 0x00010203 && rd32(0x20004) == 0x04050607);
     assert(rd32(0x20100) == 1 && rd32(0x20104) == 2 && rd32(0x20110) == 1 && rd32(0x20114) == 2);
+    assert(rd32(0x20130) == 1 && rd32(0x20134) == 2 && rd32(0x20170) == 0 && rd32(0x200F0) == 0xF0F1F2F3);
     assert(rd32(0x20120) == 7 && rd32(0x20124) == 8);
-    printf("loads, configurable values, a title ID before the key: ok\n");
+    printf("loads (in loads too), configurable values, the title ID before the key: ok; negative offsets, another "
+           "title's: left out\n");
+
+    /* Games and Group, as RPCS3 picks: only this title and version, or All; a patch for this game over one for All
+     * (applied after it, and first in its group); else a group's first */
+    const std::string picks = with_key(
+        "Version: 1.2\n"
+        "KEY:\n"
+        "  Res A:\n    G\n    Group: Res\n    Patch:\n      - [ be32, 0x20060, 1 ]\n"
+        "  Res B:\n    G\n    Group: Res\n    Patch:\n      - [ be32, 0x20060, 2 ]\n"
+        "  Bright, every version:\n    Games:\n      \"Test\":\n        ABCD12345: [ All ]\n"
+        "    Group: Bright\n    Patch:\n      - [ be32, 0x20064, 1 ]\n"
+        "  Bright, this version:\n    G\n    Group: Bright\n    Patch:\n      - [ be32, 0x20064, 2 ]\n"
+        "  This game:\n    G\n    Patch:\n      - [ be32, 0x20068, 6 ]\n"
+        "  Every game:\n    Games:\n      All:\n        All: [ All ]\n    Patch:\n      - [ be32, 0x20068, 5 ]\n"
+        "  Another version:\n    Games:\n      \"Test\":\n        ABCD12345: [ 01.01 ]\n"
+        "    Patch:\n      - [ be32, 0x2006C, 1 ]\n"
+        "  Another game:\n    Games:\n      \"Other\":\n        WXYZ00000: [ 01.00 ]\n"
+        "    Patch:\n      - [ be32, 0x2006C, 2 ]\n"
+        "  No games:\n    Patch:\n      - [ be32, 0x2006C, 3 ]\n"
+        "  All under a title:\n    Games:\n      \"Test\":\n        All: [ All ]\n"
+        "    Patch:\n      - [ be32, 0x2006C, 4 ]\n");
+    n = run(picks);
+    assert(n == 4);
+    assert(rd32(0x20060) == 1 && rd32(0x20064) == 2 && rd32(0x20068) == 6 && rd32(0x2006C) == 0x6C6D6E6F);
+    ppu_patch_set_title("", "");
+    n = run(picks);
+    assert(n == 1 && rd32(0x20068) == 5 && rd32(0x20060) == 0x60616263);
+    ppu_patch_set_title("ABCD12345", "01.00");
+    printf("Games and Group: ok\n");
+
+    /* Text, numbers and escapes as yaml-cpp reads them; values over several lines */
+    n = run(with_key(
+        "Version: 1.2\n"
+        "KEY:\n"
+        "  Text:\n"
+        "    G\n"
+        "    Notes: a long\n"
+        "      note on two lines\n"
+        "    Author: \"a name\n"
+        "      # on two lines\"\n"
+        "    Configurable Values:\n"
+        "      Hi:\n"
+        "        Type: long_range\n"
+        "        Value: 1\n"
+        "        Min: 0\n"
+        "        Max: 2\n"
+        "    Patch:\n"
+        "      - [ utf8, 0x20070, \"\\u00e9\\x41\\U0001F600\" ]\n"
+        "      - [ utf8, 0x20078, Don't ]\n"
+        "      - [ utf8, 0x20080, Hi ]\n"
+        "      - [ be32, 0x20084, 010 ]\n"
+        "      - [ be32, 0x20088, Hi ]\n"
+        "      - [ utf8, 0x2008C, 'it''s' ]\n"
+        "      - [ bef32, 0x20090, .inf ]\n"
+        "      - [ utf8, 0x20094, \"\\xE9\" ]\n"
+        "  Octal 8:\n    G\n    Patch:\n      - [ be32, 0x200A0, 08 ]\n"
+        "  A hex float:\n    G\n    Patch:\n      - [ bef32, 0x200A0, 0x3F800000 ]\n"
+        "  Too big a float:\n    G\n    Patch:\n      - [ bef32, 0x200A0, 1e39 ]\n"
+        "  Not YAML's inf:\n    G\n    Patch:\n      - [ bef32, 0x200A0, inf ]\n"));
+    assert(n == 1);
+    assert(!memcmp(&s_mem[0x20070], "\xC3\xA9" "A" "\xF0\x9F\x98\x80", 7) && s_mem[0x20077] == 0x77);
+    assert(!memcmp(&s_mem[0x20078], "Don't", 5) && !memcmp(&s_mem[0x20080], "Hi", 2));
+    assert(rd32(0x20084) == 8 && rd32(0x20088) == 1 && !memcmp(&s_mem[0x2008C], "it's", 4));
+    assert(rd32(0x20090) == 0x7F800000 && s_mem[0x20094] == 0xC3 && s_mem[0x20095] == 0xA9);
+    assert(rd32(0x200A0) == 0xA0A1A2A3);
+    assert(run(with_key("Version: 1.2\nKEY:\n  X:\n    G\n    Patch:\n      - [ utf8, 0x20070, \"\\q\" ]\n")) == -1);
+    assert(run(with_key("Version: 1.2\nKEY:\n  X:\n    G\n    Patch:\n      - [ utf8, 0x20070, \"\\u00\" ]\n")) == -1);
+    printf("escapes, octal, floats, an apostrophe in a word, values over two lines: ok\n");
 
     /* The title's guard */
     ppu_patch_set_guard(guard);
-    n = run(with_key("Version: 1.2\nKEY:\n  Guarded:\n    Patch:\n      - [ bef32, 0x20042, 1.0 ]\n"
-                     "  Free:\n    Patch:\n      - [ be32, 0x20050, 3 ]\n"));
+    n = run(with_key("Version: 1.2\nKEY:\n  Guarded:\n    G\n    Patch:\n      - [ bef32, 0x20042, 1.0 ]\n"
+                     "  Free:\n    G\n    Patch:\n      - [ be32, 0x20050, 3 ]\n"));
     assert(n == 1 && rd32(0x20040) == 0x40414243 && rd32(0x20050) == 3);
     ppu_patch_set_guard(NULL);
     printf("the guard: ok\n");
+
+    /* Two files (PS3_PATCHES), the later one last: its writes stay, and it has a group's patch */
+    write_file("test_ppu_patch_a.yml", with_key("Version: 1.2\nKEY:\n"
+                                                "  Low:\n    G\n    Group: Res\n    Patch:\n      - [ be32, 0x200B0, 1 ]\n"
+                                                "  Low only:\n    G\n    Patch:\n      - [ be32, 0x200B4, 1 ]\n"
+                                                "      - [ be32, 0x200B8, 1 ]\n"));
+    write_file("test_ppu_patch_b.yml", with_key("Version: 1.2\nKEY:\n"
+                                                "  High:\n    G\n    Group: Res\n    Patch:\n      - [ be32, 0x200BC, 2 ]\n"
+                                                "  High too:\n    G\n    Patch:\n      - [ be32, 0x200B8, 2 ]\n"));
+    set_env("PS3_PATCHES", "test_ppu_patch_a.yml|test_ppu_patch_missing.yml|test_ppu_patch_b.yml");
+    load(s_elf);
+    n = ppu_patch_load(s_elf.data(), s_elf.size(), s_mem.data());
+    set_env("PS3_PATCHES", "");
+    remove("test_ppu_patch_a.yml");
+    remove("test_ppu_patch_b.yml");
+    assert(n == 3 && s_key == ppu_patch_key());
+    assert(rd32(0x200B0) == 0xB0B1B2B3 && rd32(0x200B4) == 1 && rd32(0x200B8) == 2 && rd32(0x200BC) == 2);
+    load(s_elf);
+    assert(ppu_patch_load(s_elf.data(), s_elf.size(), s_mem.data()) == 0);
+    printf("two files: ok\n");
 
     /* Nothing for this program; not a patch file */
     assert(run("Version: 1.2\nPPU-1111111111111111111111111111111111111111:\n  X:\n    Patch:\n      - [ be32, 0x20000, 1 ]\n") == 0);

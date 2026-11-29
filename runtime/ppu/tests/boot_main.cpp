@@ -64,6 +64,9 @@ extern const char* ppu_vfs_root;   /* host dir that PS3 mount points map into */
 extern int     g_sys_process_exit_called;
 extern int32_t g_sys_process_exit_code;
 void     cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
+const char* cellGame_get_title_id(void);
+const char* cellGame_get_app_ver(void);
+void     ppu_patch_set_title(const char* title_id, const char* app_version);  /* runtime/patch/ppu_patch.cpp */
 /* Optional hook: load real system PRX modules (libsre = cellSpurs/cellSync) into
  * guest RAM and register their exports. Weak default is a no-op; a title that
  * links a lifted PRX defines a strong version. Called after the lifted function
@@ -2793,9 +2796,6 @@ int main(int argc, char** argv)
     if (ps3_game_load() != 0) { printf("game module load failed\n"); return 1; }
 #endif
 
-    uint32_t entry = ppu_load_elf(elf);
-    if (!entry) { printf("load failed\n"); return 1; }
-
     derive_vfs_root(elf);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
 
@@ -2805,7 +2805,9 @@ int main(int argc, char** argv)
      * placeholder -- and that id is what cellGame / cellSaveData / trophy build
      * their /dev_hdd0/game/<id> paths from, so saves landed in a directory
      * belonging to no title. Same shape as the live-draw engine before 1a050be:
-     * a working facility with no caller in the shared harness. */
+     * a working facility with no caller in the shared harness. Read before the
+     * program loads: its patch files (ppu_patch.h) pick patches by the title ID
+     * and version. */
     {
         /* PARAM.SFO sits in a different place depending on how the VFS is rooted.
          * A disc-style root has it under PS3_GAME/; a title whose content is
@@ -2829,7 +2831,11 @@ int main(int argc, char** argv)
         if (!found)
             snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
         cellGame_init_from_paramsfo(sfo);
+        ppu_patch_set_title(found ? cellGame_get_title_id() : "", cellGame_get_app_ver());
     }
+
+    uint32_t entry = ppu_load_elf(elf);
+    if (!entry) { printf("load failed\n"); return 1; }
 
     fprintf(stderr,"[boot-dbg] before ppu_recomp_register\n"); fflush(stderr);
     ppu_recomp_register();   /* lifted function table -> address map */
