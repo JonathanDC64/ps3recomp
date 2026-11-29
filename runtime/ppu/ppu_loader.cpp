@@ -3607,9 +3607,9 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
                    * info = { u32 total_user_memory; u32 available_user_memory } */
         uint32_t info = (uint32_t)ctx->gpr[3];
-        /* 256 MB total, 192 MB available; with a bigger window (PS3_SYSMEM_MB, vm.h), its size for both, so a
-         * title that checks one block against "available" may ask for most of it. */
-        const uint32_t win = vm_sysmem_size();
+        /* 256 MB total, 192 MB available; with a bigger window (PS3_SYSMEM_MB, PS3_SYSMEM_HIGH_MB, vm.h), its size
+         * (both ranges) for both, so a title that checks one block against "available" may ask for most of it. */
+        const uint32_t win = vm_sysmem_size() + vm_sysmem_high_size();
         const bool big = win > 0x10000000u;
         if (info) { vm_write32(info + 0, big ? win : 0x10000000u);
                     vm_write32(info + 4, big ? win : 0x0C000000u); }

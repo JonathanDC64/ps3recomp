@@ -20,13 +20,15 @@ uint32_t g_sys_mem_bump_ptr = 0;
 /* Total user memory size (default 213 MB, after kernel reservation) */
 #define SYS_MEM_USER_TOTAL  (213 * 1024 * 1024)
 
-/* Guest window handed out by sys_memory_allocate / sys_mmapper.
+/* Guest window handed out by sys_memory_allocate / sys_mmapper (vm.h, vm_sysmem_take).
  * 0x40000000+ matches where the real lv2 places these allocations (verified
  * against an RPCS3 boot log of Yakuza: Dead Souls); the window is outside
  * the pre-committed main region, so pages are committed on demand.
- * PS3_SYSMEM_MB makes it bigger, starting lower (vm.h: vm_sysmem_base). */
-#define SYS_MEM_ALLOC_BASE  vm_sysmem_base()
-#define SYS_MEM_ALLOC_END   VM_SYSMEM_END
+ * PS3_SYSMEM_MB makes it bigger, starting lower (vm_sysmem_base), and
+ * PS3_SYSMEM_HIGH_MB adds a second range above 0x5A000000.
+ *
+ * The second range's bump: blocks go there once the first range is full. */
+static uint32_t s_sys_mem_bump_high = 0;
 
 static uint32_t s_total_allocated = 0;
 
@@ -83,19 +85,6 @@ int64_t sys_memory_allocate(ppu_context* ctx)
 
     bump_lock();
 
-    /* Initialize bump pointer on first call */
-    if (g_sys_mem_bump_ptr == 0)
-        g_sys_mem_bump_ptr = SYS_MEM_ALLOC_BASE;
-
-    /* Align bump pointer */
-    g_sys_mem_bump_ptr = VM_ALIGN_UP(g_sys_mem_bump_ptr, alignment);
-
-    /* Check if we have room */
-    if (g_sys_mem_bump_ptr + size > SYS_MEM_ALLOC_END) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
-    }
-
     /* Find a free allocation slot */
     int slot = -1;
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
@@ -106,8 +95,12 @@ int64_t sys_memory_allocate(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
-    uint32_t alloc_addr = g_sys_mem_bump_ptr;
-    g_sys_mem_bump_ptr += size;
+    /* The first range while the block fits there, then the second (vm.h) */
+    uint32_t alloc_addr = vm_sysmem_take(&g_sys_mem_bump_ptr, &s_sys_mem_bump_high, size, alignment);
+    if (!alloc_addr) {
+        bump_unlock();
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
     s_total_allocated += size;
 
     sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
@@ -315,18 +308,11 @@ int64_t sys_mmapper_allocate_address(ppu_context* ctx)
 
     bump_lock();
 
-    if (g_sys_mem_bump_ptr == 0)
-        g_sys_mem_bump_ptr = SYS_MEM_ALLOC_BASE;
-
-    g_sys_mem_bump_ptr = VM_ALIGN_UP(g_sys_mem_bump_ptr, alignment);
-
-    if (g_sys_mem_bump_ptr + size > SYS_MEM_ALLOC_END) {
+    const uint32_t alloc_addr = vm_sysmem_take(&g_sys_mem_bump_ptr, &s_sys_mem_bump_high, size, alignment);
+    if (!alloc_addr) {
         bump_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
-
-    uint32_t alloc_addr = g_sys_mem_bump_ptr;
-    g_sys_mem_bump_ptr += size;
 
     bump_unlock();
 
@@ -422,16 +408,10 @@ int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
 
     bump_lock();
-    if (g_sys_mem_bump_ptr == 0)
-        g_sys_mem_bump_ptr = SYS_MEM_ALLOC_BASE;
-    g_sys_mem_bump_ptr = VM_ALIGN_UP(g_sys_mem_bump_ptr, VM_PAGE_SIZE);
-    if (g_sys_mem_bump_ptr + size > SYS_MEM_ALLOC_END) {
-        bump_unlock();
-        return (int64_t)(int32_t)CELL_ENOMEM;
-    }
-    uint32_t addr = g_sys_mem_bump_ptr;
-    g_sys_mem_bump_ptr += size;
+    const uint32_t addr = vm_sysmem_take(&g_sys_mem_bump_ptr, &s_sys_mem_bump_high, size, VM_PAGE_SIZE);
     bump_unlock();
+    if (!addr)
+        return (int64_t)(int32_t)CELL_ENOMEM;
 
     vm_commit(addr, size);
 
@@ -498,6 +478,7 @@ void sys_memory_init(lv2_syscall_table* tbl)
     memset(g_sys_mem_containers, 0, sizeof(g_sys_mem_containers));
     memset(g_sys_mmapper_shared, 0, sizeof(g_sys_mmapper_shared));
     g_sys_mem_bump_ptr = 0;
+    s_sys_mem_bump_high = 0;
     s_total_allocated  = 0;
 
     lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,             sys_memory_allocate);

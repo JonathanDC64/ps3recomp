@@ -103,6 +103,33 @@ uint32_t vm_sysmem_base(void);
 }
 #endif
 
+/* The window's second range: [VM_SYSMEM_HIGH_BASE, + vm_sysmem_high_size()), for a title whose port wants more room
+ * than the 511 MB below 0x50000000. PS3_SYSMEM_HIGH_MB sets its size in whole MB, 1 to 608; none (the default) or a
+ * bad value is no second range. It starts above the HLE heap and the audio buffers (0x50000000-0x5A000000) and ends
+ * at 0x80000000 at most, below RSX local memory however big that is (0x90000000 at the lowest). A title's memory
+ * manager may compare its blocks' addresses signed, so a block must never straddle 0x80000000.
+ *
+ * With it on, the sys_vm region (0x60000000-0x70000000, sys_vm.h) lies inside it, so sys_vm refuses (CELL_ENOMEM)
+ * and says so: a port turns it on only for a title that doesn't use sys_vm.
+ *
+ * sys_memory_allocate and sys_mmapper take each block from the first range while it fits, then from this one
+ * (vm_sysmem_take), so the first blocks stay where they were. */
+#define VM_SYSMEM_HIGH_BASE 0x5A000000u
+#define VM_SYSMEM_HIGH_END  0x80000000u
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint32_t vm_sysmem_high_size(void);
+/* Whether addr is in the window, either range. */
+int vm_in_sysmem(uint32_t addr);
+/* A block of `size` bytes at `align` (a power of two) from the window: the first range's bump (*low, 0 = not started)
+ * while the block fits there, else the second range's (*high, 0 = not started). Returns its address, or 0 when
+ * neither range has room. The caller holds the bump lock. */
+uint32_t vm_sysmem_take(uint32_t* low, uint32_t* high, uint32_t size, uint32_t align);
+#ifdef __cplusplus
+}
+#endif
+
 /* Home for guest-visible structures the RUNTIME injects -- the GCM label window,
  * the control register (put/get/ref) and the IO<->EA offset tables. These must
  * NOT sit inside main memory, because that is where the title's own allocator
