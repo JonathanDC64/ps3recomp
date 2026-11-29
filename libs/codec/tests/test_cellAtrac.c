@@ -13,7 +13,7 @@
  *
  * Build (from the repo root; no runtime lib needed):
  *   clang-cl /O2 -w /Iinclude libs/codec/tests/test_cellAtrac.c
- *            third_party/at3_standalone/*.cpp
+ *            libs/codec/atrac_host.c third_party/at3_standalone/*.cpp
  *   test_cellAtrac.exe track.at3 [out.wav]
  */
 #include <assert.h>
@@ -37,6 +37,10 @@ void spu_lockline_unlock(void) {}
 void spu_lockline_lock_ea(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
 void spu_lockline_unlock_ea(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
 void spu_coh_notify_write(uint32_t a) { (void)a; }
+
+/* The file layers (ppu_fs.cpp, sys_fs.c), for a stand-in track's file: none here. */
+const char* ppu_vfs_root = ".";
+void ps3_vfs_ps3game_fallback(char* path, size_t cap) { (void)path; (void)cap; }
 
 enum { MEM = 64u << 20, H = 0x100, WORK = 0x200, OUT = 0x10000, ARGS = 0x20,
        FILE_EA = 0x100000 };

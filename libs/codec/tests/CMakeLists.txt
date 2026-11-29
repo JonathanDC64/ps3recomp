@@ -15,6 +15,12 @@ add_executable(test_cellPamf test_cellPamf.c)
 target_include_directories(test_cellPamf PRIVATE "${PROJECT_SOURCE_DIR}/include")
 add_test(NAME pamf_reader COMMAND test_cellPamf)
 
+# cellAtrac's stand-in tracks: a WAV in place of an ATRAC3plus track, through the title's API.
+add_executable(test_atrac_standin test_atrac_standin.c ../atrac_host.c)
+target_include_directories(test_atrac_standin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(test_atrac_standin PRIVATE ${VDEC_TEST_LIBS})
+add_test(NAME atrac_standin COMMAND test_atrac_standin)
+
 if(NOT PS3RECOMP_FFMPEG_RUNTIME)
     return()
 endif()
@@ -46,6 +52,18 @@ add_test(NAME vdec_ffmpeg_missing COMMAND test_vdec_ffmpeg stub)
 set_tests_properties(vdec_ffmpeg_missing PROPERTIES ENVIRONMENT
     "PS3RECOMP_FFMPEG_AVCODEC=${CMAKE_CURRENT_BINARY_DIR}/no-such-libavcodec;${VDEC_LIB_ENV}")
 
+# A stand-in track's file through FFmpeg's readers (atrac_host.c): a FLAC the
+# test writes. Skipped (77) when the headers have no libavformat and
+# libswresample; with them, a missing library fails.
+add_executable(test_atrac_host_ffmpeg test_atrac_host_ffmpeg.c ../atrac_host.c ../ffmpeg_runtime.c)
+target_include_directories(test_atrac_host_ffmpeg PRIVATE
+    "${PROJECT_SOURCE_DIR}/include" "${PS3RECOMP_FFMPEG_INCLUDE_DIR}")
+target_compile_definitions(test_atrac_host_ffmpeg PRIVATE PS3RECOMP_FFMPEG_RUNTIME)
+target_link_libraries(test_atrac_host_ffmpeg PRIVATE ${VDEC_TEST_LIBS} ${CMAKE_DL_LIBS})
+add_test(NAME atrac_host_ffmpeg COMMAND test_atrac_host_ffmpeg)
+set_tests_properties(atrac_host_ffmpeg PROPERTIES ENVIRONMENT "${VDEC_LIB_ENV}" SKIP_RETURN_CODE 77
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
 # cellSail's movie player off Windows (sail_movie.cpp), MPEG-2 through the same
 # run-time FFmpeg, on a PAMF file the test writes. It encodes the pictures with
 # libavcodec, so it links the libraries but needs no ffmpeg program.
@@ -63,6 +81,14 @@ if(NOT WIN32 AND PS3RECOMP_AVCODEC_LIBRARY AND PS3RECOMP_AVUTIL_LIBRARY)
     add_test(NAME sail_movie_play COMMAND test_sail_movie play ${CMAKE_CURRENT_BINARY_DIR})
     add_test(NAME sail_movie_no_decoder COMMAND test_sail_movie nodecoder ${CMAKE_CURRENT_BINARY_DIR})
     add_test(NAME sail_movie_sound_only COMMAND test_sail_movie sound ${CMAKE_CURRENT_BINARY_DIR})
+    # A movie in another format in a PAMF's place, when libavformat is there to write and read it.
+    find_library(PS3RECOMP_AVFORMAT_LIBRARY NAMES avformat)
+    if(PS3RECOMP_AVFORMAT_LIBRARY)
+        target_link_libraries(test_sail_movie PRIVATE ${PS3RECOMP_AVFORMAT_LIBRARY})
+        target_compile_definitions(test_sail_movie PRIVATE SAIL_TEST_FILES)
+    endif()
+    add_test(NAME sail_movie_file COMMAND test_sail_movie file ${CMAKE_CURRENT_BINARY_DIR})
+    set_tests_properties(sail_movie_file PROPERTIES ENVIRONMENT "${VDEC_LIB_ENV}" SKIP_RETURN_CODE 77)
     set_tests_properties(sail_movie_play PROPERTIES ENVIRONMENT "${VDEC_LIB_ENV}")
     set_tests_properties(sail_movie_no_decoder PROPERTIES ENVIRONMENT "PS3RECOMP_FFMPEG=0;${VDEC_LIB_ENV}")
 endif()
