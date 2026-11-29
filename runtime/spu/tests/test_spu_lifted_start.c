@@ -1055,6 +1055,7 @@ void sys_fs_init(lv2_syscall_table* t)         { (void)t; }
 const char* np_psnr_identity(void)            { return NULL; }
 uint32_t vm_rsx_local_base(void)              { return 0xC0000000u; }   /* vm_local.c: a PS3's */
 uint32_t vm_sysmem_base(void)                 { return 0x40000000u; }   /* vm_sysmem.c: a PS3's */
+int vm_in_sysmem(uint32_t addr)               { return addr >= 0x40000000u && addr < 0x50000000u; }   /* (no second range) */
 
 int sys_event_queue_push_by_id(uint32_t q, uint64_t d0, uint64_t d1,
                                uint64_t d2, uint64_t d3)
