@@ -762,6 +762,10 @@ if(PS3RECOMP_BUILD_TESTS)
     add_test(NAME vm_sysmem_too_big COMMAND test_vm_sysmem 256 512)
     add_test(NAME vm_sysmem_too_small COMMAND test_vm_sysmem 256 128)
     add_test(NAME vm_sysmem_not_a_number COMMAND test_vm_sysmem 256 511MB)
+    # Patch files for the running program (runtime/patch/ppu_patch.cpp): the key, the write types, what is left out.
+    add_executable(test_ppu_patch runtime/patch/tests/test_ppu_patch.cpp runtime/patch/ppu_patch.cpp)
+    target_include_directories(test_ppu_patch PRIVATE include)
+    add_test(NAME ppu_patch COMMAND test_ppu_patch)
     # UPnP port mapping (net_upnp.c, which the test includes) with no router needed: the address check, the
     # gates, one short search. With PS3RECOMP_UPNP off it checks the stub.
     add_executable(test_net_upnp libs/network/tests/test_net_upnp.c ${MINIUPNPC_SOURCES})
