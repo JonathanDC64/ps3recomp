@@ -419,7 +419,24 @@ static void sail_open_movie(int slot)
     int coding = SAIL_MOVIE_ARGB;
     SailAdapter* g = sail_adapter(s_sail_players[slot].gfx_ea, 0, 1);
     if (g && g->have_pref && g->pref[0] == 1 /* RGBA_INTERLEAVED */) coding = SAIL_MOVIE_RGBA;
-    SailMovie* m = sail_movie_open(host, coding);
+    /* A mod's movie in an open format beside the original's name (movie/x.pam: movie/x.webm), through the same file
+     * layers: it plays in the original's place when it is there and can be played. */
+    SailMovie* m = NULL;
+    const char* dot = strrchr(guest_path, '.');
+    const char* slash = strrchr(guest_path, '/');
+    if (dot && (!slash || dot > slash) && (size_t)(dot - guest_path) + 6 < sizeof host) {
+        char guest_webm[1024], host_webm[1024];
+        snprintf(guest_webm, sizeof guest_webm, "%.*s.webm", (int)(dot - guest_path), guest_path);
+        sys_fs_translate_path(guest_webm, host_webm, (int)sizeof host_webm);
+        FILE* probe = fopen(host_webm, "rb");
+        if (probe) {
+            fclose(probe);
+            m = sail_movie_open_file(host_webm, host, coding);
+            printf("[cellSail] %s: %s in its place%s\n", guest_path, guest_webm,
+                   m ? "" : " can't be played; the original plays");
+        }
+    }
+    if (!m) m = sail_movie_open(host, coding);
     static u32 session;
     AcquireSRWLockExclusive(&s_movie_lock);
     s_sail_players[slot].movie = m;

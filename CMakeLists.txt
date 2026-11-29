@@ -766,6 +766,16 @@ if(PS3RECOMP_BUILD_TESTS)
     add_executable(test_ppu_patch runtime/patch/tests/test_ppu_patch.cpp runtime/patch/ppu_patch.cpp)
     target_include_directories(test_ppu_patch PRIVATE include)
     add_test(NAME ppu_patch COMMAND test_ppu_patch)
+    # A texture pack (rsx_texture_pack.c): the hash, the names, a pack folder found and read through the table.
+    add_executable(test_rsx_texture_pack libs/video/tests/test_rsx_texture_pack.c
+                   libs/video/rsx_texture_pack.c libs/video/rsx_texture_override.c)
+    target_include_directories(test_rsx_texture_pack PRIVATE libs/video)
+    if(MSVC)
+        target_compile_options(test_rsx_texture_pack PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_texture_pack PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_texture_pack COMMAND test_rsx_texture_pack)
     # UPnP port mapping (net_upnp.c, which the test includes) with no router needed: the address check, the
     # gates, one short search. With PS3RECOMP_UPNP off it checks the stub.
     add_executable(test_net_upnp libs/network/tests/test_net_upnp.c ${MINIUPNPC_SOURCES})

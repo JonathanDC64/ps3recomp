@@ -1706,8 +1706,18 @@ rtt_dump_done:;
           for (int _i = 0; _i < VP_TEX_SLOTS; _i++) {
               VPTexSlot* _t = &s_d3d.vp_tex[_i];
               if (GPU_VALID(_t->tex) && !_t->cube &&
-                  (_t->tov_lv || rsx_texture_override_watched(_t->w, _t->h, _t->fmt)))
+                  ((_t->tov_lv && !_t->tov_pack) || rsx_texture_override_watched(_t->w, _t->h, _t->fmt)))
                   _t->tov_redo = 1;
+          }
+      } }
+    /* The texture pack switched on or off (rsx_texture_pack_toggle): every texture asks again. */
+    { static u32 tp_seen = 0;
+      const u32 e = rsx_texture_pack_epoch();
+      if (e != tp_seen) {
+          tp_seen = e;
+          for (int _i = 0; _i < VP_TEX_SLOTS; _i++) {
+              VPTexSlot* _t = &s_d3d.vp_tex[_i];
+              if (GPU_VALID(_t->tex) && !_t->cube) _t->tov_redo = 1;
           }
       } }
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
@@ -1926,8 +1936,8 @@ rtt_dump_done:;
                          * ones are viewed as stored, like an offscreen RT. */
                         const int _x8 = _tfmt == RSX_TEXFMT_R8G8B8A8 ||
                                         _tfmt == RSX_TEXFMT_R8G8 || _tcomp;
-                        /* (A port's image in the slot, tov_lv: RGBA8 with its own levels, under the
-                         * guest's swizzle: rsx_texture_override.h.) */
+                        /* (A port's image in the slot, tov_lv: RGBA8 or BC1-3 (tov_fmt) with its own levels,
+                         * under the guest's swizzle: rsx_texture_override.h.) */
                         const VPTexSlot* _ts = &s_d3d.vp_tex[ts];
                         if (_ts->tov_lv && _ts->tov_scale > _tov_s) _tov_s = _ts->tov_scale;
                         /* this unit's least clamp margin with the image's extra half texel */
@@ -1935,7 +1945,7 @@ rtt_dump_done:;
                             uvclamp_margin(&dr->tex[_u], _ts->tov_scale,
                                            &((float*)fpcb_ptr(dr->cb_slot, s_rf_par))[_u * 4 + 2]);
                         srv_write_ex(wslot, _ts->tex,
-                                  _ts->tov_lv ? GPU_FORMAT_R8G8B8A8_UNORM : rsx_texfmt_format(_tfmt),
+                                  _ts->tov_lv ? (gpu_format)_ts->tov_fmt : rsx_texfmt_format(_tfmt),
                                   (_bf == 0x81) ? 0x1000
                                   : _x8 ? rsx_remap_to_swizzle(dr->tex[_u].ctrl1, _bf)
                                         : GPU_SWIZZLE_IDENTITY,

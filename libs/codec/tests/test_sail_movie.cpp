@@ -21,12 +21,22 @@
  *   test_sail_movie nodecoder <dir>   with PS3RECOMP_FFMPEG=0: a movie with
  *                                     video does not open (it ends at once)
  *   test_sail_movie sound <dir>       a movie with only an LPCM track
+ *   test_sail_movie file <dir>        a movie in another format in a PAMF's
+ *                                     place (sail_movie_open_file): Matroska
+ *                                     with MPEG-2 at half the PAMF's size and
+ *                                     PCM, written with libavformat; the
+ *                                     title sees the PAMF's size, each picture
+ *                                     scaled to it, the samples exact
  */
 #include "sail_movie.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+#ifdef SAIL_TEST_FILES
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#endif
 }
 
 #include <algorithm>
@@ -66,38 +76,48 @@ void expected_rgb(int frame, int rgb[3])
 
 int16_t sample(int k) { return (int16_t)(((k * 37) & 0x7FFF) - 0x4000); }
 
-std::vector<uint8_t> encode()
+/* The MPEG-2 encoder for kFrames flat pictures of w x h; nullptr when it won't open */
+AVCodecContext* mpeg2_encoder(int w, int h, bool global_header = false)
 {
-    std::vector<uint8_t> es;
     const AVCodec* c = avcodec_find_encoder(AV_CODEC_ID_MPEG2VIDEO);
-    if (!c) { printf("FAIL: libavcodec has no MPEG-2 encoder\n"); return es; }
+    if (!c) { printf("FAIL: libavcodec has no MPEG-2 encoder\n"); return nullptr; }
     AVCodecContext* ctx = avcodec_alloc_context3(c);
-    ctx->width = kW;
-    ctx->height = kH;
+    ctx->width = w;
+    ctx->height = h;
     ctx->time_base = AVRational{ 1001, 30000 };
     ctx->framerate = AVRational{ 30000, 1001 };
     ctx->pix_fmt = AV_PIX_FMT_YUV420P;
     ctx->gop_size = 6;
     ctx->max_b_frames = 2;
     ctx->flags |= AV_CODEC_FLAG_QSCALE;
+    if (global_header) ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     ctx->global_quality = FF_QP2LAMBDA * 2;
-    if (avcodec_open2(ctx, c, nullptr) < 0) { printf("FAIL: the MPEG-2 encoder did not open\n"); return es; }
+    if (avcodec_open2(ctx, c, nullptr) < 0) {
+        printf("FAIL: the MPEG-2 encoder did not open\n");
+        avcodec_free_context(&ctx);
+    }
+    return ctx;
+}
+
+/* kFrames flat pictures of the encoder's size through it; each packet to put */
+template <class Put> void encode_frames(AVCodecContext* ctx, Put put)
+{
     AVFrame* f = av_frame_alloc();
     f->format = ctx->pix_fmt;
-    f->width = kW;
-    f->height = kH;
+    f->width = ctx->width;
+    f->height = ctx->height;
     av_frame_get_buffer(f, 0);
     AVPacket* pkt = av_packet_alloc();
     auto drain = [&] {
         while (avcodec_receive_packet(ctx, pkt) >= 0) {
-            es.insert(es.end(), pkt->data, pkt->data + pkt->size);
+            put(pkt);
             av_packet_unref(pkt);
         }
     };
     for (int i = 0; i < kFrames; i++) {
         av_frame_make_writable(f);
         for (int p = 0; p < 3; p++) {
-            const int h = p ? kH / 2 : kH, w = p ? kW / 2 : kW;
+            const int h = p ? ctx->height / 2 : ctx->height, w = p ? ctx->width / 2 : ctx->width;
             for (int r = 0; r < h; r++) memset(f->data[p] + (size_t)r * f->linesize[p], kYuv[i % 8][p], (size_t)w);
         }
         f->pts = i;
@@ -108,9 +128,74 @@ std::vector<uint8_t> encode()
     drain();
     av_packet_free(&pkt);
     av_frame_free(&f);
+}
+
+std::vector<uint8_t> encode()
+{
+    std::vector<uint8_t> es;
+    AVCodecContext* ctx = mpeg2_encoder(kW, kH);
+    if (!ctx) return es;
+    encode_frames(ctx, [&](const AVPacket* pkt) { es.insert(es.end(), pkt->data, pkt->data + pkt->size); });
     avcodec_free_context(&ctx);
     return es;
 }
+
+#ifdef SAIL_TEST_FILES
+/* A Matroska file: the pictures at half the PAMF's size (kW/2 x kH/2) and kAudioFrames of the same stereo
+ * samples as 16-bit PCM at 48 kHz */
+bool write_file_movie(const std::string& path)
+{
+    AVFormatContext* oc = nullptr;
+    if (avformat_alloc_output_context2(&oc, nullptr, "matroska", path.c_str()) < 0) {
+        printf("FAIL: libavformat has no Matroska writer\n");
+        return false;
+    }
+    AVCodecContext* v = mpeg2_encoder(kW / 2, kH / 2, (oc->oformat->flags & AVFMT_GLOBALHEADER) != 0);
+    if (!v) return false;
+    AVStream* vs = avformat_new_stream(oc, nullptr);
+    avcodec_parameters_from_context(vs->codecpar, v);
+    vs->time_base = v->time_base;
+    AVStream* as = avformat_new_stream(oc, nullptr);
+    as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+    as->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+    as->codecpar->sample_rate = 48000;
+    av_channel_layout_default(&as->codecpar->ch_layout, 2);
+    as->codecpar->format = AV_SAMPLE_FMT_S16;
+    as->codecpar->bits_per_coded_sample = 16;
+    as->codecpar->block_align = 4;
+    as->time_base = AVRational{ 1, 48000 };
+    if (avio_open(&oc->pb, path.c_str(), AVIO_FLAG_WRITE) < 0 || avformat_write_header(oc, nullptr) < 0) {
+        printf("FAIL: cannot write %s\n", path.c_str());
+        return false;
+    }
+    /* the sound in 1024-frame packets, then the pictures (the reader takes them as they come) */
+    AVPacket* pkt = av_packet_alloc();
+    for (int at = 0; at < kAudioFrames; at += 1024) {
+        const int n = std::min(1024, kAudioFrames - at);
+        av_new_packet(pkt, n * 4);
+        for (int i = 0; i < n * 2; i++) {
+            const uint16_t s = (uint16_t)sample(at * 2 + i);
+            pkt->data[i * 2] = (uint8_t)s;
+            pkt->data[i * 2 + 1] = (uint8_t)(s >> 8);
+        }
+        pkt->stream_index = as->index;
+        pkt->pts = pkt->dts = av_rescale_q(at, AVRational{ 1, 48000 }, as->time_base);
+        pkt->duration = av_rescale_q(n, AVRational{ 1, 48000 }, as->time_base);
+        av_interleaved_write_frame(oc, pkt);
+    }
+    av_packet_free(&pkt);
+    encode_frames(v, [&](AVPacket* p) {
+        av_packet_rescale_ts(p, v->time_base, vs->time_base);
+        p->stream_index = vs->index;
+        av_interleaved_write_frame(oc, p);
+    });
+    av_write_trailer(oc);
+    avio_closep(&oc->pb);
+    avformat_free_context(oc);
+    avcodec_free_context(&v);
+    return true;
+}
+#endif
 
 void be16(uint8_t* p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 void be32(uint8_t* p, unsigned v) { be16(p, v >> 16); be16(p + 2, v & 0xFFFF); }
@@ -202,16 +287,19 @@ bool write_movie(const std::string& path, bool video = true, int audio_frames = 
 
 bool near(int a, int b) { return std::abs(a - b) <= 8; }
 
-void play(const std::string& path, int coding)
+void play(const std::string& path, int coding, const std::string& file = "")
 {
-    const char* name = coding == SAIL_MOVIE_RGBA ? "RGBA" : "ARGB";
-    SailMovie* m = sail_movie_open(path.c_str(), coding);
+    const char* name = !file.empty() ? "file" : coding == SAIL_MOVIE_RGBA ? "RGBA" : "ARGB";
+    SailMovie* m = file.empty() ? sail_movie_open(path.c_str(), coding)
+                                : sail_movie_open_file(file.c_str(), path.c_str(), coding);
     CHECK(m, "%s: the movie did not open", name);
     if (!m) return;
     SailMovieInfo info;
     sail_movie_info(m, &info);
     CHECK(info.width == kW && info.height == kH, "size %dx%d", info.width, info.height);
-    CHECK(info.fps_num == 30000 && info.fps_den == 1001, "rate %d/%d", info.fps_num, info.fps_den);
+    CHECK(file.empty() ? info.fps_num == 30000 && info.fps_den == 1001   /* (a file's rate: as its reader rounds it) */
+                       : std::fabs((double)info.fps_num / info.fps_den - 30000.0 / 1001) < 0.35,   /* Matroska: 1000/33 */
+          "rate %d/%d", info.fps_num, info.fps_den);
     CHECK(info.channels == 2 && info.rate == 48000, "audio %d ch at %d", info.channels, info.rate);
 
     sail_movie_start(m);
@@ -305,6 +393,17 @@ int main(int argc, char** argv)
     } else if (mode == "play") {
         play(path, SAIL_MOVIE_RGBA);
         play(path, SAIL_MOVIE_ARGB);
+    } else if (mode == "file") {
+#ifdef SAIL_TEST_FILES
+        const std::string file = std::string(argv[2]) + "/sail_movie_test_file.mkv";
+        if (!write_file_movie(file)) return 1;
+        play(path, SAIL_MOVIE_RGBA, file);
+        remove(file.c_str());
+#else
+        printf("skipped: built without libavformat\n");
+        remove(path.c_str());
+        return 77;
+#endif
     } else if (mode == "nodecoder") {
         SailMovie* m = sail_movie_open(path.c_str(), SAIL_MOVIE_RGBA);
         CHECK(!m, "a movie with video opened with no decoder");

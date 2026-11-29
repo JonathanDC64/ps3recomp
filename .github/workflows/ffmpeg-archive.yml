@@ -1,18 +1,24 @@
-# Makes the FFmpeg download for Windows builds of the runtime: libavcodec with only the MPEG-2 video decoder and
-# its parser, and libavutil, with their headers. The movies (cellSail, and cellVdec's MPEG-2) decode through them
-# when the runtime is built with PS3RECOMP_FFMPEG_RUNTIME; without them, Windows' own decoder needs the Microsoft
-# Store's MPEG-2 Video Extension. Started by hand only: Actions > FFmpeg archive > Run workflow. It never
-# publishes anything: the release must already exist as a draft, and it stays one until the maintainer
-# publishes it.
+# Makes the FFmpeg download for Windows builds of the runtime, with the headers:
+#   - libavcodec with the MPEG-2 video decoder and its parser. The movies (cellSail, and cellVdec's MPEG-2) decode
+#     through them when the runtime is built with PS3RECOMP_FFMPEG_RUNTIME; without them, Windows' own decoder
+#     needs the Microsoft Store's MPEG-2 Video Extension;
+#   - for a port's own sound and movies in open formats (a mod's music or movie in place of the title's): the VP8,
+#     VP9, Opus, Vorbis, FLAC and PCM decoders and their parsers, libavformat with only the Matroska/WebM, Ogg, FLAC
+#     and WAV readers and the file protocol, and libswresample (the Opus decoder needs it, and a port resamples to
+#     the title's rate with it). No H.264, AAC or MP4;
+#   - libavutil.
+# Started by hand only: Actions > FFmpeg archive > Run workflow. It never publishes anything: the release must
+# already exist as a draft, and it stays one until the maintainer publishes it.
 #
 #   1. check: the draft release exists and does not have these files yet (fails in seconds on a wrong tag).
 #   2. build (Linux): FFmpeg's release tarball, its size and SHA-256 checked, built with mingw-w64 the way
-#      DemonsSoulsRecomp's host.yml builds it for des_host.exe: the same configure options, LGPL 2.1 or later,
-#      Windows' own threads, GCC's runtime linked in. The DLLs may import only Windows' own DLLs. Packed with the
-#      headers and the licence files as ffmpeg-win64-<FFmpeg version>-<package revision>.zip.
+#      DemonsSoulsRecomp's host.yml builds it for des_host.exe (whose build has the MPEG-2 decoder only): LGPL 2.1
+#      or later, Windows' own threads, GCC's runtime linked in. The DLLs may import only Windows' own DLLs and each
+#      other. Packed with the headers and the licence files as ffmpeg-win64-<FFmpeg version>-<package revision>.zip.
 #   3. smoke (Windows): unpacks the zip, builds libs/codec/ffmpeg_runtime.c and .github/scripts/ffmpeg_smoke.c
 #      with clang-cl against its headers, puts the DLLs beside the test as a game build has them, and opens the
-#      MPEG-2 decoder and parser through ps3_ffmpeg_get(), as the runtime does when a movie starts.
+#      MPEG-2 decoder and parser through ps3_ffmpeg_get(), as the runtime does when a movie starts; then finds the
+#      other decoders and parsers, and the readers and the resampler in their DLLs.
 #   4. upload: the zip, its JSON (size, SHA-256, URL) and FFmpeg's source tarball (LGPL: the source beside the
 #      binaries) to the draft release. The job summary has the size, the SHA-256 and the URL to pin.
 #
@@ -127,8 +133,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nasm zip
           x86_64-w64-mingw32-gcc-win32 --version | head -n 1
 
-      # host.yml's options: --disable-everything, then the decoder and the parser, for mingw32, with the win32
-      # thread model's compiler.
+      # host.yml's options: --disable-everything, then the decoders, parsers and readers above, for mingw32, with the
+      # win32 thread model's compiler.
       - name: Build FFmpeg
         run: |
           mkdir -p dist
@@ -140,49 +146,64 @@ jobs:
           tar xf "$SOURCE"
           cd "ffmpeg-$FFMPEG_VERSION"
           opts=(--enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect
-                --disable-network --disable-everything --disable-avdevice --disable-avformat --disable-avfilter
-                --disable-swscale --disable-swresample --enable-decoder=mpeg2video --enable-parser=mpegvideo)
+                --disable-network --disable-everything --disable-avdevice --disable-avfilter --disable-swscale
+                --enable-decoder=mpeg2video,vp8,vp9,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le
+                --enable-parser=mpegvideo,vp8,vp9,opus,vorbis,flac
+                --enable-demuxer=matroska,ogg,flac,wav --enable-protocol=file)
           cross=(--enable-cross-compile --target-os=mingw32 --arch=x86_64 --cross-prefix=x86_64-w64-mingw32-
                  --cc=x86_64-w64-mingw32-gcc-win32 --enable-w32threads --extra-ldflags=-static-libgcc)
           ./configure --prefix="$FFMPEG_DIR" "${opts[@]}" "${cross[@]}" | tee configure.txt
           grep -qx 'License: LGPL version 2.1 or later' configure.txt \
             || { echo "::error::FFmpeg is not configured as LGPL 2.1 or later"; exit 1; }
+          # Each part asked for is in the build (configure quietly leaves out one whose needs are missing).
+          for want in mpeg2video vp8 vp9 opus vorbis flac pcm_s16le pcm_s24le pcm_f32le; do
+            grep -q "^#define CONFIG_${want^^}_DECODER 1" config_components.h \
+              || { echo "::error::no $want decoder in this configure"; exit 1; }
+          done
+          for want in matroska ogg flac wav; do
+            grep -q "^#define CONFIG_${want^^}_DEMUXER 1" config_components.h \
+              || { echo "::error::no $want reader in this configure"; exit 1; }
+          done
           make -s -j"$(nproc)"
           make -s install
           mkdir -p "$FFMPEG_DIR/share/licenses/ffmpeg"
           cp COPYING.LGPLv2.1 LICENSE.md CREDITS "$FFMPEG_DIR/share/licenses/ffmpeg/"
           {
-            echo "FFmpeg $FFMPEG_VERSION, unchanged: libavcodec and libavutil, LGPL 2.1 or later."
+            echo "FFmpeg $FFMPEG_VERSION, unchanged: libavcodec, libavformat, libswresample and libavutil,"
+            echo "LGPL 2.1 or later."
             echo "Source: $SOURCE on this release's page, the same archive as"
             echo "https://ffmpeg.org/releases/$SOURCE (SHA-256 $FFMPEG_SHA256)."
             echo "Configured with: ./configure ${opts[*]} ${cross[*]}"
             echo "You may replace these DLLs with your own build of the same major versions."
           } > "$FFMPEG_DIR/share/licenses/ffmpeg/README.txt"
 
-      # What players' PCs must have for the DLLs to load: Windows' own DLLs and avutil, nothing else (a
+      # What players' PCs must have for the DLLs to load: Windows' own DLLs and the package's own, nothing else (a
       # libwinpthread-1.dll or libgcc_s_*.dll here would be missing on every player's PC).
       - name: What the DLLs import
         run: |
           ls -la "$FFMPEG_DIR/bin"
           bad=0
-          for dll in "$FFMPEG_DIR"/bin/avcodec-*.dll "$FFMPEG_DIR"/bin/avutil-*.dll; do
+          for dll in "$FFMPEG_DIR"/bin/avcodec-*.dll "$FFMPEG_DIR"/bin/avformat-*.dll \
+                     "$FFMPEG_DIR"/bin/swresample-*.dll "$FFMPEG_DIR"/bin/avutil-*.dll; do
             [ -f "$dll" ] || { echo "::error::no $(basename "$dll")"; bad=1; continue; }
             echo "$(basename "$dll"):"
             for imp in $(x86_64-w64-mingw32-objdump -p "$dll" | sed -n 's/^[[:space:]]*DLL Name: //p'); do
               case "${imp,,}" in
-                kernel32.dll|msvcrt.dll|bcrypt.dll|advapi32.dll|user32.dll|avutil-*.dll) echo "  $imp" ;;
+                kernel32.dll|msvcrt.dll|bcrypt.dll|advapi32.dll|user32.dll) echo "  $imp" ;;
+                avutil-*.dll|avcodec-*.dll|swresample-*.dll) echo "  $imp" ;;
                 *) echo "::error::$(basename "$dll") imports $imp, which players do not have"; bad=1 ;;
               esac
             done
           done
           exit $bad
 
-      # Only what a build needs: the headers, the two DLLs and the licence files (no import libraries: the runtime
+      # Only what a build needs: the headers, the four DLLs and the licence files (no import libraries: the runtime
       # opens the DLLs itself). Fixed dates and a sorted list, so the same build packs the same bytes.
       - name: Pack
         run: |
           cd "$FFMPEG_DIR"
-          files=$( { find include -type f; ls bin/avcodec-*.dll bin/avutil-*.dll; find share/licenses/ffmpeg -type f; } | LC_ALL=C sort)
+          files=$( { find include -type f; ls bin/avcodec-*.dll bin/avformat-*.dll bin/swresample-*.dll bin/avutil-*.dll
+                     find share/licenses/ffmpeg -type f; } | LC_ALL=C sort)
           printf '%s\n' "$files" | xargs touch -h -d '2026-01-01 00:00:00 UTC'
           printf '%s\n' "$files" | TZ=UTC zip -X -D -9 -q "$GITHUB_WORKSPACE/dist/$ASSET" -@
           cd "$GITHUB_WORKSPACE/dist"
