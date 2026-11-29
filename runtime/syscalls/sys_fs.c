@@ -199,6 +199,10 @@ static int mods_overlay(char* path, size_t cap)
         if (!end) break;
         m = end + 1;
     }
+    /* None of the mods has it: the game's own file, below USRDIR ("./<file>"), as index -1 */
+    const ps3_vfs_mod_hook_fn hook = s_mod_hook;
+    char own[1024];
+    if (hook && ps3_vfs_mod_path(rel, ".", 1, own, sizeof own)) hook(own + 2, -1, path);
     return 0;
 }
 
