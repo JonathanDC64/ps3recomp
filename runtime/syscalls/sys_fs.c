@@ -162,6 +162,18 @@ static int mods_overlay(char* path, size_t cap)
         struct stat st;
         if (n && ps3_vfs_mod_path(rel, m, n, alt, sizeof alt) && stat(alt, &st) == 0 &&
             (st.st_mode & S_IFMT) != S_IFDIR) {
+            /* A locked file (NPD) of the mod's, with its plain copy beside it: the plain copy, as the game's own
+             * locked files come from the player's decrypted copies (edat_mod_plain_copy). Without one, the locked
+             * file, which only a build with a decryptor reads. */
+            char plain[1024];
+            if (edat_mod_plain_copy(alt, plain, sizeof plain)) {
+                static int said_plain;
+                if (said_plain < 20) {
+                    said_plain++;
+                    fprintf(stderr, "[mods] %s: the mod's plain copy beside its locked file, %s\n", rel, plain);
+                }
+                snprintf(alt, sizeof alt, "%s", plain);
+            }
             if (said_files < 100) {
                 said_files++;
                 fprintf(stderr, "[mods] %s: %s\n", rel, alt);

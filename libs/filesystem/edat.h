@@ -35,6 +35,12 @@ extern "C" {
 /* True if the file at host_path starts with the NPD magic. Cheap: one 4-byte read. */
 int edat_is_npd(const char* host_path);
 
+/* A mod's plain copy of its locked file: for locked_path, an NPD file named "<name>.sdat" or "<name>.edat", the file
+ * "<name>" beside it when that is a regular file, not NPD, and exactly the plaintext size the locked file's header
+ * gives (the rule edat_resolve applies to the player's own decrypted copies). Mods often ship both, as the game's
+ * disc does. Its path goes into buf and 1 comes back; else 0. Nothing is decrypted. */
+int edat_mod_plain_copy(const char* locked_path, char* buf, size_t cap);
+
 /* Decrypt in_path -> out_path. 0 on success, negative on failure (reason logged).
  * Not in a build with PS3RECOMP_NO_DECRYPT, nor is edat_selftest. */
 int edat_decrypt_file(const char* in_path, const char* out_path);
