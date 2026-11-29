@@ -28,10 +28,21 @@
  * Demon's Souls' MagicOrchestra streams all of its ATRAC tracks this way and
  * takes the no-second-buffer path (IsSecondBufferNeeded = 0).
  *
+ * Stand-ins. A port gives a title its own music in an open format by handing
+ * it a stand-in track: the title's own .at3 header (fmt, fact, smpl) with the
+ * new track's length and loops, an "SBst" chunk, and a data chunk. SBst holds
+ * a version (1), the frames the track spans, and the guest path of the file to
+ * play (UTF-8, NUL-terminated). The data chunk is never decoded: each frame is
+ * read from that file instead (atrac_host.h), at the fmt chunk's rate. It may
+ * be empty, but a title handles the track as it would its own only when it is
+ * as long as the frames (zero bytes): Demon's Souls sets a loop count only on
+ * a track bigger than its first read, one it streams.
+ *
  * ponytail: no plain ATRAC3, and the second buffer is never needed.
  */
 
 #include "cellAtrac.h"
+#include "atrac_host.h"
 #include "../../runtime/ppu/ppu_memory.h"
 #include "../../third_party/at3_standalone/at3_bridge.h"
 #include <stdio.h>
@@ -47,6 +58,9 @@ typedef struct {
     u32 data_off, data_bytes;  /* the data chunk, relative to the file start */
     s32 first, end;            /* decoder-stream indices; end is exclusive   */
     s32 loop_start, loop_end;  /* same space, loop_end exclusive; -1 = none  */
+    u32 rate;                  /* the fmt chunk's samples a second           */
+    u32 standin_frames;        /* a stand-in's frames (SBst), 0 for a track   */
+    u32 standin_path;          /* its file's guest path, offset in the file   */
 } AtracTrackInfo;
 
 typedef struct {
@@ -63,6 +77,7 @@ typedef struct {
     int warned_short;
     AtracTrackInfo t;
     void* dec;
+    AtracHost* host;           /* a stand-in's file (NULL: silence)           */
     s32 pos;                   /* next decoder-stream index to output */
     s32 loop_num;              /* -1 forever, 0 none, n more laps */
     s32 next_frame;            /* frame the decoder expects next */
@@ -96,6 +111,7 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
                 memcmp(c + 8 + 24, k_at3p_guid, 16))
                 return (int)CELL_ATRAC_ERROR_UNKNOWN_FORMAT;   /* ATRAC3plus only */
             t->channels = le16(c + 10);
+            t->rate = le32(c + 12);
             t->block_align = le16(c + 20);
         } else if (!memcmp(c, "fact", 4) && cs >= 8 && o + 16 <= bytes) {
             has_fact = 1;
@@ -107,6 +123,11 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
             has_loop = 1;
             lstart = le32(c + 8 + 36 + 8);
             lend = le32(c + 8 + 36 + 12);
+        } else if (!memcmp(c, "SBst", 4) && cs >= 9 && o + 8 + cs <= bytes && le32(c + 8) == 1) {
+            const u8* path = c + 16;
+            if (!memchr(path, 0, cs - 8) || !le32(c + 12)) return (int)CELL_ATRAC_ERROR_ILLEGAL_DATA;
+            t->standin_frames = le32(c + 12);
+            t->standin_path = o + 16;
         } else if (!memcmp(c, "data", 4)) {
             t->data_off = o + 8;
             t->data_bytes = cs;
@@ -115,7 +136,7 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
     }
     if (!t->data_off || !t->block_align || t->channels < 1 || t->channels > 2)
         return (int)CELL_ATRAC_ERROR_ILLEGAL_DATA;
-    const s32 stream = (s32)(t->data_bytes / t->block_align) * AT3P_SAMPLES;
+    const s32 stream = (s32)(t->standin_frames ? t->standin_frames : t->data_bytes / t->block_align) * AT3P_SAMPLES;
     t->first = (s32)off1 + AT3P_DELAY;
     t->end = has_fact ? t->first + (s32)total : stream;
     if (t->end > stream) t->end = stream;
@@ -140,6 +161,13 @@ static AtracSlot* slot_of(u32 handle_ea)
 static int decode_frame(AtracSlot* s, s32 k)
 {
     if (s->pcm_frame == k) return 0;
+    if (s->t.standin_frames) {
+        /* A stand-in: the frame's samples from its file (the first audible one is the file's first) */
+        if (s->host) atrac_host_read(s->host, (s64)k * AT3P_SAMPLES - s->t.first, AT3P_SAMPLES, s->pcm[0], s->pcm[1]);
+        else memset(s->pcm, 0, sizeof(s->pcm));
+        s->pcm_frame = k;
+        return 0;
+    }
     if (s->next_frame > k) {
         at3p_flush(s->dec);
         s->next_frame = k > 0 ? k - 1 : 0;
@@ -173,6 +201,7 @@ static int looping(const AtracSlot* s) { return s->t.loop_start >= 0 && s->loop_
 static void slot_free(AtracSlot* s)
 {
     if (s->dec) at3p_close(s->dec);
+    atrac_host_close(s->host);
     free(s->img);
     memset(s, 0, sizeof(*s));
 }
@@ -243,11 +272,14 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
     s->pos = t.first;
     s->next_frame = 0;         /* start of the stream, like the console */
     s->pcm_frame = -1;
+    if (t.standin_frames) s->host = atrac_host_open((const char*)img + t.standin_path, t.rate);
     if (puiWorkMemByte) vm_write32(puiWorkMemByte, 0x1000);
     fprintf(stderr, "[cellAtrac] SetData handle=0x%08X ch=%u frames=%u first=%d end=%d loop=[%d,%d)"
                     " %s %u/%u bytes, ring %u\n",
-            pHandle, t.channels, t.data_bytes / t.block_align, t.first, t.end,
-            t.loop_start, t.loop_end, s->streaming ? "streaming" : "on memory",
+            pHandle, t.channels, t.standin_frames ? t.standin_frames : t.data_bytes / t.block_align, t.first, t.end,
+            t.loop_start, t.loop_end,
+            t.standin_frames ? (s->streaming ? "a stand-in, streaming" : "a stand-in, on memory")
+                             : s->streaming ? "streaming" : "on memory",
             have, total, s->buf_size);
     return CELL_OK;
 }

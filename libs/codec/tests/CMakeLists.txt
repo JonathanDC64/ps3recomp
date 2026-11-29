@@ -15,6 +15,12 @@ add_executable(test_cellPamf test_cellPamf.c)
 target_include_directories(test_cellPamf PRIVATE "${PROJECT_SOURCE_DIR}/include")
 add_test(NAME pamf_reader COMMAND test_cellPamf)
 
+# cellAtrac's stand-in tracks: a WAV in place of an ATRAC3plus track, through the title's API.
+add_executable(test_atrac_standin test_atrac_standin.c ../atrac_host.c)
+target_include_directories(test_atrac_standin PRIVATE "${PROJECT_SOURCE_DIR}/include")
+target_link_libraries(test_atrac_standin PRIVATE ${VDEC_TEST_LIBS})
+add_test(NAME atrac_standin COMMAND test_atrac_standin)
+
 if(NOT PS3RECOMP_FFMPEG_RUNTIME)
     return()
 endif()
