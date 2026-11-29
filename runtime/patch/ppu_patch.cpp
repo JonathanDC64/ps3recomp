@@ -219,11 +219,22 @@ std::string trim(const std::string& s)
     return s.substr(a, b - a);
 }
 
-/* Whether a quote at t[k] starts a quoted scalar: at the start of a value (the text's start, or after a blank, a '['
- * or a ','). An apostrophe inside a word ("Don't") is text. */
-bool quote_starts(const std::string& t, size_t k)
+/* Whether a quote at t[k] starts a quoted scalar: at the start of a value, as in YAML. That is the text's start
+ * (`from`), after '[' or ',' (in a flow list), after ": " or "- ", or after an anchor ("&name "). Elsewhere it is
+ * text, as in "Don't" or 'a 5" screen'. */
+bool quote_starts(const std::string& t, size_t k, size_t from = 0)
 {
-    return k == 0 || strchr(" \t[,", t[k - 1]) != nullptr;
+    size_t p = k;
+    while (p > from && (t[p - 1] == ' ' || t[p - 1] == '\t')) p--;
+    if (p == from) return true;
+    const char c = t[p - 1];
+    if (c == '[' || c == ',') return true;
+    if (p == k) return false;   /* (no blank before it) */
+    if (c == ':') return true;
+    if (c == '-' && (p - 1 == from || t[p - 2] == ' ' || t[p - 2] == '\t')) return true;
+    size_t w = p;   /* the word before it: an anchor or a tag */
+    while (w > from && t[w - 1] != ' ' && t[w - 1] != '\t') w--;
+    return t[w] == '&' || t[w] == '!';
 }
 
 /* Past a quoted scalar's closing quote: k at its opening quote; npos when it isn't closed in t */
@@ -325,7 +336,7 @@ private:
                     else if (c == quote && quote == '\'' && k + 1 < raw.size() && raw[k + 1] == '\'') k++;
                     else if (c == quote) quote = 0;
                 } else if (c == '"' || c == '\'') {
-                    if (k == (size_t)indent || strchr(" \t[,:-", raw[k - 1])) quote = c;
+                    if (quote_starts(raw, k, (size_t)indent)) quote = c;
                 } else if (c == '#' && (k == (size_t)indent || raw[k - 1] == ' ' || raw[k - 1] == '\t')) {
                     cut = k;
                     break;
