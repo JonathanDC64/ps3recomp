@@ -167,6 +167,16 @@ jobs:
         if: ${{ !cancelled() && steps.py.outcome == 'success' }}
         run: python tools/check_ppu_scaffold.py
 
+      # Patch files for the running program (runtime/patch/ppu_patch.cpp, docs/PATCHES.md): the key, every write
+      # type, what is left out.
+      - name: Run the patch file test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W3 /WX /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_ppu_patch.exe runtime/patch/ppu_patch.cpp runtime/patch/tests/test_ppu_patch.cpp
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_ppu_patch.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # cellAudio's peak limiter on the finished mix (libs/audio/audio_limit.h), alone.
       - name: Run the audio limiter test
         if: ${{ !cancelled() }}
