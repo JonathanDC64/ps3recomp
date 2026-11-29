@@ -640,6 +640,14 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
           /tmp/test_np_nat
 
+      # Patch files for the running program (runtime/patch/ppu_patch.cpp,
+      # docs/PATCHES.md): the key, every write type, what is left out.
+      - name: Run the patch file test
+        if: ${{ !cancelled() }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} -std=c++17 -Wall -Wextra -Werror -I include -o /tmp/test_ppu_patch runtime/patch/ppu_patch.cpp runtime/patch/tests/test_ppu_patch.cpp
+          /tmp/test_ppu_patch
+
       # UPnP port mapping (net_upnp.c, with miniupnpc from third_party/miniupnpc
       # and the definitions CMakeLists.txt gives it): the address check, the
       # gates, and one short search, which finds no router here. Then the same

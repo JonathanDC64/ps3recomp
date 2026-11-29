@@ -35,6 +35,7 @@
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ps3emu/ppu_lift.h"   /* ppu_context, the vm_* prototypes, function_table: the lift's fixed part */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */
+#include "ps3emu/ppu_patch.h"   /* patch files: ppu_patch_load once the segments are in */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
@@ -3941,8 +3942,10 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
         loaded++;
     }
-    free(file);
     fprintf(stderr, "[ppu] loaded %d PT_LOAD segments, entry OPD 0x%08X\n", loaded, entry);
+    /* Patch files (PS3_PATCHES, ppu_patch.h): their data changes, before any guest code runs */
+    ppu_patch_load(file, (size_t)sz, vm_base);
+    free(file);
 
     /* Arm PPU_GUARD_EA here as well as in lv2_syscall. The syscall path only
      * runs once the guest CRT is already going, which misses anything the CRT
