@@ -1093,7 +1093,8 @@ jobs:
       # added). The movie test missing means CMake did not find the libraries,
       # which must fail, not skip. With libavformat and libswresample too, a
       # stand-in track's FLAC through FFmpeg's readers (atrac_host.c), which
-      # must pass, not skip.
+      # must pass, not skip; and cellAtrac's stand-ins with WAVs, read by
+      # atrac_host.c itself.
       - name: Run the codec tests with FFmpeg (movies)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
@@ -1101,10 +1102,12 @@ jobs:
           cmake -S . -B build-codec -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DPS3RECOMP_BUILD_TESTS=ON -DPS3RECOMP_FFMPEG_RUNTIME=ON
           cmake --build build-codec --target test_sail_movie test_vdec_stub test_vdec_ffmpeg test_cellPamf \
-            test_atrac_host_ffmpeg
+            test_atrac_host_ffmpeg test_atrac_standin
           ctest --test-dir build-codec -N -R sail_movie_play | grep -q sail_movie_play
-          ctest --test-dir build-codec -R "sail_movie|vdec|pamf|atrac_host" --output-on-failure | tee codec-tests.txt
+          ctest --test-dir build-codec -R "sail_movie|vdec|pamf|atrac_host|atrac_standin" --output-on-failure \
+            | tee codec-tests.txt
           grep -q "atrac_host_ffmpeg .*Passed" codec-tests.txt
+          grep -q "atrac_standin .*Passed" codec-tests.txt
           grep -q "sail_movie_file .*Passed" codec-tests.txt
 
       # ---- sccache: its counts, and its cache from a push to master -------------------------------------------

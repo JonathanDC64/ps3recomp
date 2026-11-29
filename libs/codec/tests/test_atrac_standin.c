@@ -9,7 +9,10 @@
  *   * with one loop, the second lap is the first again;
  *   * with a silent data chunk the title streams in, the same samples and loop;
  *   * a WAV at half the track's rate plays resampled, as long as the track;
- *   * a missing file plays silence for the track's length.
+ *   * a missing file plays silence for the track's length;
+ *   * WAVs read straight (atrac_host_open): an odd-sized fmt chunk and its pad byte, and a chunk before the data;
+ *     none for a chunk that would end past the file (a size of 2^31 or more once looped forever on Windows, where
+ *     a long is 32 bits), 8-bit PCM, or no data chunk.
  * No ATRAC3plus frame is decoded, so the decoder's bridge is stubbed here.
  */
 #undef NDEBUG   /* the checks call the API: they must run in a release build too */
@@ -109,6 +112,39 @@ static void write_wav(const char* path, uint32_t rate, uint32_t samples)
     fwrite(hdr, 4, 11, f);
     for (uint32_t i = 0; i < samples; i++) {
         const short l = (short)((int)(i % 2000) * 16 - 16000), r = (short)(-(int)(i % 3000) * 10 + 15000);
+        fwrite(&l, 2, 1, f);
+        fwrite(&r, 2, 1, f);
+    }
+    fclose(f);
+}
+
+/* A WAV of 16-bit stereo `samples` at 44.1 kHz from parts: the fmt chunk's size (16, or 17 with a pad byte after),
+ * its bits, and a chunk before the data whose size field says `junk` (its body: min(junk, 64) bytes) */
+static void write_wav_parts(const char* path, uint32_t fmt_size, uint32_t bits, uint32_t junk, uint32_t samples,
+                            int with_data)
+{
+    FILE* f = fopen(path, "wb");
+    assert(f);
+    uint8_t b[256], *p = b;
+    tag(&p, "RIFF");
+    p32(&p, 0);   /* (not read) */
+    tag(&p, "WAVE");
+    tag(&p, "fmt ");
+    p32(&p, fmt_size);
+    p16(&p, 1); p16(&p, 2); p32(&p, 44100); p32(&p, 44100 * 2 * bits / 8); p16(&p, 2 * bits / 8); p16(&p, bits);
+    for (uint32_t i = 16; i < fmt_size; i++) *p++ = 0xEE;
+    if (fmt_size & 1) *p++ = 0;   /* the pad byte */
+    tag(&p, "junk");
+    p32(&p, junk);
+    for (uint32_t i = 0; i < junk && i < 64; i++) *p++ = 0xAB;
+    if (junk < 64 && (junk & 1)) *p++ = 0;
+    if (with_data) {
+        tag(&p, "data");
+        p32(&p, samples * 4);
+    }
+    fwrite(b, 1, (size_t)(p - b), f);
+    for (uint32_t i = 0; with_data && i < samples; i++) {
+        const short l = (short)(i * 7), r = (short)-(int)(i * 5);
         fwrite(&l, 2, 1, f);
         fwrite(&r, 2, 1, f);
     }
@@ -237,6 +273,27 @@ int main(void)
     assert(n4 == N);
     for (u32 i = 0; i < 2 * N; i++) assert(quiet[i] == 0.0f);
     printf("no file: %u samples of silence\n", n4);
+
+    /* WAVs read straight: the chunks found from each one's end, the pad byte after an odd one skipped */
+    char odd[600];
+    snprintf(odd, sizeof odd, "%s/test_atrac_standin_odd.wav", dir);
+    write_wav_parts(odd, 17, 16, 5, 1000, 1);
+    AtracHost* ah = atrac_host_open("/dev_bdvd/test_atrac_standin_odd.wav", 44100);
+    assert(ah && atrac_host_length(ah) == 1000);
+    float wl[1000], wr[1000];
+    atrac_host_read(ah, 0, 1000, wl, wr);
+    for (u32 i = 0; i < 1000; i++) assert(wl[i] == (float)(short)(i * 7) / 32768.0f && wr[i] == (float)(short)-(int)(i * 5) / 32768.0f);
+    atrac_host_close(ah);
+    write_wav_parts(odd, 16, 16, 0xFFFFFFF8u, 1000, 1);   /* past the file's end: it once seeked back onto itself */
+    assert(!atrac_host_open("/dev_bdvd/test_atrac_standin_odd.wav", 44100));
+    write_wav_parts(odd, 16, 16, 0x80000000u, 1000, 1);
+    assert(!atrac_host_open("/dev_bdvd/test_atrac_standin_odd.wav", 44100));
+    write_wav_parts(odd, 16, 8, 4, 1000, 1);   /* 8-bit PCM: not one this reads */
+    assert(!atrac_host_open("/dev_bdvd/test_atrac_standin_odd.wav", 44100));
+    write_wav_parts(odd, 16, 16, 4, 0, 0);   /* no data chunk */
+    assert(!atrac_host_open("/dev_bdvd/test_atrac_standin_odd.wav", 44100));
+    remove(odd);
+    printf("WAVs: an odd fmt chunk read, a chunk past the end, 8-bit PCM and no data refused\n");
 
     cellAtracDeleteDecoder(H);
     free(once);
