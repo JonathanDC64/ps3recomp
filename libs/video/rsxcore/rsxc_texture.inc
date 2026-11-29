@@ -564,13 +564,14 @@ static void tex_res_release(VPTexSlot* t)
 }
 
 /* vp_upload_tex_slot for a texture the port draws its own image in place of (rsx_texture_override.h): the image
- * into the slot as a texture of its own format (RGBA8 or BC1-3), size and levels. The slot keeps the guest
+ * into the slot as a texture of its own format (RGBA8 or BC1-3), size and levels. pack: the hook for every
+ * texture (a texture pack) gave it. The slot keeps the guest
  * texture's shape, offset and checksum, so the cache finds it, and re-uploads it, as it would the guest's; draws
  * view it through tov_lv and tov_fmt (rsxc_frame.inc). The port's images change rarely (another pad picked up),
  * and a texture pack's go with their textures, so the slot's texture is made anew each time, the old one going
  * with the last batch's fence as any other. -1 to try again next frame. */
 static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 fmt, u32 nlv, u32 nb,
-                              const rsx_texture_override_image* im)
+                              const rsx_texture_override_image* im, int pack)
 {
     extern uint8_t* vm_base;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
@@ -619,8 +620,8 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     for (u32 l = 0, lw = im->width, lh = im->height; l < lv; l++) {
         for (u32 y = 0; y < rows[l]; y++, src += row[l])
             memcpy(mapped + at[l] + (u64)y * pitch[l], src, row[l]);
-        fp.width = lw;
-        fp.height = lh;
+        fp.width = block ? (lw + 3u) & ~3u : lw;    /* (BC: whole blocks, as a copyable footprint has them; */
+        fp.height = block ? (lh + 3u) & ~3u : lh;   /*  a pack's chain goes down to 1x1) */
         fp.row_pitch = pitch[l];
         fp.offset = up_at + at[l];
         gpu_cmd_copy_buf_to_tex(s_rc_cmd, t->tex, l, 0, 0, 0, up, &fp);
@@ -642,7 +643,7 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = 0; t->used = 1; t->face_bytes = nb; t->lv = nlv;
     t->tov_lv = lv; t->tov_fmt = (u32)gf; t->tov_redo = 0;
-    t->tov_pack = !rsx_texture_override_watched(w, h, fmt);   /* (the hook for every texture gave it) */
+    t->tov_pack = pack;
     { const float sx = (float)im->width / (float)w, sy = (float)im->height / (float)h;
       t->tov_scale = sx > sy ? sx : sy; }
     tcj_order_add(slot);
@@ -903,9 +904,18 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (!cube) {
         rsx_texture_override_image ovr;
         const u32 nb0 = dxt ? blkrow * blkrows : w * h * bpp;
-        if (rsx_texture_override_ask(vm_base + off, nb0, w, h, fmt, &ovr) == 1 &&
-            (ovr.format == RSX_TEXTURE_OVERRIDE_RGBA8 || !((ovr.width | ovr.height) & 3u)))   /* (BC: 4x4 blocks) */
-            return vp_upload_override(slot, key_off, off, w, h, fmt, nlv, nb0, &ovr);
+        const int got = rsx_texture_override_ask(vm_base + off, nb0, w, h, fmt, &ovr);
+        if (got >= 1 &&
+            (ovr.format == RSX_TEXTURE_OVERRIDE_RGBA8 || !((ovr.width | ovr.height) & 3u))) {   /* (BC: 4x4 blocks) */
+            const int r = vp_upload_override(slot, key_off, off, w, h, fmt, nlv, nb0, &ovr, got == 2);
+            if (r >= 0 || got == 1) return r;
+            /* A pack's image that can't be made here (no memory, larger than the device takes): the guest's own,
+             * which stays until its bytes change, rather than an empty unit and the file read again each frame. */
+            { static int n = 0;
+              if (n < 8 && ++n)
+                  fprintf(stderr, "[TEX] the texture pack's %ux%u image for 0x%X %ux%u can't be made: the game's "
+                          "own%c", ovr.width, ovr.height, key_off, w, h, 10); }
+        }
     }
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any

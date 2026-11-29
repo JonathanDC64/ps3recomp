@@ -28,6 +28,20 @@ static void put32(unsigned char* p, unsigned v)
     p[3] = (unsigned char)(v >> 24);
 }
 
+/* A watched shape's own hook: an image for the bytes it knows (first byte 0x5A), the guest's for the others. */
+static unsigned char s_mine[4 * 4 * 4];
+static int s_own_calls;
+static int own(void* user, const uint8_t* guest, uint32_t bytes, uint32_t w, uint32_t h, uint32_t fmt,
+               rsx_texture_override_image* out)
+{
+    (void)user; (void)bytes; (void)w; (void)h; (void)fmt;
+    s_own_calls++;
+    if (guest[0] != 0x5A) return 0;
+    out->rgba = s_mine;
+    out->width = out->height = 4;
+    return 1;
+}
+
 int main(void)
 {
     /* The hash: fixed values, which a port's own copy of it must give too */
@@ -77,26 +91,44 @@ int main(void)
 
     assert(rsx_texture_pack_open(dir) == 1);
     rsx_texture_override_image im;
-    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 1);
+    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 2);   /* (the pack's hook) */
     assert(im.format == RSX_TEXTURE_OVERRIDE_BC1);
     assert(im.width == 16 && im.height == 16 && im.levels == 2);
     assert(((const unsigned char*)im.rgba)[0] == 128);
-    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0xA6, &im) == 1);   /* linear bit set */
+    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0xA6, &im) == 2);   /* linear bit set */
     /* Kept: other bytes, another size, a format that is not DXT */
     guest[3] ^= 1;
     assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 0);
     guest[3] ^= 1;
     assert(rsx_texture_override_ask(guest, sizeof guest, 8, 4, 0x86, &im) == 0);
     assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x85, &im) == 0);
-    /* A watched shape still asks its own hook first, and the pack's hook doesn't make a shape watched */
+    /* The pack's hook doesn't make a shape watched. A watched shape asks its own hook first: its image for the
+     * bytes it knows, and the pack's for a texture of that shape it doesn't know (the pack's file is still drawn
+     * when the port watches its shape for another texture). */
     assert(!rsx_texture_override_watched(8, 8, 0x86));
+    assert(rsx_texture_override_watch(8, 8, 0x86, own, NULL));
+    assert(rsx_texture_override_watched(8, 8, 0x86));
+    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 2);
+    assert(s_own_calls == 1 && im.format == RSX_TEXTURE_OVERRIDE_BC1 && im.width == 16);
+    {
+        unsigned char known[sizeof guest];
+        memcpy(known, guest, sizeof known);
+        known[0] = 0x5A;
+        assert(rsx_texture_override_ask(known, sizeof known, 8, 8, 0x86, &im) == 1);   /* its own image wins */
+        assert(s_own_calls == 2 && im.rgba == s_mine);
+    }
+    guest[3] ^= 1;   /* neither knows it: the guest's */
+    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 0);
+    guest[3] ^= 1;
+    assert(rsx_texture_override_watch(8, 8, 0x86, NULL, NULL));
+    puts("PASS: a watched shape's hook first, then the pack's");
     /* Switched off and on again: the game's own texture, then the pack's; each switch moves the epoch */
     const uint32_t e0 = rsx_texture_pack_epoch();
     assert(rsx_texture_pack_toggle() == 0);
     assert(rsx_texture_pack_epoch() == e0 + 1);
     assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 0);
     assert(rsx_texture_pack_toggle() == 1);
-    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 1);
+    assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == 2);
     /* Closed: nothing is asked */
     assert(rsx_texture_pack_open(NULL) == 0);
     assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == -1);
