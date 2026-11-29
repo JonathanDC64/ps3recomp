@@ -7,10 +7,14 @@
  * Any other file goes through FFmpeg's readers when the runtime has them (ffmpeg_runtime.h, ps3_ffmpeg_formats):
  * FLAC, Ogg Vorbis, Opus and the rest. It is decoded as the reads come, at the track's rate in stereo
  * (libswresample), and what is decoded is kept (16-bit), so a loop back to an earlier sample is a copy. Up to
- * kMaxMinutes of it: past that, silence.
+ * kMaxMinutes of it: past that, silence. A file whose sound changes part way (a chained Ogg: stereo, then mono, or
+ * another rate) gets a resampler for each part.
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS   /* fopen, _wfopen */
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L   /* fseeko, ftello and off_t in a strict ISO C build */
 #endif
 #include "atrac_host.h"
 
@@ -51,6 +55,8 @@ struct AtracHost {
     SwrContext* swr;
     AVPacket* pkt;
     AVFrame* frame;
+    AVChannelLayout swr_layout;   /* what the resampler takes: the decoder's frames' layout, format and rate */
+    int swr_fmt, swr_rate;
     int stream, draining, ended;
     s16* pcm;
     size_t pcm_frames, pcm_cap;
@@ -65,10 +71,41 @@ static void ff_free(AtracHost* h)
     if (h->frame) h->ff->av_frame_free(&h->frame);
     if (h->pkt) h->ff->av_packet_free(&h->pkt);
     if (h->swr) h->fx->swr_free(&h->swr);
+    h->fx->av_channel_layout_uninit(&h->swr_layout);
     if (h->dec) h->ff->avcodec_free_context(&h->dec);
     if (h->fmtc) h->fx->avformat_close_input(&h->fmtc);
     free(h->pcm);
     h->pcm = NULL;
+}
+
+/* A resampler for frames of this layout, format and rate, to stereo 16-bit at the track's rate, in place of the one
+ * there was. 0 when it can't be set up (then there is none). */
+static int ff_resampler(AtracHost* h, const AVChannelLayout* layout, int fmt, int rate)
+{
+    AVChannelLayout in, out;
+    memset(&in, 0, sizeof in);
+    memset(&out, 0, sizeof out);
+    if (h->swr) h->fx->swr_free(&h->swr);
+    h->fx->av_channel_layout_uninit(&h->swr_layout);
+    if (layout->order == AV_CHANNEL_ORDER_UNSPEC || h->fx->av_channel_layout_copy(&in, layout) < 0)
+        h->fx->av_channel_layout_default(&in, layout->nb_channels);
+    h->fx->av_channel_layout_default(&out, 2);
+    const int ok = rate > 0 && in.nb_channels > 0 &&
+                   h->fx->swr_alloc_set_opts2(&h->swr, &out, AV_SAMPLE_FMT_S16, (int)h->rate, &in,
+                                              (enum AVSampleFormat)fmt, rate, 0, NULL) >= 0 &&
+                   h->fx->swr_init(h->swr) >= 0;
+    h->fx->av_channel_layout_uninit(&in);
+    h->fx->av_channel_layout_uninit(&out);
+    if (!ok) {
+        if (h->swr) h->fx->swr_free(&h->swr);
+        return 0;
+    }
+    if (h->fx->av_channel_layout_copy(&h->swr_layout, layout) < 0) memset(&h->swr_layout, 0, sizeof h->swr_layout);
+    h->swr_fmt = fmt;
+    h->swr_rate = rate;
+    h->src_rate = (u32)rate;
+    h->channels = (u32)layout->nb_channels;
+    return 1;
 }
 
 /* in_count samples of the decoder's (NULL, 0: what the resampler still holds) onto the end of pcm */
@@ -106,7 +143,23 @@ static int ff_step(AtracHost* h)
     for (;;) {
         int r = h->ff->avcodec_receive_frame(h->dec, h->frame);
         if (r == 0) {
-            ff_put(h, (const u8* const*)h->frame->extended_data, h->frame->nb_samples);
+            const AVFrame* f = h->frame;
+            /* Sound that changes part way: what the old resampler holds, then a new one for the rest */
+            if (f->format != h->swr_fmt || f->sample_rate != h->swr_rate ||
+                h->fx->av_channel_layout_compare(&f->ch_layout, &h->swr_layout) != 0) {
+                ff_put(h, NULL, 0);
+                if (!ff_resampler(h, &f->ch_layout, f->format, f->sample_rate)) {
+                    fprintf(stderr, "[cellAtrac] stand-in: the sound changes to %d Hz %d ch, which can't be "
+                                    "resampled; the rest is silence\n", f->sample_rate, f->ch_layout.nb_channels);
+                    h->ff->av_frame_unref(h->frame);
+                    h->ended = 1;
+                    return 0;
+                }
+                if (h->pcm_frames)
+                    fprintf(stderr, "[cellAtrac] stand-in: the sound changes to %d Hz %d ch part way\n",
+                            f->sample_rate, f->ch_layout.nb_channels);
+            }
+            ff_put(h, (const u8* const*)f->extended_data, f->nb_samples);
             h->ff->av_frame_unref(h->frame);
             return 1;
         }
@@ -134,35 +187,24 @@ static int ff_open(AtracHost* h, const char* path)
     if (!h->ff || !h->fx) return 0;
     const AVCodec* codec = NULL;
     const AVStream* st;
-    AVChannelLayout in, out;
     int ok;
     if (h->fx->avformat_open_input(&h->fmtc, path, NULL, NULL) < 0) {
         h->fmtc = NULL;
         return 0;
     }
     if (h->fx->avformat_find_stream_info(h->fmtc, NULL) < 0 ||
-        (h->stream = h->fx->av_find_best_stream(h->fmtc, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0)) < 0 || !codec)
+        (h->stream = h->fx->av_find_best_stream(h->fmtc, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0)) < 0 || !codec ||
+        !ps3_ffmpeg_own_decoder(codec))
         goto fail;
     st = h->fmtc->streams[h->stream];
     h->dec = h->ff->avcodec_alloc_context3(codec);
     if (!h->dec || h->fx->avcodec_parameters_to_context(h->dec, st->codecpar) < 0 ||
         h->ff->avcodec_open2(h->dec, codec, NULL) < 0)
         goto fail;
-    memset(&in, 0, sizeof in);
-    memset(&out, 0, sizeof out);
-    if (h->dec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC || h->fx->av_channel_layout_copy(&in, &h->dec->ch_layout) < 0)
-        h->fx->av_channel_layout_default(&in, h->dec->ch_layout.nb_channels);
-    h->fx->av_channel_layout_default(&out, 2);
-    ok = h->fx->swr_alloc_set_opts2(&h->swr, &out, AV_SAMPLE_FMT_S16, (int)h->rate, &in, h->dec->sample_fmt,
-                                    h->dec->sample_rate, 0, NULL) >= 0 &&
-         h->fx->swr_init(h->swr) >= 0;
-    h->fx->av_channel_layout_uninit(&in);
-    h->fx->av_channel_layout_uninit(&out);
+    ok = ff_resampler(h, &h->dec->ch_layout, h->dec->sample_fmt, h->dec->sample_rate);
     h->pkt = h->ff->av_packet_alloc();
     h->frame = h->ff->av_frame_alloc();
     if (!ok || !h->pkt || !h->frame) goto fail;
-    h->src_rate = (u32)h->dec->sample_rate;
-    h->channels = (u32)h->dec->ch_layout.nb_channels;
     /* The length the file says (decoding has the last word: a read past what it gives is silence) */
     if (st->duration > 0 && st->time_base.den)
         h->length = (s64)((double)st->duration * st->time_base.num / st->time_base.den * h->rate);
@@ -218,20 +260,51 @@ int atrac_host_path(const char* guest, char* out, size_t cap)
     return 1;
 }
 
-/* A WAV's format and data: 1 when it is one this reads. */
+/* 64-bit file positions (a long is 32 bits on Windows) */
+static int seek_to(FILE* f, u64 at)
+{
+#ifdef _WIN32
+    return _fseeki64(f, (long long)at, SEEK_SET);
+#else
+    return fseeko(f, (off_t)at, SEEK_SET);
+#endif
+}
+
+static s64 file_size(FILE* f)
+{
+#ifdef _WIN32
+    return _fseeki64(f, 0, SEEK_END) ? -1 : (s64)_ftelli64(f);
+#else
+    return fseeko(f, 0, SEEK_END) ? -1 : (s64)ftello(f);
+#endif
+}
+
+/* A WAV's format and data: 1 when it is one this reads. Each chunk is found from the last one's end (its size, and the
+ * pad byte after an odd one), and must end inside the file, but for the data, which is read as far as the file goes. */
 static int wav_open(AtracHost* h)
 {
     u8 head[12];
     if (fread(head, 1, 12, h->f) != 12 || memcmp(head, "RIFF", 4) || memcmp(head + 8, "WAVE", 4)) return 0;
+    const s64 end = file_size(h->f);
+    if (end < 12) return 0;
     int have_fmt = 0;
-    for (;;) {
+    for (u64 at = 12;;) {
         u8 c[8];
-        if (fread(c, 1, 8, h->f) != 8) return 0;
+        if (at + 8 > (u64)end || seek_to(h->f, at) || fread(c, 1, 8, h->f) != 8) return 0;
         const u32 size = rd32le(c + 4);
+        const u64 body = at + 8;
+        if (!memcmp(c, "data", 4)) {
+            if (!have_fmt) return 0;
+            h->data_off = body;
+            h->frames = size / h->bytes_per_frame;
+            if (((u64)end - body) / h->bytes_per_frame < h->frames) h->frames = ((u64)end - body) / h->bytes_per_frame;
+            return 1;
+        }
+        if (body + size > (u64)end) return 0;
+        at = body + size + (size & 1);
         if (!memcmp(c, "fmt ", 4)) {
             u8 fm[40] = {0};
             if (size < 16 || fread(fm, 1, size < 40 ? size : 40, h->f) != (size < 40 ? size : 40)) return 0;
-            if (size > 40 && fseek(h->f, (long)(size - 40), SEEK_CUR)) return 0;
             u32 tag = rd16le(fm);
             if (tag == 0xFFFE && size >= 40) tag = rd16le(fm + 24);   /* EXTENSIBLE: its subformat's first word */
             h->channels = rd16le(fm + 2);
@@ -245,20 +318,6 @@ static int wav_open(AtracHost* h)
             if (h->channels < 1 || h->channels > 8 || h->src_rate < 8000 || h->src_rate > 384000) return 0;
             h->bytes_per_frame = h->channels * (bits / 8);
             have_fmt = 1;
-        } else if (!memcmp(c, "data", 4)) {
-            if (!have_fmt) return 0;
-            const long at = ftell(h->f);
-            if (at < 0) return 0;
-            h->data_off = (u64)at;
-            h->frames = size / h->bytes_per_frame;
-            if (!fseek(h->f, 0, SEEK_END)) {   /* (a data size past the file's end: as much as there is) */
-                const long end = ftell(h->f);
-                if (end > at && (u64)(end - at) / h->bytes_per_frame < h->frames)
-                    h->frames = (u64)(end - at) / h->bytes_per_frame;
-            }
-            return 1;
-        } else if (fseek(h->f, (long)(size + (size & 1)), SEEK_CUR)) {
-            return 0;
         }
     }
 }
@@ -290,7 +349,7 @@ AtracHost* atrac_host_open(const char* guest, u32 rate)
 #endif
         fprintf(stderr, "[cellAtrac] stand-in: %s %s; silence\n", path,
                 readers ? "is not a sound file FFmpeg reads"
-                        : "is not a WAV of 16- or 24-bit or float PCM, and FFmpeg's readers aren't loaded");
+                        : "is not a WAV of 16-, 24- or 32-bit PCM or 32-bit float, and FFmpeg's readers aren't loaded");
         free(h);
         return NULL;
     }
@@ -323,11 +382,7 @@ static void read_src(AtracHost* h, s64 from, u32 n, float* l, float* r)
         h->buf = nb;
         h->buf_cap = bytes;
     }
-#ifdef _WIN32
-    if (_fseeki64(h->f, (long long)(h->data_off + (u64)lo * h->bytes_per_frame), SEEK_SET)) return;
-#else
-    if (fseeko(h->f, (off_t)(h->data_off + (u64)lo * h->bytes_per_frame), SEEK_SET)) return;
-#endif
+    if (seek_to(h->f, h->data_off + (u64)lo * h->bytes_per_frame)) return;
     const size_t got = fread(h->buf, 1, bytes, h->f) / h->bytes_per_frame;
     const u32 bps = h->bytes_per_frame / h->channels;
     for (size_t i = 0; i < got; i++) {
