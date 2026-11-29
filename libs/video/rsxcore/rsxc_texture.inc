@@ -564,15 +564,22 @@ static void tex_res_release(VPTexSlot* t)
 }
 
 /* vp_upload_tex_slot for a texture the port draws its own image in place of (rsx_texture_override.h): the image
- * into the slot as an RGBA8 texture of its own size and levels. The slot keeps the guest texture's shape, offset
- * and checksum, so the cache finds it, and re-uploads it, as it would the guest's; draws view it through tov_lv
- * (rsxc_frame.inc). The port's images change rarely (another pad picked up), so the slot's texture is made anew
- * each time, the old one going with the last batch's fence as any other. -1 to try again next frame. */
+ * into the slot as a texture of its own format (RGBA8 or BC1-3), size and levels. The slot keeps the guest
+ * texture's shape, offset and checksum, so the cache finds it, and re-uploads it, as it would the guest's; draws
+ * view it through tov_lv and tov_fmt (rsxc_frame.inc). The port's images change rarely (another pad picked up),
+ * and a texture pack's go with their textures, so the slot's texture is made anew each time, the old one going
+ * with the last batch's fence as any other. -1 to try again next frame. */
 static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 fmt, u32 nlv, u32 nb,
                               const rsx_texture_override_image* im)
 {
     extern uint8_t* vm_base;
     VPTexSlot* t = &s_d3d.vp_tex[slot];
+    /* The format: its gpu_format, and per level its row (texels or 4x4 blocks) and row count */
+    gpu_format gf = GPU_FORMAT_R8G8B8A8_UNORM;
+    u32 block = 0;   /* bytes a 4x4 block; 0: RGBA8, 4 bytes a texel */
+    if (im->format == RSX_TEXTURE_OVERRIDE_BC1) { gf = GPU_FORMAT_BC1_UNORM; block = 8; }
+    else if (im->format == RSX_TEXTURE_OVERRIDE_BC2) { gf = GPU_FORMAT_BC2_UNORM; block = 16; }
+    else if (im->format == RSX_TEXTURE_OVERRIDE_BC3) { gf = GPU_FORMAT_BC3_UNORM; block = 16; }
     u32 lv = im->levels;
     { u32 most = 1;
       for (u32 s = im->width > im->height ? im->width : im->height; s > 1; s >>= 1) most++;
@@ -585,18 +592,20 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     td.width = im->width; td.height = im->height;
     td.layers = 1;
     td.mips = (uint16_t)lv;
-    td.format = GPU_FORMAT_R8G8B8A8_UNORM; td.samples = 1;
+    td.format = gf; td.samples = 1;
     td.use = GPU_USE_SAMPLED | GPU_USE_COPY_DST;
     td.state = GPU_STATE_COPY_DEST;
     if (!tex_res_create(t, &td)) return -1;
     /* Each level's rows on a 256-byte pitch, each level at a 512-byte boundary (a placed footprint's). */
     u64 at[16];
-    u32 pitch[16];
+    u32 pitch[16], row[16], rows[16];
     u64 total = 0;
     for (u32 l = 0, lw = im->width, lh = im->height; l < lv; l++) {
+        row[l] = block ? ((lw + 3u) / 4u) * block : lw * 4u;
+        rows[l] = block ? (lh + 3u) / 4u : lh;
         at[l] = (total + 511u) & ~511ull;
-        pitch[l] = (lw * 4u + 255u) & ~255u;
-        total = at[l] + (u64)pitch[l] * lh;
+        pitch[l] = (row[l] + 255u) & ~255u;
+        total = at[l] + (u64)pitch[l] * rows[l];
         if (lw > 1) lw >>= 1;
         if (lh > 1) lh >>= 1;
     }
@@ -605,11 +614,11 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     if (!mapped) { tex_res_release(t); return -1; }
     const u8* src = (const u8*)im->rgba;
     gpu_footprint fp;
-    fp.format = GPU_FORMAT_R8G8B8A8_UNORM;
+    fp.format = gf;
     fp.depth = 1;
     for (u32 l = 0, lw = im->width, lh = im->height; l < lv; l++) {
-        for (u32 y = 0; y < lh; y++, src += (size_t)lw * 4u)
-            memcpy(mapped + at[l] + (u64)y * pitch[l], src, (size_t)lw * 4u);
+        for (u32 y = 0; y < rows[l]; y++, src += row[l])
+            memcpy(mapped + at[l] + (u64)y * pitch[l], src, row[l]);
         fp.width = lw;
         fp.height = lh;
         fp.row_pitch = pitch[l];
@@ -625,14 +634,15 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     sv.kind = GPU_VIEW_SRV;
     sv.dim = GPU_DIM_2D;
     sv.mips = (u8)lv;
-    sv.format = GPU_FORMAT_R8G8B8A8_UNORM;
+    sv.format = gf;
     sv.swizzle = GPU_SWIZZLE_IDENTITY;
     gpu_table_write_tex(s_rc_dev, s_rc_srv_pool, VP_TEX_SRV_BASE + (u32)slot, &sv);
     if (t->key != key_off || t->w != w || t->h != h || t->fmt != fmt || t->cube)
         s_vp_tex_index_dirty = 1;
     t->off = off; t->key = key_off; t->w = w; t->h = h; t->fmt = fmt;
     t->cube = 0; t->used = 1; t->face_bytes = nb; t->lv = nlv;
-    t->tov_lv = lv; t->tov_redo = 0;
+    t->tov_lv = lv; t->tov_fmt = (u32)gf; t->tov_redo = 0;
+    t->tov_pack = !rsx_texture_override_watched(w, h, fmt);   /* (the hook for every texture gave it) */
     { const float sx = (float)im->width / (float)w, sy = (float)im->height / (float)h;
       t->tov_scale = sx > sy ? sx : sy; }
     tcj_order_add(slot);
@@ -893,7 +903,8 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (!cube) {
         rsx_texture_override_image ovr;
         const u32 nb0 = dxt ? blkrow * blkrows : w * h * bpp;
-        if (rsx_texture_override_ask(vm_base + off, nb0, w, h, fmt, &ovr) == 1)
+        if (rsx_texture_override_ask(vm_base + off, nb0, w, h, fmt, &ovr) == 1 &&
+            (ovr.format == RSX_TEXTURE_OVERRIDE_RGBA8 || !((ovr.width | ovr.height) & 3u)))   /* (BC: 4x4 blocks) */
             return vp_upload_override(slot, key_off, off, w, h, fmt, nlv, nb0, &ovr);
     }
     /* The upload buffer's rows hold the DECODED image, so they are sized from

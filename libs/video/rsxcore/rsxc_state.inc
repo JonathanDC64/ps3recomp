@@ -247,7 +247,10 @@ typedef struct {
                          * a later draw arrives with, and every draw re-uploads. */
     int used;           /* referenced this frame */
     u32 tov_lv;         /* holds the port's image in place of the guest's (rsx_texture_override.h): its
-                         * levels, the texture RGBA8 at the image's size; 0: the guest's own */
+                         * levels, the texture in tov_fmt at the image's size; 0: the guest's own */
+    u32 tov_fmt;        /* with tov_lv: the image's gpu_format (RGBA8, BC1-3) */
+    int tov_pack;       /* with tov_lv: the image came from the hook for every texture (a texture pack), so
+                         * it stays when the watched shapes' images change */
     float tov_scale;    /* with tov_lv: the image's size over the guest texture's, the larger of the two
                          * sides (the sprite-edge clamp's margin, render_frame) */
     int tov_redo;       /* the port's image changed: ask again at the next bind */

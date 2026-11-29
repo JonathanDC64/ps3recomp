@@ -5,9 +5,11 @@
  * the pad the player is using (or the keys they bound) on the font page that holds the PS3's buttons. The renderer
  * (the new path's core, libs/video/rsxcore/rsxc_texture.inc) asks the port when a texture of a watched shape
  * uploads: its width, height and format class (fmt & 0x9F). The port looks at the guest's bytes and gives an image
- * in their place, or nothing to keep the title's.
+ * in their place, or nothing to keep the title's. One more hook can be asked about every other texture: a texture
+ * pack (rsx_texture_pack.h) finds each by a hash of its bytes.
  *
- * The image is RGBA8, of any size: one larger than the title's draws sharper on a scaled render. The title's own
+ * The image is RGBA8 or DXT (BC1-3), of any size: one larger than the title's draws sharper on a scaled render. The
+ * title's own
  * filters sample it, so its smaller levels are read only where the title's sampler uses mipmaps. Its channels are
  * what the title's texture holds once decoded (R, G, B, A), so the title's channel swizzle applies as it is. On a
  * larger one the sprite-edge clamp keeps samples half of one of the image's texels further inside each sprite, as
@@ -27,11 +29,22 @@
 extern "C" {
 #endif
 
+/* The image's format (rsx_texture_override_image.format). BC1-3 are DXT1, DXT3 and DXT5, as a DDS file holds
+ * them: each level is rows of 4x4 blocks, (width + 3) / 4 blocks a row and (height + 3) / 4 rows. */
+enum {
+    RSX_TEXTURE_OVERRIDE_RGBA8 = 0,
+    RSX_TEXTURE_OVERRIDE_BC1 = 1,   /* 8 bytes a block */
+    RSX_TEXTURE_OVERRIDE_BC2 = 2,   /* 16 bytes a block */
+    RSX_TEXTURE_OVERRIDE_BC3 = 3    /* 16 bytes a block */
+};
+
 typedef struct rsx_texture_override_image {
-    const void* rgba;   /* RGBA8: level 0, then each smaller level, rows of width * 4 bytes, no padding */
+    const void* rgba;   /* the image: level 0, then each smaller level, no padding. RGBA8: rows of width * 4
+                         * bytes. BC1-3: rows of blocks (the enum above) */
     uint32_t width;
     uint32_t height;
     uint32_t levels;    /* 1: level 0 only. Each level halves the last, down to 1 */
+    uint32_t format;    /* RSX_TEXTURE_OVERRIDE_*; 0 (RGBA8) unless the hook sets it */
 } rsx_texture_override_image;
 
 /* 1 with *out filled: draw that image in place of the guest's (the renderer copies it before returning). 0: keep
@@ -47,14 +60,21 @@ typedef int (*rsx_texture_override_fn)(void* user, const uint8_t* guest, uint32_
 int rsx_texture_override_watch(uint32_t width, uint32_t height, uint32_t fmt, rsx_texture_override_fn fn,
                                void* user);
 
+/* Ask fn about every other texture too, those of no watched shape (not cube maps): a texture pack
+ * (rsx_texture_pack.h). One such hook; again replaces it, NULL stops asking. Textures uploaded before it was set
+ * aren't asked until they upload again, so set it before the renderer starts. Its images stay with their textures
+ * when the watched shapes' images change (rsx_texture_override_changed). Any thread. */
+void rsx_texture_override_any(rsx_texture_override_fn fn, void* user);
+
 /* The port's image changed: each watched texture asks again at its next bind. Any thread. */
 void rsx_texture_override_changed(void);
 
 /* For the renderer. The count of changes (watch and changed calls), 1 at the start. */
 uint32_t rsx_texture_override_epoch(void);
-/* 1 when a hook is watching textures of this shape. */
+/* 1 when a hook is watching textures of this shape (the hook for every texture doesn't count). */
 int rsx_texture_override_watched(uint32_t width, uint32_t height, uint32_t fmt);
-/* -1: the shape is not watched (nothing was asked); 0: keep the guest's; 1: *out holds the image to draw. */
+/* -1: no hook was asked (the shape is not watched, and there is no hook for every texture); 0: keep the guest's;
+ * 1: *out holds the image to draw. */
 int rsx_texture_override_ask(const uint8_t* guest, uint32_t bytes, uint32_t width, uint32_t height, uint32_t fmt,
                              rsx_texture_override_image* out);
 
