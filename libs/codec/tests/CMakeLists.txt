@@ -52,6 +52,18 @@ add_test(NAME vdec_ffmpeg_missing COMMAND test_vdec_ffmpeg stub)
 set_tests_properties(vdec_ffmpeg_missing PROPERTIES ENVIRONMENT
     "PS3RECOMP_FFMPEG_AVCODEC=${CMAKE_CURRENT_BINARY_DIR}/no-such-libavcodec;${VDEC_LIB_ENV}")
 
+# A stand-in track's file through FFmpeg's readers (atrac_host.c): a FLAC the
+# test writes. Skipped (77) when the headers have no libavformat and
+# libswresample; with them, a missing library fails.
+add_executable(test_atrac_host_ffmpeg test_atrac_host_ffmpeg.c ../atrac_host.c ../ffmpeg_runtime.c)
+target_include_directories(test_atrac_host_ffmpeg PRIVATE
+    "${PROJECT_SOURCE_DIR}/include" "${PS3RECOMP_FFMPEG_INCLUDE_DIR}")
+target_compile_definitions(test_atrac_host_ffmpeg PRIVATE PS3RECOMP_FFMPEG_RUNTIME)
+target_link_libraries(test_atrac_host_ffmpeg PRIVATE ${VDEC_TEST_LIBS} ${CMAKE_DL_LIBS})
+add_test(NAME atrac_host_ffmpeg COMMAND test_atrac_host_ffmpeg)
+set_tests_properties(atrac_host_ffmpeg PROPERTIES ENVIRONMENT "${VDEC_LIB_ENV}" SKIP_RETURN_CODE 77
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
 # cellSail's movie player off Windows (sail_movie.cpp), MPEG-2 through the same
 # run-time FFmpeg, on a PAMF file the test writes. It encodes the pictures with
 # libavcodec, so it links the libraries but needs no ffmpeg program.

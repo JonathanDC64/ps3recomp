@@ -4,8 +4,9 @@
  * A port gives a title its own music in an open format: the title gets a stand-in track (an .at3 header of the right
  * length with no audio, cellAtrac.c), and the stand-in names a file, which this reads, at the stand-in's rate and
  * channels, wherever the title's decode asks. WAV (16- or 24-bit, or 32-bit float PCM, any rate, mono to 8 channels:
- * the first two are kept, mono plays on both). FLAC, Ogg and Opus need FFmpeg's readers, which the runtime doesn't
- * load yet: such a file opens as silence, with a line saying so.
+ * the first two are kept, mono plays on both) is read directly. FLAC, Ogg Vorbis, Opus and any other sound FFmpeg
+ * reads go through its readers when the runtime has them (ffmpeg_runtime.h); without them such a file opens as
+ * silence, with a line saying so.
  */
 #ifndef PS3RECOMP_ATRAC_HOST_H
 #define PS3RECOMP_ATRAC_HOST_H

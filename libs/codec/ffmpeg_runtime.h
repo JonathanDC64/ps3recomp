@@ -19,10 +19,18 @@
  * On a Mac it is looked for in an app's Contents/Frameworks, then beside the
  * program, then by dyld's own search for the bare name.
  *
+ * Files in open formats (ps3_ffmpeg_formats: libavformat's readers and
+ * libswresample) are a second, optional table: built when the headers have
+ * libavformat and libswresample, used when their libraries are found beside
+ * libavcodec's. Without them the codec modules work as before, and only what
+ * reads such files (a stand-in track's file, atrac_host.c) goes without.
+ *
  * Run-time switches:
- *   PS3RECOMP_FFMPEG=0          never load FFmpeg (callback-only behaviour)
- *   PS3RECOMP_FFMPEG_AVCODEC=p  open libavcodec from path p instead
- *   PS3RECOMP_FFMPEG_AVUTIL=p   open libavutil from path p instead
+ *   PS3RECOMP_FFMPEG=0             never load FFmpeg (callback-only behaviour)
+ *   PS3RECOMP_FFMPEG_AVCODEC=p     open libavcodec from path p instead
+ *   PS3RECOMP_FFMPEG_AVUTIL=p      open libavutil from path p instead
+ *   PS3RECOMP_FFMPEG_AVFORMAT=p    open libavformat from path p instead
+ *   PS3RECOMP_FFMPEG_SWRESAMPLE=p  open libswresample from path p instead
  */
 
 #ifndef PS3RECOMP_FFMPEG_RUNTIME_H
@@ -32,6 +40,15 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/frame.h>
+
+#if defined(__has_include)
+#if __has_include(<libavformat/avformat.h>) && __has_include(<libswresample/swresample.h>)
+#define PS3RECOMP_FFMPEG_FORMATS 1
+#include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libswresample/swresample.h>
+#endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -65,6 +82,39 @@ typedef struct PS3FFmpeg {
  * option is off, PS3RECOMP_FFMPEG=0, or no usable library was found; the
  * outcome is printed once and then cached. */
 const PS3FFmpeg* ps3_ffmpeg_get(void);
+
+#ifdef PS3RECOMP_FFMPEG_FORMATS
+/* Reading files in open formats (FLAC, Ogg, Opus, WebM, ...) and changing a
+ * sound's rate and channels. With ps3_ffmpeg_get's table, never alone. */
+typedef struct PS3FFmpegFormats {
+    unsigned (*avformat_version)(void);
+    int  (*avformat_open_input)(AVFormatContext** ps, const char* url, const AVInputFormat* fmt,
+                                AVDictionary** opts);
+    int  (*avformat_find_stream_info)(AVFormatContext* ic, AVDictionary** opts);
+    int  (*av_find_best_stream)(AVFormatContext* ic, enum AVMediaType type, int wanted, int related,
+                                const AVCodec** decoder, int flags);
+    int  (*av_read_frame)(AVFormatContext* s, AVPacket* pkt);
+    void (*avformat_close_input)(AVFormatContext** s);
+    int  (*avcodec_parameters_to_context)(AVCodecContext* codec, const AVCodecParameters* par);
+    void (*av_packet_unref)(AVPacket* pkt);
+    void (*av_channel_layout_default)(AVChannelLayout* ch_layout, int nb_channels);
+    int  (*av_channel_layout_copy)(AVChannelLayout* dst, const AVChannelLayout* src);
+    void (*av_channel_layout_uninit)(AVChannelLayout* ch_layout);
+    unsigned (*swresample_version)(void);
+    int  (*swr_alloc_set_opts2)(SwrContext** ps, const AVChannelLayout* out_layout, enum AVSampleFormat out_fmt,
+                                int out_rate, const AVChannelLayout* in_layout, enum AVSampleFormat in_fmt,
+                                int in_rate, int log_offset, void* log_ctx);
+    int  (*swr_init)(SwrContext* s);
+    int  (*swr_convert)(SwrContext* s, uint8_t* const* out, int out_count, const uint8_t* const* in,
+                        int in_count);
+    void (*swr_free)(SwrContext** s);
+} PS3FFmpegFormats;
+
+/* The readers' table, loading them on the first call (after ps3_ffmpeg_get's
+ * libraries). NULL when FFmpeg isn't loaded or the two libraries aren't
+ * found; the outcome is printed once and then cached. */
+const PS3FFmpegFormats* ps3_ffmpeg_formats(void);
+#endif
 
 #ifdef __cplusplus
 }
