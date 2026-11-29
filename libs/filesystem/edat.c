@@ -71,6 +71,27 @@ static int edat_plain_size(const char* host_path, uint64_t* size)
     return 1;
 }
 
+int edat_mod_plain_copy(const char* locked_path, char* buf, size_t cap)
+{
+    if (!locked_path || !buf || !cap) return 0;
+    const size_t n = strlen(locked_path);
+    if (n <= 5 || n - 5 >= cap) return 0;
+    char ext[6];
+    for (size_t i = 0; i < 5; ++i) ext[i] = (char)tolower((unsigned char)locked_path[n - 5 + i]);
+    ext[5] = 0;
+    if (strcmp(ext, ".sdat") != 0 && strcmp(ext, ".edat") != 0) return 0;
+    uint64_t size;
+    if (!edat_is_npd(locked_path) || !edat_plain_size(locked_path, &size)) return 0;
+    memcpy(buf, locked_path, n - 5);
+    buf[n - 5] = 0;
+    struct stat st;
+    if (stat(buf, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || (uint64_t)st.st_size != size || edat_is_npd(buf)) {
+        buf[0] = 0;
+        return 0;
+    }
+    return 1;
+}
+
 /* What follows `root` in host_path, or NULL when host_path is not below it. */
 static const char* below_root(const char* host_path, const char* root)
 {
