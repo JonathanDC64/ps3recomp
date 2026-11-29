@@ -17,6 +17,7 @@ static int rc_backend_init(u32 width, u32 height, const char* title)
     { extern void (*g_gcm_fifo_flip_hook)(void); g_gcm_fifo_flip_hook = d3d12_fifo_flip; }
     if (ps3_env_int("RSX_ZPASS", 1)) g_rsx_report_hook = zq_hook;
     { extern void (*g_rcap_mark_hook)(int end); g_rcap_mark_hook = cap_mark; }
+    rsx_texture_pack_start();   /* RSX_TEXTURE_PACK, before the first texture uploads (rsx_texture_pack.h) */
     {   /* The draw records a start before this one made, zeroed as the array they were. */
         D3D12DrawRecord* const draws = s_d3d.draws;
         memset(&s_d3d, 0, sizeof(s_d3d));
