@@ -116,18 +116,10 @@ int rsx_texture_override_watched(uint32_t width, uint32_t height, uint32_t fmt)
     return find(width, height, fmt, &user) != NULL;
 }
 
-int rsx_texture_override_ask(const uint8_t* guest, uint32_t bytes, uint32_t width, uint32_t height, uint32_t fmt,
-                             rsx_texture_override_image* out)
+/* One hook's answer: 1 with a usable image in *out, else 0. */
+static int ask_one(rsx_texture_override_fn fn, void* user, const uint8_t* guest, uint32_t bytes, uint32_t width,
+                   uint32_t height, uint32_t fmt, rsx_texture_override_image* out)
 {
-    void* user;
-    rsx_texture_override_fn fn = find(width, height, fmt, &user);
-    if (!fn && s_any) {   /* (one read when there is none: the usual case, no lock) */
-        lock();
-        fn = s_any;
-        user = s_any_user;
-        unlock();
-    }
-    if (!fn) return -1;
     out->rgba = NULL;
     out->width = out->height = out->levels = 0;
     out->format = RSX_TEXTURE_OVERRIDE_RGBA8;
@@ -136,4 +128,24 @@ int rsx_texture_override_ask(const uint8_t* guest, uint32_t bytes, uint32_t widt
     if (!out->rgba || !out->width || !out->height) return 0;
     if (!out->levels) out->levels = 1;
     return 1;
+}
+
+int rsx_texture_override_ask(const uint8_t* guest, uint32_t bytes, uint32_t width, uint32_t height, uint32_t fmt,
+                             rsx_texture_override_image* out)
+{
+    void* user;
+    const rsx_texture_override_fn fn = find(width, height, fmt, &user);
+    if (fn && ask_one(fn, user, guest, bytes, width, height, fmt, out)) return 1;
+    /* Not a watched shape, or its hook keeps the guest's (another texture of the same shape): the hook for every
+     * texture. (One read when there is none: the usual case, no lock.) */
+    rsx_texture_override_fn any = NULL;
+    void* any_user = NULL;
+    if (s_any) {
+        lock();
+        any = s_any;
+        any_user = s_any_user;
+        unlock();
+    }
+    if (any && ask_one(any, any_user, guest, bytes, width, height, fmt, out)) return 2;
+    return fn || any ? 0 : -1;
 }

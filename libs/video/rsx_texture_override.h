@@ -74,7 +74,9 @@ uint32_t rsx_texture_override_epoch(void);
 /* 1 when a hook is watching textures of this shape (the hook for every texture doesn't count). */
 int rsx_texture_override_watched(uint32_t width, uint32_t height, uint32_t fmt);
 /* -1: no hook was asked (the shape is not watched, and there is no hook for every texture); 0: keep the guest's;
- * 1: *out holds the image to draw. */
+ * 1: *out holds the image to draw, from the shape's hook; 2: *out holds it, from the hook for every texture. A
+ * watched shape's hook is asked first; when it keeps the guest's (a texture of that shape it doesn't know), the
+ * hook for every texture is asked too. */
 int rsx_texture_override_ask(const uint8_t* guest, uint32_t bytes, uint32_t width, uint32_t height, uint32_t fmt,
                              rsx_texture_override_image* out);
 
