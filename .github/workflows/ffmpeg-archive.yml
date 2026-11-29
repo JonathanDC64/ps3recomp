@@ -12,8 +12,9 @@
 #
 #   1. check: the draft release exists and does not have these files yet (fails in seconds on a wrong tag).
 #   2. build (Linux): FFmpeg's release tarball, its size and SHA-256 checked, built with mingw-w64 the way
-#      DemonsSoulsRecomp's host.yml builds it for des_host.exe (whose build has the MPEG-2 decoder only): LGPL 2.1
-#      or later, Windows' own threads, GCC's runtime linked in. The DLLs may import only Windows' own DLLs and each
+#      DemonsSoulsRecomp's host.yml builds it for des_host.exe, with the same parts: LGPL 2.1 or later, Windows' own
+#      threads, GCC's runtime linked in. Each decoder, parser and reader asked for, the file protocol, libavformat
+#      and libswresample must be in the configure's output. The DLLs may import only Windows' own DLLs and each
 #      other. Packed with the headers and the licence files as ffmpeg-win64-<FFmpeg version>-<package revision>.zip.
 #   3. smoke (Windows): unpacks the zip, builds libs/codec/ffmpeg_runtime.c and .github/scripts/ffmpeg_smoke.c
 #      with clang-cl against its headers, puts the DLLs beside the test as a game build has them, and opens the
@@ -160,9 +161,18 @@ jobs:
             grep -q "^#define CONFIG_${want^^}_DECODER 1" config_components.h \
               || { echo "::error::no $want decoder in this configure"; exit 1; }
           done
+          for want in mpegvideo vp8 vp9 opus vorbis flac; do
+            grep -q "^#define CONFIG_${want^^}_PARSER 1" config_components.h \
+              || { echo "::error::no $want parser in this configure"; exit 1; }
+          done
           for want in matroska ogg flac wav; do
             grep -q "^#define CONFIG_${want^^}_DEMUXER 1" config_components.h \
               || { echo "::error::no $want reader in this configure"; exit 1; }
+          done
+          grep -q "^#define CONFIG_FILE_PROTOCOL 1" config_components.h \
+            || { echo "::error::no file protocol in this configure"; exit 1; }
+          for want in avformat swresample; do
+            grep -q "^#define CONFIG_${want^^} 1" config.h || { echo "::error::no lib$want in this configure"; exit 1; }
           done
           make -s -j"$(nproc)"
           make -s install
