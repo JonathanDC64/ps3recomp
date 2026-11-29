@@ -1105,6 +1105,7 @@ jobs:
           ctest --test-dir build-codec -N -R sail_movie_play | grep -q sail_movie_play
           ctest --test-dir build-codec -R "sail_movie|vdec|pamf|atrac_host" --output-on-failure | tee codec-tests.txt
           grep -q "atrac_host_ffmpeg .*Passed" codec-tests.txt
+          grep -q "sail_movie_file .*Passed" codec-tests.txt
 
       # ---- sccache: its counts, and its cache from a push to master -------------------------------------------
 

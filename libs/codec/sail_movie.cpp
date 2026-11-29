@@ -20,6 +20,13 @@
  * below pick FFmpeg's or Media Foundation's for each movie); the demuxer, the
  * audio, the queue and the clock are the same everywhere.
  *
+ * A movie in an open format (sail_movie_open_file, a mod's WebM in place of a
+ * PAMF) has a reader of its own (file_demux): FFmpeg's libavformat splits the
+ * file, libavcodec decodes both tracks, each picture is scaled (bilinear) to
+ * the original's size and converted as above, and the sound goes through
+ * libswresample to 48 kHz stereo into the same ring. The queue and the clock
+ * are the same.
+ *
  * PAMF header (as cellPamf.c reads it): header size and data size in 2048-
  * byte units at 0x08 / 0x0C, stream count at 0x87, 48-byte stream headers
  * from 0x88: +0 coding type (0x02 M2V, 0x80 LPCM), +16 codec info -- M2V
@@ -66,6 +73,9 @@
 #endif
 #ifdef SAIL_MOVIE_FFMPEG
 #include "ffmpeg_runtime.h"
+#ifdef PS3RECOMP_FFMPEG_FORMATS
+#define SAIL_MOVIE_FILES 1   /* movies in open formats (sail_movie_open_file) */
+#endif
 #endif
 
 namespace {
@@ -114,6 +124,25 @@ struct VideoDecoder {
 #endif
 };
 
+#ifdef SAIL_MOVIE_FILES
+/* A movie in an open format: FFmpeg's reader and decoders (the movie's thread only, after the open) */
+struct FileReader {
+    const PS3FFmpeg* ff = nullptr;
+    const PS3FFmpegFormats* fx = nullptr;
+    AVFormatContext* fmt = nullptr;
+    AVCodecContext* vdec = nullptr;
+    AVCodecContext* adec = nullptr;
+    SwrContext* swr = nullptr;
+    AVPacket*   pkt = nullptr;
+    AVFrame*    frame = nullptr;
+    int         vs = -1, as = -1;       /* the streams used (-1: none) */
+    bool        warned = false;
+    bool        silent = false;         /* the original has sound, the file none: silence with the pictures */
+    std::vector<float> abuf;
+    std::vector<int> xs;                /* the scaler's columns: source x in 16.16 */
+};
+#endif
+
 } // namespace
 
 struct SailMovie {
@@ -146,6 +175,9 @@ struct SailMovie {
     bool        started = false;
 
     VideoDecoder dec;                         /* thread-only */
+#ifdef SAIL_MOVIE_FILES
+    FileReader  file;
+#endif
 };
 
 namespace {
@@ -615,6 +647,227 @@ void ff_drain_decoder(SailMovie* m)
 
 #endif  /* SAIL_MOVIE_FFMPEG */
 
+#ifdef SAIL_MOVIE_FILES
+
+/* ---- movies in open formats (sail_movie_open_file) ---------------------- */
+
+bool ring_push(SailMovie* m, std::unique_lock<std::mutex>& lk, const float* out);   /* with the audio, below */
+
+/* A 4:2:0 picture of another size than the original's, scaled to it (bilinear, each plane) and converted. */
+void convert_scaled(SailMovie* m, const AVFrame* f, uint8_t* out)
+{
+    const int w = m->info.width, h = m->info.height, sw = f->width, sh = f->height;
+    std::vector<int>& xs = m->file.xs;
+    if ((int)xs.size() != w) {
+        xs.resize((size_t)w);
+        for (int c = 0; c < w; c++) {
+            const double x = ((double)c + 0.5) * sw / w - 0.5;
+            xs[(size_t)c] = (int)std::lround((x < 0 ? 0 : x) * 65536.0);
+        }
+    }
+    /* plane value at (x, y) in 16.16, clamped to the plane */
+    auto at = [](const uint8_t* p, int pitch, int pw, int ph, int x, int y) {
+        int x0 = x >> 16, y0 = y >> 16;
+        const int fx = (x >> 8) & 0xFF, fy = (y >> 8) & 0xFF;
+        if (x0 >= pw - 1) x0 = pw - 2 < 0 ? 0 : pw - 2;
+        if (y0 >= ph - 1) y0 = ph - 2 < 0 ? 0 : ph - 2;
+        const int x1 = x0 + 1 < pw ? x0 + 1 : x0, y1 = y0 + 1 < ph ? y0 + 1 : y0;
+        const uint8_t* r0 = p + (size_t)pitch * y0;
+        const uint8_t* r1 = p + (size_t)pitch * y1;
+        const int top = r0[x0] * (256 - fx) + r0[x1] * fx, bot = r1[x0] * (256 - fx) + r1[x1] * fx;
+        return (top * (256 - fy) + bot * fy + 32768) >> 16;
+    };
+    const int cw = (sw + 1) / 2, ch = (sh + 1) / 2;
+    for (int r = 0; r < h; r++) {
+        const double yd = ((double)r + 0.5) * sh / h - 0.5;
+        const int y = (int)std::lround((yd < 0 ? 0 : yd) * 65536.0);
+        const double cyd = ((double)r + 0.5) * ch / h - 0.5;
+        const int cy = (int)std::lround((cyd < 0 ? 0 : cyd) * 65536.0);
+        uint8_t* o = out + (size_t)r * w * 4;
+        for (int c = 0; c < w; c++) {
+            const int x = xs[(size_t)c];
+            const int Y = 298 * (at(f->data[0], f->linesize[0], sw, sh, x, y) - 16);
+            const int U = at(f->data[1], f->linesize[1], cw, ch, x / 2, cy) - 128;
+            const int V = at(f->data[2], f->linesize[2], cw, ch, x / 2, cy) - 128;
+            const uint8_t R = clamp8((Y + 459 * V + 128) >> 8);
+            const uint8_t G = clamp8((Y - 55 * U - 136 * V + 128) >> 8);
+            const uint8_t B = clamp8((Y + 541 * U + 128) >> 8);
+            if (m->coding == SAIL_MOVIE_RGBA) { o[0] = R; o[1] = G; o[2] = B; o[3] = 0xFF; }
+            else                              { o[0] = 0xFF; o[1] = R; o[2] = G; o[3] = B; }
+            o += 4;
+        }
+    }
+}
+
+/* A decoded picture, at the original's size, onto the queue; with a silent file, its share of silence too. */
+void file_picture(SailMovie* m, const AVFrame* f)
+{
+    FileReader& r = m->file;
+    std::vector<uint8_t> px = frame_buffer(m);
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
+        if (f->width == m->info.width && f->height == m->info.height)
+            convert(m, Picture{ f->data[0], f->data[1], f->data[2], (size_t)f->linesize[0], (size_t)f->linesize[1], 1 },
+                    px.data());
+        else
+            convert_scaled(m, f, px.data());
+    } else {
+        if (!r.warned)
+            fprintf(stderr, "[sail_movie] picture in format %d (not 8-bit 4:2:0): shown black%c", f->format, 10);
+        r.warned = true;
+        fill_black(m, px);
+    }
+    queue_frame(m, std::move(px));
+    if (r.silent && !m->stop) {
+        std::unique_lock<std::mutex> lk(m->mu);
+        const float zero[8] = {};
+        const long long n = (long long)m->info.rate * m->info.fps_den / m->info.fps_num;
+        for (long long i = 0; i < n && ring_push(m, lk, zero); i++) {}
+    }
+}
+
+/* Decoded sound, as 48 kHz stereo floats, into the ring (in == nullptr: what the resampler still holds) */
+void file_sound(SailMovie* m, const uint8_t* const* in, int count)
+{
+    FileReader& r = m->file;
+    for (;;) {
+        const int room = count + 4096;
+        r.abuf.resize((size_t)room * 2);
+        uint8_t* out[1] = { (uint8_t*)r.abuf.data() };
+        const int got = r.fx->swr_convert(r.swr, out, room, in, count);
+        if (got > 0) {
+            std::unique_lock<std::mutex> lk(m->mu);
+            for (int i = 0; i < got; i++)
+                if (!ring_push(m, lk, &r.abuf[(size_t)i * 2])) return;
+        }
+        if (in || got <= 0) return;
+    }
+}
+
+/* Every frame the decoder has ready (pkt nullptr: the end, drain it) */
+void file_decode(SailMovie* m, AVCodecContext* c, const AVPacket* pkt)
+{
+    FileReader& r = m->file;
+    if (r.ff->avcodec_send_packet(c, pkt) < 0 && pkt) return;   /* (a bad packet: skipped) */
+    while (!m->stop && r.ff->avcodec_receive_frame(c, r.frame) >= 0) {
+        if (c == r.vdec) file_picture(m, r.frame);
+        else file_sound(m, (const uint8_t* const*)r.frame->extended_data, r.frame->nb_samples);
+        r.ff->av_frame_unref(r.frame);
+    }
+}
+
+void file_close(SailMovie* m)
+{
+    FileReader& r = m->file;
+    if (!r.ff) return;
+    if (r.frame) r.ff->av_frame_free(&r.frame);
+    if (r.pkt) r.ff->av_packet_free(&r.pkt);
+    if (r.swr) r.fx->swr_free(&r.swr);
+    if (r.vdec) r.ff->avcodec_free_context(&r.vdec);
+    if (r.adec) r.ff->avcodec_free_context(&r.adec);
+    if (r.fmt) r.fx->avformat_close_input(&r.fmt);
+    r.ff = nullptr;
+}
+
+void file_demux(SailMovie* m)
+{
+    FileReader& r = m->file;
+    while (!m->stop && r.fx->av_read_frame(r.fmt, r.pkt) >= 0) {
+        if (r.pkt->stream_index == r.vs && r.vdec) file_decode(m, r.vdec, r.pkt);
+        else if (r.pkt->stream_index == r.as && r.adec) file_decode(m, r.adec, r.pkt);
+        r.fx->av_packet_unref(r.pkt);
+    }
+    if (!m->stop) {
+        if (r.vdec) file_decode(m, r.vdec, nullptr);
+        if (r.adec) {
+            file_decode(m, r.adec, nullptr);
+            file_sound(m, nullptr, 0);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(m->mu);
+        m->demux_done = true;
+    }
+    fprintf(stderr, "[sail_movie] file read: %d frames decoded%c", m->decoded, 10);
+}
+
+/* The decoder for stream i of the file, opened; nullptr when there is none */
+AVCodecContext* file_decoder(FileReader& r, int i, const AVCodec* c)
+{
+    if (i < 0 || !c) return nullptr;
+    AVCodecContext* ctx = r.ff->avcodec_alloc_context3(c);
+    if (!ctx) return nullptr;
+    ctx->thread_count = 0;   /* (as many as the decoder likes) */
+    if (r.fx->avcodec_parameters_to_context(ctx, r.fmt->streams[i]->codecpar) < 0 ||
+        r.ff->avcodec_open2(ctx, c, nullptr) < 0) {
+        r.ff->avcodec_free_context(&ctx);
+        return nullptr;
+    }
+    return ctx;
+}
+
+/* The file's reader and decoders for m (its info already the original's); false when it can't play */
+bool file_open(SailMovie* m, const char* path)
+{
+    FileReader& r = m->file;
+    r.ff = ps3_ffmpeg_get();
+    r.fx = ps3_ffmpeg_formats();
+    if (!r.ff || !r.fx) {
+        r.ff = nullptr;
+        return false;
+    }
+    if (r.fx->avformat_open_input(&r.fmt, path, nullptr, nullptr) < 0) {
+        r.fmt = nullptr;
+        return false;
+    }
+    if (r.fx->avformat_find_stream_info(r.fmt, nullptr) < 0) return false;
+    const AVCodec* vc = nullptr;
+    const AVCodec* ac = nullptr;
+    r.vs = m->has_video ? r.fx->av_find_best_stream(r.fmt, AVMEDIA_TYPE_VIDEO, -1, -1, &vc, 0) : -1;
+    r.as = m->info.channels ? r.fx->av_find_best_stream(r.fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &ac, 0) : -1;
+    if (m->has_video) {
+        r.vdec = file_decoder(r, r.vs, vc);
+        if (!r.vdec) {
+            fprintf(stderr, "[sail_movie] %s: no picture this can decode%c", path, 10);
+            return false;
+        }
+        const AVStream* st = r.fmt->streams[r.vs];
+        AVRational fr = st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0 ? st->avg_frame_rate : st->r_frame_rate;
+        if (fr.num <= 0 || fr.den <= 0) fr = AVRational{ 30, 1 };
+        m->info.fps_num = fr.num;
+        m->info.fps_den = fr.den;
+    }
+    if (m->info.channels) {
+        r.adec = file_decoder(r, r.as, ac);
+        m->src_ch = 2;
+        m->info.channels = 2;
+        m->info.rate = 48000;
+        if (r.adec) {
+            AVChannelLayout in, out;
+            memset(&in, 0, sizeof in);
+            memset(&out, 0, sizeof out);
+            if (r.adec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC ||
+                r.fx->av_channel_layout_copy(&in, &r.adec->ch_layout) < 0)
+                r.fx->av_channel_layout_default(&in, r.adec->ch_layout.nb_channels);
+            r.fx->av_channel_layout_default(&out, 2);
+            const bool ok = r.fx->swr_alloc_set_opts2(&r.swr, &out, AV_SAMPLE_FMT_FLT, 48000, &in, r.adec->sample_fmt,
+                                                      r.adec->sample_rate, 0, nullptr) >= 0 &&
+                            r.fx->swr_init(r.swr) >= 0;
+            r.fx->av_channel_layout_uninit(&in);
+            r.fx->av_channel_layout_uninit(&out);
+            if (!ok) r.ff->avcodec_free_context(&r.adec);
+        }
+        if (!r.adec) {
+            r.silent = m->has_video;   /* (no picture either: nothing paces silence, so the sound just ends) */
+            fprintf(stderr, "[sail_movie] %s: no sound this can decode; silence%c", path, 10);
+        }
+    }
+    r.pkt = r.ff->av_packet_alloc();
+    r.frame = r.ff->av_frame_alloc();
+    return r.pkt && r.frame;
+}
+
+#endif  /* SAIL_MOVIE_FILES */
+
 /* ---- the decoder in use ------------------------------------------------ */
 
 /* Whether a movie with video can open at all. On Windows, Media Foundation's
@@ -712,12 +965,30 @@ void audio_frame(SailMovie* m, const float* f, float* out)
     out[1] = (f[1] + k * c + k * rs) * g;
 }
 
+/* One handed-out frame (info.channels floats) into the ring: with no picture the reader waits for room, else the
+ * oldest frame is dropped when it is full. Called with the lock held; false once the movie stops. */
+bool ring_push(SailMovie* m, std::unique_lock<std::mutex>& lk, const float* out)
+{
+    const int out_ch = m->info.channels;
+    const size_t cap = m->aring.size();
+    if (!m->has_video) {
+        m->cv.wait(lk, [&] { return m->stop || m->a_cnt + (size_t)out_ch <= cap; });
+        if (m->stop) return false;
+    }
+    if (m->a_cnt + (size_t)out_ch > cap) {
+        m->a_rd = (m->a_rd + (size_t)out_ch) % cap;
+        m->a_cnt -= (size_t)out_ch;
+    }
+    for (int c = 0; c < out_ch; c++)
+        m->aring[(m->a_rd + m->a_cnt++) % cap] = out[c];
+    return true;
+}
+
 void feed_lpcm(SailMovie* m, const uint8_t* p, size_t n)
 {
-    const int ch = m->src_ch, out_ch = m->info.channels;
+    const int ch = m->src_ch;
     if (ch <= 0 || ch > 8) return;
     std::unique_lock<std::mutex> lk(m->mu);
-    const size_t cap = m->aring.size();
     /* The PCM runs on across PES packets: a payload can end in the middle
      * of a sample (odd length), and its other byte opens the next one. Each
      * packet was decoded on its own, so after an odd one every sample was read
@@ -735,20 +1006,11 @@ void feed_lpcm(SailMovie* m, const uint8_t* p, size_t n)
          * the quiet end: each movie ended 4 s in with next to no sound, and
          * Demon's Souls went from a black advert to a black title and back
          * (issue #202, "no audio and a black screen after the logos"). */
-        if (!m->has_video) {
-            m->cv.wait(lk, [&] { return m->stop || m->a_cnt + (size_t)out_ch <= cap; });
-            if (m->stop) return;
-        }
-        /* Full (the title stopped pulling sound): drop the oldest whole
-         * frame -- a single sample would swap the channels from then on. */
-        if (m->a_cnt + (size_t)out_ch > cap) {
-            m->a_rd = (m->a_rd + (size_t)out_ch) % cap;
-            m->a_cnt -= (size_t)out_ch;
-        }
+        /* Full (the title stopped pulling sound): ring_push drops the oldest
+         * whole frame -- a single sample would swap the channels from then on. */
         float out[8];
         audio_frame(m, m->a_frame, out);
-        for (int c = 0; c < out_ch; c++)
-            m->aring[(m->a_rd + m->a_cnt++) % cap] = out[c];
+        if (!ring_push(m, lk, out)) return;
     }
 }
 
@@ -811,6 +1073,50 @@ extern "C" SailMovie* sail_movie_open(const char* host_path, int coding)
     fprintf(stderr, "[sail_movie] %s: video %dx%d @ %d/%d, LPCM %d ch (handed out as %d)%c", host_path,
             m->info.width, m->info.height, m->info.fps_num, m->info.fps_den, m->src_ch, m->info.channels, 10);
     return m;
+}
+
+extern "C" SailMovie* sail_movie_open_file(const char* host_path, const char* original_path, int coding)
+{
+#ifdef SAIL_MOVIE_FILES
+    SailMovie* m = new SailMovie();
+    m->coding = coding;
+    /* The title sees the original's sizes: its picture size and sound layout (1280x720 with stereo sound when the
+     * original can't be read) */
+    FILE* o = original_path ? fopen(original_path, "rb") : nullptr;
+    m->f = o;
+    const bool orig = o && read_header(m);
+    if (o) fclose(o);
+    m->f = nullptr;
+    if (!orig) {
+        m->has_video = true;
+        m->info.width = 1280;
+        m->info.height = 720;
+        m->info.channels = 2;
+        m->info.rate = 48000;
+    }
+    m->lpcm_sub = -1;
+    if (!file_open(m, host_path)) {
+        file_close(m);
+        delete m;
+        return nullptr;
+    }
+    if (m->info.channels > 0) m->aring.resize((size_t)m->info.rate * m->info.channels * kAudioSeconds);
+    m->th = std::thread(file_demux, m);
+    const AVStream* vst = m->file.vs >= 0 ? m->file.fmt->streams[m->file.vs] : nullptr;
+    fprintf(stderr, "[sail_movie] %s: video %dx%d shown at %dx%d @ %d/%d, sound %s%c", host_path,
+            vst ? vst->codecpar->width : 0, vst ? vst->codecpar->height : 0, m->info.width, m->info.height,
+            m->info.fps_num, m->info.fps_den,
+            m->file.adec ? "48 kHz stereo" : m->info.channels ? "none (silence)" : "none", 10);
+    return m;
+#else
+    (void)host_path; (void)original_path; (void)coding;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        fprintf(stderr, "[sail_movie] a movie in an open format needs FFmpeg's readers, which this build lacks%c", 10);
+    }
+    return nullptr;
+#endif
 }
 
 extern "C" void sail_movie_info(const SailMovie* m, SailMovieInfo* out)
@@ -903,13 +1209,17 @@ extern "C" void sail_movie_close(SailMovie* m)
     m->stop = true;
     m->cv.notify_all();
     if (m->th.joinable()) m->th.join();
-    fclose(m->f);
+#ifdef SAIL_MOVIE_FILES
+    file_close(m);
+#endif
+    if (m->f) fclose(m->f);
     delete m;
 }
 
 #else  /* no decoder in this build: cellSail keeps ending movies at once */
 
 extern "C" SailMovie* sail_movie_open(const char*, int) { return nullptr; }
+extern "C" SailMovie* sail_movie_open_file(const char*, const char*, int) { return nullptr; }
 extern "C" void sail_movie_info(const SailMovie*, SailMovieInfo* out) { *out = SailMovieInfo{}; }
 extern "C" void sail_movie_start(SailMovie*) {}
 extern "C" int sail_movie_video(SailMovie*, uint8_t*, int, int*, int* eos) { *eos = 1; return 0; }

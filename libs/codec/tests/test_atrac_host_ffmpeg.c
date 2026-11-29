@@ -127,9 +127,10 @@ int main(void)
     h = atrac_host_open("/dev_bdvd/test_atrac_host.flac", 48000);
     assert(h);
     const uint32_t M = (uint32_t)((uint64_t)N * 48000 / 44100);
-    float* l2 = (float*)malloc((M + 4096) * sizeof(float) * 2);
-    float* r2 = l2 + M + 4096;
-    for (uint32_t at = 0; at < M + 4096; at += 2048) atrac_host_read(h, at, 2048, l2 + at, r2 + at);
+    const uint32_t T = (M + 4096 + 2047) / 2048 * 2048;   /* whole reads, past the end */
+    float* l2 = (float*)malloc((size_t)T * sizeof(float) * 2);
+    float* r2 = l2 + T;
+    for (uint32_t at = 0; at < T; at += 2048) atrac_host_read(h, at, 2048, l2 + at, r2 + at);
     const int64_t len = atrac_host_length(h);
     printf("48 kHz: %lld samples (%u expected)\n", (long long)len, M);
     assert(len >= (int64_t)M - 64 && len <= (int64_t)M + 64);
