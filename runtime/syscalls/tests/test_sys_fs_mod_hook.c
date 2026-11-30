@@ -1,0 +1,98 @@
+/* The mods overlay's hook (sys_fs.h, ps3_vfs_set_mod_hook): told of each of the game's files while mods are on,
+ * with the file's name as a mod folder would hold it (below USRDIR), the serving mod folder's place in PS3_VFS_MODS
+ * (-1: the game's own) and the host path; not told of a file beside USRDIR, nor of anything while no hook is set. Links the whole runtime, with host_stubs.c, as
+ * test_event_queue_life. */
+#include "../sys_fs.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#define MKDIR(p) _mkdir(p)
+static void set_env(const char* k, const char* v) { _putenv_s(k, v); }
+#else
+#include <sys/stat.h>
+#define MKDIR(p) mkdir(p, 0755)
+static void set_env(const char* k, const char* v) { setenv(k, v, 1); }
+#endif
+
+void ps3_vfs_ps3game_fallback(char* path, size_t cap);   /* sys_fs.c */
+#include <stdint.h>
+uint8_t* vm_base = NULL;   /* (the runtime's guest memory: none here, as test_event_queue_life) */
+
+static int s_calls, s_index;
+static char s_rel[512], s_host[1024];
+
+static void hook(const char* rel, int mod_index, const char* host_path)
+{
+    s_calls++;
+    s_index = mod_index;
+    snprintf(s_rel, sizeof s_rel, "%s", rel);
+    snprintf(s_host, sizeof s_host, "%s", host_path);
+}
+
+static void write_file(const char* path)
+{
+    FILE* f = fopen(path, "wb");
+    assert(f);
+    fputs("x", f);
+    fclose(f);
+}
+
+/* The host path the overlay gives the game's file rel. */
+static void resolve(const char* game, const char* rel, char* out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s", game, rel);
+    ps3_vfs_ps3game_fallback(out, cap);
+}
+
+int main(int argc, char** argv)
+{
+    char root[512], game[600], modA[600], modB[600], d[700], path[1024], list[1300];
+    snprintf(root, sizeof root, "%s", argc > 1 ? argv[1] : "test_sys_fs_mod_hook.dir");
+    MKDIR(root);
+    snprintf(game, sizeof game, "%s/game", root);
+    snprintf(modA, sizeof modA, "%s/a", root);
+    snprintf(modB, sizeof modB, "%s/b", root);
+    MKDIR(game); MKDIR(modA); MKDIR(modB);
+    /* The game's folder as a flattened tree (USRDIR/...); a mod folder holds what USRDIR holds */
+    snprintf(d, sizeof d, "%s/USRDIR", game); MKDIR(d);
+    snprintf(d, sizeof d, "%s/USRDIR/map", game); MKDIR(d);
+    snprintf(d, sizeof d, "%s/map", modB); MKDIR(d);
+    snprintf(d, sizeof d, "%s/USRDIR/map/m.msb", game); write_file(d);
+    snprintf(d, sizeof d, "%s/map/m.msb", modB); write_file(d);
+    snprintf(d, sizeof d, "%s/USRDIR/other.bin", game); write_file(d);
+
+    set_env("PS3_VFS_ROOT", game);
+    snprintf(list, sizeof list, "%s|%s", modA, modB);
+    set_env("PS3_VFS_MODS", list);
+
+    /* No hook set: the overlay works as before, and nobody is told */
+    resolve(game, "USRDIR/map/m.msb", path, sizeof path);
+    assert(strstr(path, "/b/map/m.msb") != NULL);
+    assert(s_calls == 0);
+
+    ps3_vfs_set_mod_hook(hook);
+    /* A file the second mod folder has: told once, index 1, its name as the mod folder holds it */
+    resolve(game, "USRDIR/map/m.msb", path, sizeof path);
+    assert(s_calls == 1);
+    assert(s_index == 1);
+    assert(strcmp(s_rel, "map/m.msb") == 0);
+    assert(strcmp(s_host, path) == 0);
+    /* A file no mod has: told as the game's own, index -1, the path unchanged */
+    resolve(game, "USRDIR/other.bin", path, sizeof path);
+    assert(s_calls == 2);
+    assert(s_index == -1);
+    assert(strcmp(s_rel, "other.bin") == 0);
+    assert(strcmp(s_host, path) == 0);
+    /* A file beside USRDIR (not the game's data): not told */
+    resolve(game, "PARAM.SFO", path, sizeof path);
+    assert(s_calls == 2);
+    /* The hook taken away: not told */
+    ps3_vfs_set_mod_hook(NULL);
+    resolve(game, "USRDIR/map/m.msb", path, sizeof path);
+    assert(s_calls == 2);
+    printf("test_sys_fs_mod_hook: ok (rel \"%s\")\n", s_rel);
+    return 0;
+}

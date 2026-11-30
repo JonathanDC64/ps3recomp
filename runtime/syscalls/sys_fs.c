@@ -137,6 +137,10 @@ static void update_overlay(char* path, size_t cap)
         snprintf(path, cap, "%s", alt);
 }
 
+static ps3_vfs_mod_hook_fn s_mod_hook;   /* ps3_vfs_set_mod_hook */
+
+void ps3_vfs_set_mod_hook(ps3_vfs_mod_hook_fn fn) { s_mod_hook = fn; }
+
 /* Mods: PS3_VFS_MODS=<folder>[|<folder>...], the first one first. A file a mod folder has is the one the guest gets,
  * in place of the update's and the disc's; also a file neither has. A mod folder holds what the game's USRDIR holds
  * (ps3_vfs_mod_path). Only files below the game's folder (PS3_VFS_ROOT) or its update's (PS3_VFS_UPDATE) are looked
@@ -155,13 +159,19 @@ static int mods_overlay(char* path, size_t cap)
         said_list = 1;
         fprintf(stderr, "[mods] mod folders, the first one first: %s\n", mods);
     }
-    for (const char* m = mods; *m;) {
+    int index = 0;
+    for (const char* m = mods; *m; index++) {
         const char* end = strchr(m, '|');
         const size_t n = end ? (size_t)(end - m) : strlen(m);
         char alt[1024];
         struct stat st;
         if (n && ps3_vfs_mod_path(rel, m, n, alt, sizeof alt) && stat(alt, &st) == 0 &&
             (st.st_mode & S_IFMT) != S_IFDIR) {
+            /* The file's name as the mod folder holds it ("<mod>/<file>": ps3_vfs_mod_path), for the hook */
+            size_t k = n;
+            while (k && (m[k - 1] == '/' || m[k - 1] == '\\')) k--;
+            char file[1024];
+            snprintf(file, sizeof file, "%s", alt + k + 1);
             /* A locked file (NPD) of the mod's, with its plain copy beside it: the plain copy, as the game's own
              * locked files come from the player's decrypted copies (edat_mod_plain_copy). Without one, the locked
              * file, which only a build with a decryptor reads. */
@@ -182,11 +192,17 @@ static int mods_overlay(char* path, size_t cap)
                 fprintf(stderr, "[mods] (further files from mods are not logged)\n");
             }
             snprintf(path, cap, "%s", alt);
+            const ps3_vfs_mod_hook_fn hook = s_mod_hook;
+            if (hook) hook(file, index, alt);
             return 1;
         }
         if (!end) break;
         m = end + 1;
     }
+    /* None of the mods has it: the game's own file, below USRDIR ("./<file>"), as index -1 */
+    const ps3_vfs_mod_hook_fn hook = s_mod_hook;
+    char own[1024];
+    if (hook && ps3_vfs_mod_path(rel, ".", 1, own, sizeof own)) hook(own + 2, -1, path);
     return 0;
 }
 

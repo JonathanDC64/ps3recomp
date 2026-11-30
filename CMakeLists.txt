@@ -829,6 +829,22 @@ if(PS3RECOMP_BUILD_TESTS)
         endif()
         set_target_properties(test_event_queue_life PROPERTIES LINKER_LANGUAGE CXX)
         add_test(NAME event_queue_life COMMAND test_event_queue_life)
+        # The mods overlay's hook (ps3_vfs_set_mod_hook): told of each file a mod folder serves, and only those.
+        add_executable(test_sys_fs_mod_hook
+            runtime/syscalls/tests/test_sys_fs_mod_hook.c
+            runtime/host/host_stubs.c
+        )
+        target_link_libraries(test_sys_fs_mod_hook PRIVATE ps3recomp_runtime)
+        if(WIN32)
+            target_link_libraries(test_sys_fs_mod_hook PRIVATE dxguid)
+        endif()
+        if(MSVC)
+            target_compile_options(test_sys_fs_mod_hook PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_sys_fs_mod_hook PRIVATE -UNDEBUG)
+        endif()
+        set_target_properties(test_sys_fs_mod_hook PROPERTIES LINKER_LANGUAGE CXX)
+        add_test(NAME sys_fs_mod_hook COMMAND test_sys_fs_mod_hook ${CMAKE_CURRENT_BINARY_DIR}/test_sys_fs_mod_hook.dir)
         # Our own SPURS queue families (LIBSRE_OWN) against stand-ins for their SPU side, under load.
         add_executable(test_spurs_queues
             libs/spurs/tests/test_spurs_queues.c
