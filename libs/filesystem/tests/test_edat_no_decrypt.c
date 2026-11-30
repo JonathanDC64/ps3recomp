@@ -38,6 +38,8 @@ static int g_fail = 0;
 #define MOD_PLAIN MOD_DIR "/m01.luabnd.dcx"
 #define MOD_LOCKED_UP MOD_DIR "/m02.bin.SDAT"
 #define MOD_PLAIN_UP MOD_DIR "/m02.bin"
+#define MOD_SAME MOD_DIR "/data.sdat"
+#define MOD_SAME_PLAIN MOD_DIR "/plain.bin"
 
 enum { PLAIN_SIZE = 32 };
 
@@ -63,7 +65,8 @@ static int write_file(const char* path, const uint8_t* data, size_t n)
 
 static void clean(void)
 {
-    const char* files[] = {SRC, SRC ".dec", NOT_NPD, PLAIN_COPY, MOD_LOCKED, MOD_PLAIN, MOD_LOCKED_UP, MOD_PLAIN_UP};
+    const char* files[] = {SRC, SRC ".dec", NOT_NPD, PLAIN_COPY, MOD_LOCKED, MOD_PLAIN, MOD_LOCKED_UP, MOD_PLAIN_UP,
+                           MOD_SAME, MOD_SAME_PLAIN};
     for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) remove(files[i]);
     const char* dirs[] = {USRDIR, GAME "/PS3_GAME", GAME, PLAIN_DIR, PLAIN "/PS3_GAME", PLAIN, CACHE, MOD_DIR, MOD, TMP};
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) rmdir(dirs[i]);
@@ -131,6 +134,26 @@ int main(void)
     CHECK(!edat_mod_plain_copy(NOT_NPD, mbuf, sizeof mbuf));
     CHECK(write_file(MOD_LOCKED_UP, hdr, sizeof hdr) && write_file(MOD_PLAIN_UP, plain, PLAIN_SIZE));
     CHECK(edat_mod_plain_copy(MOD_LOCKED_UP, mbuf, sizeof mbuf) && !strcmp(mbuf, MOD_PLAIN_UP));   /* any case */
+
+    /* A mod's locked file that is one of the game's own (edat_mod_game_twin): at its place, or another name in the
+     * folder of the file asked for. */
+    char tbuf[512];
+    CHECK(!edat_mod_game_twin(MOD_SAME, SRC, tbuf, sizeof tbuf));                       /* none yet */
+    CHECK(write_file(MOD_SAME, hdr, sizeof hdr));
+    CHECK(edat_mod_game_twin(MOD_SAME, SRC, tbuf, sizeof tbuf) && !strcmp(tbuf, SRC));
+    CHECK(edat_mod_game_twin(MOD_SAME, USRDIR "/new.sdat", tbuf, sizeof tbuf) && !strcmp(tbuf, SRC));
+    CHECK(!edat_mod_game_twin(MOD_SAME, USRDIR "/new.sdat", tbuf, sizeof SRC - 1));      /* no room for the name */
+    CHECK(!edat_mod_game_twin(MOD_SAME, GAME "/new.sdat", tbuf, sizeof tbuf));          /* not in that folder */
+    CHECK(!edat_mod_game_twin(MOD_SAME, "new.sdat", tbuf, sizeof tbuf));                /* no folder */
+    uint8_t changed[sizeof hdr];
+    memcpy(changed, hdr, sizeof hdr);
+    changed[0x40] = 1;
+    CHECK(write_file(MOD_SAME, changed, sizeof changed));
+    CHECK(!edat_mod_game_twin(MOD_SAME, SRC, tbuf, sizeof tbuf));                       /* a byte differs */
+    CHECK(write_file(MOD_SAME, hdr, sizeof hdr - 1));
+    CHECK(!edat_mod_game_twin(MOD_SAME, USRDIR "/new.sdat", tbuf, sizeof tbuf));        /* shorter */
+    CHECK(write_file(MOD_SAME_PLAIN, (const uint8_t*)"not npd", 7));
+    CHECK(!edat_mod_game_twin(MOD_SAME_PLAIN, NOT_NPD, tbuf, sizeof tbuf));             /* the same, not locked */
 
     if (!g_fail) {
         clean();

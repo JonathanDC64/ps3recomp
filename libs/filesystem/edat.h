@@ -41,6 +41,14 @@ int edat_is_npd(const char* host_path);
  * disc does. Its path goes into buf and 1 comes back; else 0. Nothing is decrypted. */
 int edat_mod_plain_copy(const char* locked_path, char* buf, size_t cap);
 
+/* A mod's locked file that is one of the game's own, byte for byte: for mod_path, an NPD file, and game_path, the
+ * game's file the guest asked for (which may not exist), game_path itself when it has the same size and bytes, else a
+ * file in game_path's folder that does. Mods often carry a few of the game's locked files unchanged, at their place or
+ * under a new name (a copy of a level's file for a new level); the game's file then serves it, through the player's
+ * decrypted copy, as its plaintext is the same. Its path goes into buf and 1 comes back; else 0. Nothing is decrypted.
+ * Lists that one folder, so only for a locked file with no plain copy beside it (edat_mod_plain_copy). */
+int edat_mod_game_twin(const char* mod_path, const char* game_path, char* buf, size_t cap);
+
 /* Decrypt in_path -> out_path. 0 on success, negative on failure (reason logged).
  * Not in a build with PS3RECOMP_NO_DECRYPT, nor is edat_selftest. */
 int edat_decrypt_file(const char* in_path, const char* out_path);

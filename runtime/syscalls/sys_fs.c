@@ -175,7 +175,7 @@ static int mods_overlay(char* path, size_t cap)
             /* A locked file (NPD) of the mod's, with its plain copy beside it: the plain copy, as the game's own
              * locked files come from the player's decrypted copies (edat_mod_plain_copy). Without one, the locked
              * file, which only a build with a decryptor reads. */
-            char plain[1024];
+            char plain[1024], twin[1024];
             if (edat_mod_plain_copy(alt, plain, sizeof plain)) {
                 static int said_plain;
                 if (said_plain < 20) {
@@ -183,6 +183,23 @@ static int mods_overlay(char* path, size_t cap)
                     fprintf(stderr, "[mods] %s: the mod's plain copy beside its locked file, %s\n", rel, plain);
                 }
                 snprintf(alt, sizeof alt, "%s", plain);
+            } else if (edat_mod_game_twin(alt, path, twin, sizeof twin)) {
+                /* A locked file of the mod's that is one of the game's own, byte for byte (mods often carry a few of
+                 * the game's files unchanged, or copy one for a new level): the game's, which the player's
+                 * decrypted copy serves. At its own place it isn't the mod's at all: the next mod's, or the game's. */
+                static int said_twin;
+                const int same = strcmp(twin, path) == 0;
+                if (said_twin < 20) {
+                    said_twin++;
+                    fprintf(stderr, "[mods] %s: the mod's locked file is the game's %s\n", rel,
+                            same ? "own, left to the game" : twin);
+                }
+                if (same) {
+                    if (!end) break;
+                    m = end + 1;
+                    continue;
+                }
+                snprintf(alt, sizeof alt, "%s", twin);
             }
             if (said_files < 100) {
                 said_files++;
