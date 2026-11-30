@@ -2,7 +2,8 @@
  * with the file's name as a mod folder would hold it (below USRDIR), the serving mod folder's place in PS3_VFS_MODS
  * (-1: the game's own) and the host path; not told of a file beside USRDIR, nor of anything while no hook is set. Links the whole runtime, with host_stubs.c, as
  * test_event_queue_life. Also: a mod's locked (NPD) file that is the game's own, byte for byte, is left to the next
- * mod or the game (edat_mod_same_locked). */
+ * mod or the game, and one that is another of the game's files in that folder is served as that file
+ * (edat_mod_game_twin). */
 #include "../sys_fs.h"
 #include <assert.h>
 #include <stdio.h>
@@ -119,10 +120,17 @@ int main(int argc, char** argv)
     assert(s_calls == 4);
     assert(s_index == 1);
     assert(strstr(path, "/b/chr/c.sdat") != NULL);
+    /* A new name for a copy of the game's file (a new level's): the game's file, as the second mod's */
+    snprintf(d, sizeof d, "%s/chr/new.sdat", modB); write_npd(d, "game");
+    resolve(game, "USRDIR/chr/new.sdat", path, sizeof path);
+    assert(s_calls == 5);
+    assert(s_index == 1);
+    assert(strcmp(s_rel, "chr/new.sdat") == 0);
+    assert(strstr(path, "/game/USRDIR/chr/c.sdat") != NULL);
     /* The hook taken away: not told */
     ps3_vfs_set_mod_hook(NULL);
     resolve(game, "USRDIR/map/m.msb", path, sizeof path);
-    assert(s_calls == 4);
+    assert(s_calls == 5);
     printf("test_sys_fs_mod_hook: ok (rel \"%s\")\n", s_rel);
     return 0;
 }

@@ -135,21 +135,25 @@ int main(void)
     CHECK(write_file(MOD_LOCKED_UP, hdr, sizeof hdr) && write_file(MOD_PLAIN_UP, plain, PLAIN_SIZE));
     CHECK(edat_mod_plain_copy(MOD_LOCKED_UP, mbuf, sizeof mbuf) && !strcmp(mbuf, MOD_PLAIN_UP));   /* any case */
 
-    /* A mod's locked file that is the game's own (edat_mod_same_locked). */
-    CHECK(!edat_mod_same_locked(MOD_SAME, SRC));                       /* none yet */
+    /* A mod's locked file that is one of the game's own (edat_mod_game_twin): at its place, or another name in the
+     * folder of the file asked for. */
+    char tbuf[512];
+    CHECK(!edat_mod_game_twin(MOD_SAME, SRC, tbuf, sizeof tbuf));                       /* none yet */
     CHECK(write_file(MOD_SAME, hdr, sizeof hdr));
-    CHECK(edat_mod_same_locked(MOD_SAME, SRC));
-    CHECK(!edat_mod_same_locked(MOD_SAME, USRDIR "/missing.sdat"));
-    CHECK(!edat_mod_same_locked(MOD_SAME, USRDIR));                    /* a folder */
+    CHECK(edat_mod_game_twin(MOD_SAME, SRC, tbuf, sizeof tbuf) && !strcmp(tbuf, SRC));
+    CHECK(edat_mod_game_twin(MOD_SAME, USRDIR "/new.sdat", tbuf, sizeof tbuf) && !strcmp(tbuf, SRC));
+    CHECK(!edat_mod_game_twin(MOD_SAME, USRDIR "/new.sdat", tbuf, sizeof SRC - 1));      /* no room for the name */
+    CHECK(!edat_mod_game_twin(MOD_SAME, GAME "/new.sdat", tbuf, sizeof tbuf));          /* not in that folder */
+    CHECK(!edat_mod_game_twin(MOD_SAME, "new.sdat", tbuf, sizeof tbuf));                /* no folder */
     uint8_t changed[sizeof hdr];
     memcpy(changed, hdr, sizeof hdr);
     changed[0x40] = 1;
     CHECK(write_file(MOD_SAME, changed, sizeof changed));
-    CHECK(!edat_mod_same_locked(MOD_SAME, SRC));                       /* a byte differs */
+    CHECK(!edat_mod_game_twin(MOD_SAME, SRC, tbuf, sizeof tbuf));                       /* a byte differs */
     CHECK(write_file(MOD_SAME, hdr, sizeof hdr - 1));
-    CHECK(!edat_mod_same_locked(MOD_SAME, SRC));                       /* shorter */
+    CHECK(!edat_mod_game_twin(MOD_SAME, USRDIR "/new.sdat", tbuf, sizeof tbuf));        /* shorter */
     CHECK(write_file(MOD_SAME_PLAIN, (const uint8_t*)"not npd", 7));
-    CHECK(!edat_mod_same_locked(MOD_SAME_PLAIN, NOT_NPD));             /* the same, but not locked */
+    CHECK(!edat_mod_game_twin(MOD_SAME_PLAIN, NOT_NPD, tbuf, sizeof tbuf));             /* the same, not locked */
 
     if (!g_fail) {
         clean();

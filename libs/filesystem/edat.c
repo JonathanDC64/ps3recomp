@@ -12,6 +12,12 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dirent.h>
 #endif
 
 static uint64_t hdr_be64(const uint8_t* p)
@@ -92,17 +98,15 @@ int edat_mod_plain_copy(const char* locked_path, char* buf, size_t cap)
     return 1;
 }
 
-int edat_mod_same_locked(const char* mod_path, const char* game_path)
+/* Whether the regular file b has a's bytes, a being size long. */
+static int same_bytes(const char* a, const char* b, uint64_t size)
 {
-    if (!mod_path || !game_path || !edat_is_npd(mod_path)) return 0;
-    struct stat a, b;
-    if (stat(mod_path, &a) != 0 || stat(game_path, &b) != 0 || (a.st_mode & S_IFMT) != S_IFREG ||
-        (b.st_mode & S_IFMT) != S_IFREG || a.st_size != b.st_size)
-        return 0;
+    struct stat st;
+    if (stat(b, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || (uint64_t)st.st_size != size) return 0;
     enum { CHUNK = 65536 };
     uint8_t* buf = (uint8_t*)malloc(2 * CHUNK);   /* (not on the stack: any guest thread may open a file) */
-    FILE* fa = buf ? fopen(mod_path, "rb") : NULL;
-    FILE* fb = fa ? fopen(game_path, "rb") : NULL;
+    FILE* fa = buf ? fopen(a, "rb") : NULL;
+    FILE* fb = fa ? fopen(b, "rb") : NULL;
     int same = fa && fb;
     while (same) {
         const size_t n = fread(buf, 1, CHUNK, fa);
@@ -113,6 +117,57 @@ int edat_mod_same_locked(const char* mod_path, const char* game_path)
     if (fb) fclose(fb);
     free(buf);
     return same;
+}
+
+/* dir/name into buf when that file has mod_path's bytes. */
+static int twin_in(const char* mod_path, uint64_t size, const char* dir, const char* name, char* buf, size_t cap)
+{
+    char p[1024];
+    const int n = snprintf(p, sizeof p, "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof p || (size_t)n >= cap || !same_bytes(mod_path, p, size)) return 0;
+    memcpy(buf, p, (size_t)n + 1);
+    return 1;
+}
+
+int edat_mod_game_twin(const char* mod_path, const char* game_path, char* buf, size_t cap)
+{
+    if (!mod_path || !game_path || !buf || !cap || !edat_is_npd(mod_path)) return 0;
+    struct stat st;
+    if (stat(mod_path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) return 0;
+    const uint64_t size = (uint64_t)st.st_size;
+    if (strlen(game_path) < cap && same_bytes(mod_path, game_path, size)) {   /* (its own place first) */
+        memcpy(buf, game_path, strlen(game_path) + 1);
+        return 1;
+    }
+    const char* slash = strrchr(game_path, '/');
+    const char* back = strrchr(game_path, '\\');
+    if (back > slash) slash = back;
+    char dir[1024];
+    const size_t n = slash ? (size_t)(slash - game_path) : 0;
+    if (!n || n >= sizeof dir) return 0;
+    memcpy(dir, game_path, n);
+    dir[n] = 0;
+    int found = 0;
+#ifdef _WIN32
+    char pattern[1100];
+    snprintf(pattern, sizeof pattern, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        const uint64_t fsize = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fsize == size)
+            found = twin_in(mod_path, size, dir, fd.cFileName, buf, cap);
+    } while (!found && FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir(dir);
+    if (!d) return 0;
+    for (struct dirent* e; !found && (e = readdir(d)) != NULL;)
+        if (e->d_name[0] != '.') found = twin_in(mod_path, size, dir, e->d_name, buf, cap);
+    closedir(d);
+#endif
+    return found;
 }
 
 /* What follows `root` in host_path, or NULL when host_path is not below it. */
