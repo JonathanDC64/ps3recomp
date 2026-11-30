@@ -92,6 +92,29 @@ int edat_mod_plain_copy(const char* locked_path, char* buf, size_t cap)
     return 1;
 }
 
+int edat_mod_same_locked(const char* mod_path, const char* game_path)
+{
+    if (!mod_path || !game_path || !edat_is_npd(mod_path)) return 0;
+    struct stat a, b;
+    if (stat(mod_path, &a) != 0 || stat(game_path, &b) != 0 || (a.st_mode & S_IFMT) != S_IFREG ||
+        (b.st_mode & S_IFMT) != S_IFREG || a.st_size != b.st_size)
+        return 0;
+    enum { CHUNK = 65536 };
+    uint8_t* buf = (uint8_t*)malloc(2 * CHUNK);   /* (not on the stack: any guest thread may open a file) */
+    FILE* fa = buf ? fopen(mod_path, "rb") : NULL;
+    FILE* fb = fa ? fopen(game_path, "rb") : NULL;
+    int same = fa && fb;
+    while (same) {
+        const size_t n = fread(buf, 1, CHUNK, fa);
+        if (fread(buf + CHUNK, 1, CHUNK, fb) != n || memcmp(buf, buf + CHUNK, n) != 0) same = 0;
+        if (n < CHUNK) break;
+    }
+    if (fa) fclose(fa);
+    if (fb) fclose(fb);
+    free(buf);
+    return same;
+}
+
 /* What follows `root` in host_path, or NULL when host_path is not below it. */
 static const char* below_root(const char* host_path, const char* root)
 {

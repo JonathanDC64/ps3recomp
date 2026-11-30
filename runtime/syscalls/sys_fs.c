@@ -183,6 +183,18 @@ static int mods_overlay(char* path, size_t cap)
                     fprintf(stderr, "[mods] %s: the mod's plain copy beside its locked file, %s\n", rel, plain);
                 }
                 snprintf(alt, sizeof alt, "%s", plain);
+            } else if (edat_mod_same_locked(alt, path)) {
+                /* A locked file of the mod's that is the game's own, byte for byte (mods often carry a few of the
+                 * game's files unchanged): not the mod's. The next mod's, or the game's, which the player's
+                 * decrypted copy serves. */
+                static int said_same;
+                if (said_same < 20) {
+                    said_same++;
+                    fprintf(stderr, "[mods] %s: the mod's locked file is the game's own, left to the game\n", rel);
+                }
+                if (!end) break;
+                m = end + 1;
+                continue;
             }
             if (said_files < 100) {
                 said_files++;

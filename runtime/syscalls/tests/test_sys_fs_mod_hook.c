@@ -1,7 +1,8 @@
 /* The mods overlay's hook (sys_fs.h, ps3_vfs_set_mod_hook): told of each of the game's files while mods are on,
  * with the file's name as a mod folder would hold it (below USRDIR), the serving mod folder's place in PS3_VFS_MODS
  * (-1: the game's own) and the host path; not told of a file beside USRDIR, nor of anything while no hook is set. Links the whole runtime, with host_stubs.c, as
- * test_event_queue_life. */
+ * test_event_queue_life. Also: a mod's locked (NPD) file that is the game's own, byte for byte, is left to the next
+ * mod or the game (edat_mod_same_locked). */
 #include "../sys_fs.h"
 #include <assert.h>
 #include <stdio.h>
@@ -37,6 +38,17 @@ static void write_file(const char* path)
     FILE* f = fopen(path, "wb");
     assert(f);
     fputs("x", f);
+    fclose(f);
+}
+
+/* A locked file: an NPD header, then `tail` */
+static void write_npd(const char* path, const char* tail)
+{
+    FILE* f = fopen(path, "wb");
+    assert(f);
+    fputs("NPD", f);
+    fputc(0, f);
+    fputs(tail, f);
     fclose(f);
 }
 
@@ -89,10 +101,28 @@ int main(int argc, char** argv)
     /* A file beside USRDIR (not the game's data): not told */
     resolve(game, "PARAM.SFO", path, sizeof path);
     assert(s_calls == 2);
+    /* A locked file both mods carry as the game has it: the game's own (-1), the path unchanged */
+    snprintf(d, sizeof d, "%s/USRDIR/chr", game); MKDIR(d);
+    snprintf(d, sizeof d, "%s/chr", modA); MKDIR(d);
+    snprintf(d, sizeof d, "%s/chr", modB); MKDIR(d);
+    snprintf(d, sizeof d, "%s/USRDIR/chr/c.sdat", game); write_npd(d, "game");
+    snprintf(d, sizeof d, "%s/chr/c.sdat", modA); write_npd(d, "game");
+    snprintf(d, sizeof d, "%s/chr/c.sdat", modB); write_npd(d, "game");
+    resolve(game, "USRDIR/chr/c.sdat", path, sizeof path);
+    assert(s_calls == 3);
+    assert(s_index == -1);
+    assert(strcmp(s_rel, "chr/c.sdat") == 0);
+    assert(strstr(path, "/game/USRDIR/chr/c.sdat") != NULL);
+    /* The second mod's is its own (another byte): the second mod's, index 1, past the first's copy of the game's */
+    snprintf(d, sizeof d, "%s/chr/c.sdat", modB); write_npd(d, "gamf");
+    resolve(game, "USRDIR/chr/c.sdat", path, sizeof path);
+    assert(s_calls == 4);
+    assert(s_index == 1);
+    assert(strstr(path, "/b/chr/c.sdat") != NULL);
     /* The hook taken away: not told */
     ps3_vfs_set_mod_hook(NULL);
     resolve(game, "USRDIR/map/m.msb", path, sizeof path);
-    assert(s_calls == 2);
+    assert(s_calls == 4);
     printf("test_sys_fs_mod_hook: ok (rel \"%s\")\n", s_rel);
     return 0;
 }
