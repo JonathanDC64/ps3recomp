@@ -639,6 +639,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
 #endif
 #if defined(__APPLE__)
     if (e_port) list_add(&ext, "VK_KHR_portability_subset");
+    dd->has_portability = e_port ? 1u : 0u;
 #endif
 
     const float prio = 1.0f;
@@ -731,6 +732,10 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_fault) b |= GPU_CAP_DEVICE_FAULT;
     if (dd->has_checkpoints) b |= GPU_CAP_BREADCRUMBS;
     if (dd->has_unused_att) b |= GPU_CAP_UNUSED_ATTACHMENTS;
+    /* A Mac's drivers keep no compiled code in the pipeline cache from run to
+     * run: the start's builds are kept for the draws instead. PS3_PSO_KEEP=0
+     * turns that off, 1 on for any driver (a test). */
+    if (env_u32("PS3_PSO_KEEP", dd->has_portability) != 0) b |= GPU_CAP_PIPELINES_KEPT;
     b &= ~mask;
     c->api = GPU_API_VULKAN;
     c->bits = b;

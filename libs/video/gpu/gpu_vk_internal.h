@@ -586,6 +586,7 @@ typedef struct gpu_vk_device {
              has_depth_clamp, has_bc, has_d24s8, has_independent_blend, has_maint1_khr, has_robust2_khr;
     uint32_t                   validation;      /* the validation layer is on (RSX_VK_VALIDATION=1) */
     uint32_t                   has_surface, has_host_reset, has_dual_src;
+    uint32_t                   has_portability;   /* VK_KHR_portability_subset (a Mac's MoltenVK, KosmicKrisp) */
     VkCommandPool              oneshot_pool;    /* gpu_vk_oneshot_*, under qlock */
     uint32_t                   cb_range;        /* a CB slot's bytes (64 KB, or the device's limit) */
     uint64_t                   host_align;      /* minImportedHostPointerAlignment */
@@ -644,6 +645,11 @@ typedef struct gpu_vk_device {
     uint32_t                   nold_caches;
     gpu_vk_pso*                pso;
     uint32_t                   npso;
+    /* GPU_CAP_PIPELINES_KEPT: the start's builds (GPU_PIPELINE_STORE_ONLY),
+     * by what they are made of (gpu_vk_pipe.c's kept_key), until a draw's
+     * pipeline_create takes one. Under pso_lock; GPU_VK_KEPT slots. */
+    struct gpu_vk_kept*        kept;
+    uint32_t                   nkept, kept_taken;
 
     /* Recorders. */
     uint32_t                   nslots;

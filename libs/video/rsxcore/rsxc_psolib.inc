@@ -229,7 +229,10 @@ static void gm_open(int loaded)
         for (u32 i = 0; i < cnt; i++) gm_names_add(gm_name(&m[i]));
     }
     s_gm = m; s_gm_read = s_gm_n = cnt;
-    if (loaded) {
+    /* GPU_CAP_PIPELINES_KEPT (a Mac's drivers): the library's file keeps no
+     * compiled code, so every record is built at the start and kept for its
+     * draw (gm_build_start), the ones the count says are in it too. */
+    if (loaded && !(s_rc_dev->caps.bits & GPU_CAP_PIPELINES_KEPT)) {
         char np[MAX_PATH + 160];
         gm_count_path(np, sizeof np);
         FILE* f = fopen(np, "rb");
