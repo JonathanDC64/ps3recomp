@@ -3,7 +3,8 @@
  *
  * Writes a FLAC file (uncompressed frames, so no encoder is needed) and reads it the way cellAtrac does: at the file's
  * own rate the samples come back exactly, a read back to an earlier sample after the end gives the same samples, the
- * length is the file's once it is all decoded, and at another rate it is resampled to that rate's length. Needs the
+ * length is the file's once it is all decoded, and at another rate it is resampled to that rate's length. A mono FLAC
+ * plays at the same level on both sides (no -3 dB from an upmix). Needs the
  * FFmpeg headers with libavformat and libswresample, and their libraries at run time; without the headers it is
  * skipped (77), and a missing library fails.
  */
@@ -52,8 +53,9 @@ static uint16_t crc16(const uint8_t* p, size_t n)
     return c;
 }
 
-/* A 16-bit stereo FLAC at 44.1 kHz, `n` samples, in 4096-sample frames of verbatim subframes */
-static void write_flac(const char* path, uint32_t n)
+/* A 16-bit FLAC (`channels` 1: the left samples, or 2) at 44.1 kHz, `n` samples, in 4096-sample frames of verbatim
+ * subframes */
+static void write_flac(const char* path, uint32_t n, int channels)
 {
     FILE* f = fopen(path, "wb");
     assert(f);
@@ -61,7 +63,7 @@ static void write_flac(const char* path, uint32_t n)
     fwrite(head, 1, 8, f);
     uint8_t si[34] = {0};
     si[0] = 0x10; si[1] = 0x00; si[2] = 0x10; si[3] = 0x00;          /* block size 4096..4096 */
-    const uint64_t rate = 44100, ch1 = 1, bps1 = 15;
+    const uint64_t rate = 44100, ch1 = (uint64_t)channels - 1, bps1 = 15;
     const uint64_t v = rate << 44 | ch1 << 41 | bps1 << 36 | (uint64_t)n;   /* rate 20, ch-1 3, bps-1 5, total 36 */
     for (int i = 0; i < 8; i++) si[10 + i] = (uint8_t)(v >> (56 - 8 * i));
     fwrite(si, 1, 34, f);
@@ -71,14 +73,14 @@ static void write_flac(const char* path, uint32_t n)
         size_t o = 0;
         fr[o++] = 0xFF; fr[o++] = 0xF8;
         fr[o++] = 0x79;                 /* block size from the header's end (16 bits), 44.1 kHz */
-        fr[o++] = 0x18;                 /* left and right, 16-bit */
+        fr[o++] = (uint8_t)(channels == 1 ? 0x08 : 0x18);   /* mono, or left and right; 16-bit */
         assert(k < 0x800);
         if (k < 0x80) fr[o++] = (uint8_t)k;
         else { fr[o++] = (uint8_t)(0xC0 | k >> 6); fr[o++] = (uint8_t)(0x80 | (k & 0x3F)); }
         fr[o++] = (uint8_t)((bs - 1) >> 8); fr[o++] = (uint8_t)(bs - 1);
         fr[o] = crc8(fr, o);
         o++;
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < channels; c++) {
             fr[o++] = 0x02;             /* verbatim, no wasted bits */
             for (uint32_t i = 0; i < bs; i++) {
                 const uint16_t s = (uint16_t)sample(at + i, c);
@@ -97,7 +99,7 @@ int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const uint32_t N = 50000;
-    write_flac("test_atrac_host.flac", N);
+    write_flac("test_atrac_host.flac", N, 2);
     assert(ps3_ffmpeg_formats());   /* the headers have the readers: the libraries must be there too */
 
     /* At the file's rate: exact */
@@ -147,6 +149,34 @@ int main(void)
     printf("48 kHz: max |diff| at the file's own samples %.3f\n", err);
     assert(err < 0.05);
     atrac_host_close(h);
+
+    /* A mono file: the same samples on both sides, at the level of the file (not -3 dB), at its rate and resampled */
+    write_flac("test_atrac_host_mono.flac", N, 1);
+    h = atrac_host_open("/dev_bdvd/test_atrac_host_mono.flac", 44100);
+    assert(h);
+    for (uint32_t at = 0; at < N; at += 2048) {
+        const uint32_t n = N - at < 2048 ? N - at : 2048;
+        atrac_host_read(h, at, n, l + at, r + at);
+    }
+    for (uint32_t i = 0; i < N; i++) assert(l[i] == (float)sample(i, 0) / 32768.0f && r[i] == l[i]);
+    assert(atrac_host_length(h) == N);
+    atrac_host_close(h);
+    h = atrac_host_open("/dev_bdvd/test_atrac_host_mono.flac", 48000);
+    assert(h);
+    for (uint32_t at = 0; at < T; at += 2048) atrac_host_read(h, at, 2048, l2 + at, r2 + at);
+    double err_m = 0;
+    for (uint32_t k = 5000; k < N - 5000; k += 97) {
+        if (k % 2000 < 200 || k % 2000 > 1800) continue;
+        const double at = (double)k * 48000 / 44100;
+        const uint32_t i = (uint32_t)at;
+        const double v = l2[i] + (l2[i + 1] - l2[i]) * (at - i);
+        err_m = fmax(err_m, fabs(v - (double)sample(k, 0) / 32768.0));
+        assert(l2[i] == r2[i]);
+    }
+    printf("mono: the same on both sides at the file's level, 44.1 kHz exact, 48 kHz max |diff| %.3f\n", err_m);
+    assert(err_m < 0.05);
+    atrac_host_close(h);
+    remove("test_atrac_host_mono.flac");
 
     /* Not a sound file: NULL (silence) */
     FILE* f = fopen("test_atrac_host.txt", "wb");
