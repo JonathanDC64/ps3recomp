@@ -325,7 +325,11 @@ enum {
     GPU_CAP_PIPELINE_CACHE      = 1u << 20,   /* gpu_pipeline_cache_load / _save keep pipelines */
     GPU_CAP_DEVICE_FAULT        = 1u << 21,   /* gpu_fault_report says where a lost device was */
     GPU_CAP_BREADCRUMBS         = 1u << 22,   /* gpu_cmd_marker's text survives a lost device */
-    GPU_CAP_UNUSED_ATTACHMENTS  = 1u << 23    /* a pipeline's targets may differ from the bound ones */
+    GPU_CAP_UNUSED_ATTACHMENTS  = 1u << 23,   /* a pipeline's targets may differ from the bound ones */
+    GPU_CAP_PIPELINES_KEPT      = 1u << 24    /* GPU_PIPELINE_STORE_ONLY's pipelines are kept for the draw that
+                                               * asks for the same one: the cache keeps no compiled code from
+                                               * run to run (a Mac's portability drivers), so the start's
+                                               * builds help only when kept */
 };
 
 typedef struct gpu_caps {

@@ -1710,6 +1710,7 @@ static void test_pipeline_cache(void)
     char path[512];
     temp_path(path, sizeof path, "ps3r_test_gpu_vk.cache");
     remove(path);
+    env_set("PS3_PSO_KEEP", "0");   /* (the cache alone: a Mac's driver keeps store-only ones, test_pipelines_kept) */
     gpu_device_desc dd;
     memset(&dd, 0, sizeof dd);
     dd.flags = g_flags;
@@ -1808,6 +1809,71 @@ static void test_pipeline_cache(void)
         dd.cap_mask = 0;
     }
     remove(path);
+    env_set("PS3_PSO_KEEP", "");
+}
+
+/* GPU_CAP_PIPELINES_KEPT (a Mac's drivers; PS3_PSO_KEEP=1 here): a store-only
+ * pipeline is kept, and a draw's create with the same description, its
+ * shaders made again (other handles, the same code), takes it instead of
+ * making one; a description that differs makes its own. PS3_PSO_KEEP=0:
+ * off, as on Windows' and Linux's drivers. */
+static void test_pipelines_kept(void)
+{
+    gpu_device_desc dd;
+    memset(&dd, 0, sizeof dd);
+    dd.flags = g_flags;
+    dd.cmd_slots = 1;
+    for (int on = 1; on >= 0; on--) {
+        env_set("PS3_PSO_KEEP", on ? "1" : "0");
+        gpu_device* d = gpu_vk_create(&dd);
+        CHECK(d != NULL);
+        if (!d) break;
+        const gpu_vk_device* const g = GPU_VK_DEV(d);
+        if (on && !(d->caps.bits & GPU_CAP_PIPELINES_KEPT)) {   /* (RSX_VK_MASK, as CI's run with every cap off) */
+            printf("  pipelines kept: masked; skipped\n");
+            gpu_destroy(d);
+            continue;
+        }
+        CHECK(!!(d->caps.bits & GPU_CAP_PIPELINES_KEPT) == on);
+        const gpu_layout l = guest_layout(d);
+        gpu_shader vs = SH(d, GPU_STAGE_VS, k_spv_guest_vs);
+        gpu_shader ps = SH(d, GPU_STAGE_PS, k_spv_guest_ps);
+        gpu_pipeline_desc pd, pd2;
+        draw_desc(&pd, l, vs, ps);
+        uint32_t how = 7;
+        CHECK(gpu_pipeline_create(d, &pd, GPU_PIPELINE_STORE_ONLY, &how).v == 0 && how != GPU_PIPELINE_FAILED);
+        CHECK(g->npso == 0 && g->nkept == (on ? 1u : 0u));
+        CHECK(gpu_pipeline_create(d, &pd, GPU_PIPELINE_STORE_ONLY, &how).v == 0);   /* the same again: one kept */
+        CHECK(g->nkept == (on ? 1u : 0u));
+        gpu_shader_destroy(d, vs);   /* the draw's shaders: made again */
+        gpu_shader_destroy(d, ps);
+        vs = SH(d, GPU_STAGE_VS, k_spv_guest_vs);
+        ps = SH(d, GPU_STAGE_PS, k_spv_guest_ps);
+        draw_desc(&pd, l, vs, ps);
+        pd2 = pd;
+        pd2.depth_clip = 1;
+        how = 7;
+        const gpu_pipeline p2 = gpu_pipeline_create(d, &pd2, 0, &how);   /* not kept: made */
+        CHECK(p2.v != 0 && g->kept_taken == 0);
+        how = 7;
+        const gpu_pipeline p = gpu_pipeline_create(d, &pd, 0, &how);
+        CHECK(p.v != 0 && gpu_native(d, GPU_NATIVE_PIPELINE, p.v) != NULL);
+        if (on) CHECK(how == GPU_PIPELINE_LOADED && g->kept_taken == 1 && g->nkept == 0);
+        else CHECK(g->kept_taken == 0 && g->nkept == 0);
+        CHECK(g->npso == 2);
+        const gpu_pipeline p3 = gpu_pipeline_create(d, &pd, 0, &how);   /* taken once: a second is made */
+        CHECK(p3.v != 0 && p3.v != p.v && g->kept_taken == (on ? 1u : 0u));
+        if (on) {   /* one kept and never asked for goes with the device */
+            pd2.depth_clip = 0;
+            pd2.cull = pd.cull == GPU_CULL_NONE ? GPU_CULL_BACK : GPU_CULL_NONE;
+            CHECK(gpu_pipeline_create(d, &pd2, GPU_PIPELINE_STORE_ONLY, &how).v == 0 && g->nkept == 1);
+        }
+        gpu_shader_destroy(d, vs);
+        gpu_shader_destroy(d, ps);
+        CHECK(g->n_validation == 0);
+        gpu_destroy(d);
+    }
+    env_set("PS3_PSO_KEEP", "");
 }
 
 /* ---- A swap chain on a hidden window ---- */
@@ -2461,6 +2527,7 @@ int main(void)
     CHECK(g_vk->n_validation == 0);
     gpu_destroy(g_d);
     test_pipeline_cache();
+    test_pipelines_kept();
     test_breadcrumbs();
     if (gpu_vk_n_validation_all) printf("GPU Vulkan: %u validation messages\n", gpu_vk_n_validation_all);
     CHECK(gpu_vk_n_validation_all == 0);   /* those at a device's end too */
