@@ -1248,11 +1248,22 @@ static void set_borderless(HWND hwnd, int on)
     s_borderless = !!on;
 }
 
-/* The drawable's size for swap_resize, as WM_SIZE gives it on Windows. */
+/* The drawable's pixels per window point (win_size_note), as the core's
+ * rsxc_window.inc: SDL gives mouse positions in points, the overlay takes
+ * pixels (the port's map_mouse divides by the window's pixels). 1 on X11. */
+static float s_win_px_x = 1.0f, s_win_px_y = 1.0f;
+
+/* The drawable's size for swap_resize, as WM_SIZE gives it on Windows, and
+ * its pixels per window point. */
 static void win_size_note(void)
 {
-    int w = 0, h = 0;
+    int w = 0, h = 0, pw = 0, ph = 0;
     SDL_GetWindowSizeInPixels(s_sdl_window, &w, &h);
+    SDL_GetWindowSize(s_sdl_window, &pw, &ph);
+    if (w > 0 && h > 0 && pw > 0 && ph > 0) {
+        s_win_px_x = (float)w / (float)pw;
+        s_win_px_y = (float)h / (float)ph;
+    }
     if (w > 0 && h > 0 && w < 0x10000 && h < 0x10000)
         InterlockedExchange(&s_win_req, (LONG)(((u32)w << 16) | (u32)h));
 }
@@ -1365,6 +1376,12 @@ static long long win_xy(int x, int y)
     return (long long)(((u32)(u16)(s16)y << 16) | (u16)(s16)x);
 }
 
+/* A mouse position, SDL's window points, in the drawable's pixels. */
+static long long win_pt(int x, int y)
+{
+    return win_xy((int)((float)x * s_win_px_x), (int)((float)y * s_win_px_y));
+}
+
 /* The overlay's messages for one SDL event, as Windows would send them; PS3_NO_USER_INPUT=1 (ps3_knob.h) keeps the
  * keyboard's and the mouse's from it. Returns 1 when the overlay took the event: a key the hot keys then skip, or
  * the close (it asks first, and posts WM_CLOSE once answered). */
@@ -1401,7 +1418,7 @@ static int win_overlay_event(const SDL_Event* e)
     }
     case SDL_EVENT_MOUSE_MOTION: {
         if (!input) return 0;
-        win_overlay(WM_MOUSEMOVE, 0, win_xy((int)e->motion.x, (int)e->motion.y));
+        win_overlay(WM_MOUSEMOVE, 0, win_pt((int)e->motion.x, (int)e->motion.y));
         const int dx = (int)e->motion.xrel, dy = (int)e->motion.yrel;   /* (SDL3: floats) */
         if (dx || dy) win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)dx, (long long)dy);
         return 0;
@@ -1423,7 +1440,7 @@ static int win_overlay_event(const SDL_Event* e)
             break;
         default: return 0;
         }
-        win_overlay(msg, wp, win_xy((int)e->button.x, (int)e->button.y));
+        win_overlay(msg, wp, win_pt((int)e->button.x, (int)e->button.y));
         return 0;
     }
     case SDL_EVENT_MOUSE_WHEEL: {   /* WHEEL_DELTA (120) a notch in the high word, positive away from the user */
