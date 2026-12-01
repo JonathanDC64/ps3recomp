@@ -3629,9 +3629,12 @@ extern "C" void lv2_syscall(ppu_context* ctx)
          * a 512 MB request at 256 MB alignment used to come back as 0x20000000-0x40000000. */
         uint64_t lim = vm_sysmem_base();
         if (VM_HLE_INJECT_BASE > 0x11000000u && VM_HLE_INJECT_BASE < lim) lim = VM_HLE_INJECT_BASE;
-        const uint64_t va = ((uint64_t)s_next_va + align - 1) & ~(align - 1);
-        const uint64_t end = va + ((size64 + 0xFFFFFu) & ~(uint64_t)0xFFFFFu);
-        if (end > lim) {
+        /* (A size or alignment past the limit is refused before the sums: rounding a size near 2^64 up to 1 MB,
+         * or aligning to one, would wrap to a small number that fits.) */
+        const bool sane = size64 <= lim && align <= lim;
+        const uint64_t va = sane ? ((uint64_t)s_next_va + align - 1) & ~(align - 1) : 0;
+        const uint64_t end = sane ? va + ((size64 + 0xFFFFFu) & ~(uint64_t)0xFFFFFu) : 0;
+        if (!sane || end > lim) {
             fprintf(stderr, "[mmapper] sys_mmapper_allocate_address: %llu MB at %llu MB alignment doesn't fit below "
                     "0x%08llX (next free 0x%08X): refused (CELL_ENOMEM)\n", (unsigned long long)(size64 >> 20),
                     (unsigned long long)(align >> 20), (unsigned long long)lim, s_next_va);
