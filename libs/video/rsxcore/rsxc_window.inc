@@ -786,6 +786,14 @@ static int wayland_wanted(void)
  * always did. */
 static int video_start(void)
 {
+#ifdef __APPLE__
+    /* A held key repeats, as on the other systems, rather than opening the
+     * Mac's accents menu: the window takes text input from the start
+     * (create_window), so holding a key to walk or run opened it over the
+     * game. SDL reads this as its video starts; a player's own
+     * SDL_MAC_PRESS_AND_HOLD (the environment) still decides. */
+    SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");
+#endif
     if (wayland_wanted()) {
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
         const int ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
