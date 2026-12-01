@@ -6,7 +6,9 @@
  * read-only data. Patch files for them check: the key, each write type and RPCS3's names for them, the all-or-nothing
  * rule, code, SPU and out-of-program writes left out, loads of anchors with an offset (and in each other), configurable
  * values, the title ID before the key, the "Games" and "Group" rules, numbers and escapes as yaml-cpp reads them,
- * values over several lines, the title's guard, two files in order, and text that isn't a patch file.
+ * values over several lines, the title's guard, two files in order, and text that isn't a patch file. A file that
+ * nests too deep or comes to too many nodes through its aliases is refused, and so is a program whose segment's
+ * address and size wrap around.
  *
  *   test_ppu_patch            the checks
  *   test_ppu_patch <out.elf>  writes the ELF (to check the key against another implementation)
@@ -393,6 +395,68 @@ int main(int argc, char** argv)
     assert(run("- just\n- a list\n") == -1);
     assert(run(with_key("Version: 1.2\nKEY:\n  X:\n    Patch:\n      - [ load, *nothing ]\n")) == -1);
     printf("nothing for the program, and text that isn't a patch file: ok\n");
+
+    /* Nesting: a file within the limit is read, one past it (of lists in a line, or of maps on lines) is not */
+    {
+        const std::string tail = "    Patch:\n      - [ be32, 0x20010, 5 ]\n";
+        const std::string head = "Version: 1.2\nKEY:\n  X:\n    G\n";
+        auto flow = [&](int levels) {
+            return with_key(head + "    Notes: " + std::string((size_t)levels, '[') + std::string((size_t)levels, ']') +
+                            "\n" + tail);
+        };
+        auto block = [&](int levels) {
+            std::string t = head + "    Notes:\n";
+            for (int i = 0; i < levels; i++) t += std::string((size_t)(6 + i), ' ') + "a:\n";
+            t += std::string((size_t)(6 + levels), ' ') + "z: 1\n";
+            return with_key(t + tail);
+        };
+        assert(run(flow(20)) == 1);
+        assert(run(flow(100)) == -1);
+        assert(run(flow(100000)) == -1);
+        assert(run(block(20)) == 1);
+        assert(run(block(100)) == -1);
+        /* an alias counts for the levels under it: anchors that each hold the one before, 70 levels in all */
+        std::string t = head + "    Notes:\n      n0: &n0 [ x ]\n";
+        for (int i = 1; i < 70; i++)
+            t += "      n" + std::to_string(i) + ": &n" + std::to_string(i) + " [ *n" + std::to_string(i - 1) + " ]\n";
+        assert(run(with_key(t + tail)) == -1);
+    }
+    printf("nesting too deep: ok\n");
+
+    /* Aliases: each is one node, but what a reader meets is what it names, each time. Ten of ten of ... is refused
+     * past a million nodes, and fine below. */
+    {
+        auto bomb = [&](int levels) {
+            std::string t = "Version: 1.2\nKEY:\n  X:\n    G\n    Notes:\n      a0: &a0 [ x, x, x, x, x, x, x, x, x, x ]\n";
+            for (int i = 1; i < levels; i++) {
+                const std::string p = "*a" + std::to_string(i - 1);
+                t += "      a" + std::to_string(i) + ": &a" + std::to_string(i) + " [ ";
+                for (int k = 0; k < 10; k++) t += p + (k < 9 ? ", " : " ]\n");
+            }
+            return with_key(t + "    Patch:\n      - [ be32, 0x20010, 5 ]\n");
+        };
+        assert(run(bomb(4)) == 1);    /* about 12 thousand nodes */
+        assert(run(bomb(5)) == 1);    /* about 123 thousand */
+        assert(run(bomb(6)) == -1);   /* over a million */
+        assert(run(bomb(60)) == -1);  /* (and no time spent counting them one by one) */
+    }
+    printf("aliases that expand to too many nodes: ok\n");
+
+    /* A segment whose address and size wrap around in 64 bits (0x20000 + 0xFFFFFFFFFFFFFFFF = 0x1FFFF) is no program */
+    {
+        std::vector<uint8_t> wrap = s_elf;
+        put64(wrap, 64 + 56 + 40, 0xFFFFFFFFFFFFFFFFull);   /* the data segment's memory size */
+        assert(!ppu_patch_elf_key(wrap.data(), wrap.size(), key));
+        assert(run("Version: 1.2\n", wrap) == -1);
+        wrap = s_elf;
+        put64(wrap, 64 + 56 + 16, 0xFFFFFFFFFFFF0000ull);   /* its address, with a size that wraps back to 0x10000 */
+        put64(wrap, 64 + 56 + 40, 0x20000);
+        assert(!ppu_patch_elf_key(wrap.data(), wrap.size(), key));
+        wrap = s_elf;
+        put64(wrap, 32, 0xFFFFFFFFFFFFFFF0ull);             /* program headers at an offset that wraps */
+        assert(!ppu_patch_elf_key(wrap.data(), wrap.size(), key));
+    }
+    printf("a segment that wraps around: ok\n");
 
     /* Code patches the game's module was built with (PS3_PATCHES_BUILT): applied to memory, code and data; another
      * code patch, or the same patch from another file, is still left out; an alloc is still refused */
