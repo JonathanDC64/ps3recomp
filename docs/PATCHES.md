@@ -70,6 +70,18 @@ of these is true:
 - A number can be the name of one of the patch's "Configurable Values". It then stands for that value's `Value`.
   In `utf8` and `cutf8` text, a name is text.
 
+## Code patches in a module built with them
+
+A title can build its game module again from a copy of the program with some code patches written into it (the
+Demon's Souls port's setup does, for its mods). The runtime must then not refuse those patches, and their bytes
+should be in guest memory too, so that the memory matches the code that runs.
+
+`PS3_PATCHES_BUILT=<file>` names a list of those patches: one line each, the patch file's path as it is in
+`PS3_PATCHES`, a tab, and the patch's name. A listed patch's writes into code are applied like its data writes, and
+its log line ends in "its code built into the game's module". Everything else is checked as before: a code patch
+that isn't listed (or is listed under another file) is still left out, and so is a patch that uses `alloc` or the
+other types that add code. A list that can't be read lists nothing. `ppu_patch_set_built` sets the list directly.
+
 ## The reader
 
 The reader handles the part of YAML these files use:
