@@ -145,7 +145,9 @@ void ps3_vfs_set_mod_hook(ps3_vfs_mod_hook_fn fn) { s_mod_hook = fn; }
  * in place of the update's and the disc's; also a file neither has. A mod folder holds what the game's USRDIR holds
  * (ps3_vfs_mod_path). Only files below the game's folder (PS3_VFS_ROOT) or its update's (PS3_VFS_UPDATE) are looked
  * for, never saves (/dev_hdd0) or the game's cache (/dev_hdd1), and only files: a mod's folder never stands in for
- * the game's. The list is read at each call (a few short strings; about 1,300 opens a session), so it needs no lock.
+ * the game's. The case of a mod's folder and file names does not matter: where names are case-sensitive (Linux, macOS)
+ * the one whose name is the same in any case is found (ps3_vfs_find_any_case). The list is read at each call (a few
+ * short strings; about 1,300 opens a session), so it needs no lock.
  * 1 when path now names a mod's file. */
 static int mods_overlay(char* path, size_t cap)
 {
@@ -165,11 +167,29 @@ static int mods_overlay(char* path, size_t cap)
         const size_t n = end ? (size_t)(end - m) : strlen(m);
         char alt[1024];
         struct stat st;
-        if (n && ps3_vfs_mod_path(rel, m, n, alt, sizeof alt) && stat(alt, &st) == 0 &&
-            (st.st_mode & S_IFMT) != S_IFDIR) {
-            /* The file's name as the mod folder holds it ("<mod>/<file>": ps3_vfs_mod_path), for the hook */
-            size_t k = n;
-            while (k && (m[k - 1] == '/' || m[k - 1] == '\\')) k--;
+        const int have_alt = n && ps3_vfs_mod_path(rel, m, n, alt, sizeof alt);
+        int found = have_alt && stat(alt, &st) == 0 && (st.st_mode & S_IFMT) != S_IFDIR;
+        /* The mod folder's name for the mod's part ("<mod>/<file>": ps3_vfs_mod_path) */
+        size_t k = n;
+        while (k && (m[k - 1] == '/' || m[k - 1] == '\\')) k--;
+#ifndef _WIN32
+        /* Mods are made on Windows, where "Menu/Foo.TPF" and "menu/foo.tpf" are one file: here, when the exact name
+         * is not there, the file whose names are the same in any case (vfs_any_case.c; Windows already does this) */
+        if (have_alt && !found) {
+            char real[1024];
+            if (ps3_vfs_find_any_case(alt, k, real, sizeof real)) {
+                static int said_case;
+                if (said_case < 20) {
+                    said_case++;
+                    fprintf(stderr, "[mods] %s: found as %s (case differs)\n", rel, real);
+                }
+                snprintf(alt, sizeof alt, "%s", real);
+                found = 1;
+            }
+        }
+#endif
+        if (found) {
+            /* The file's name as the mod folder holds it, for the hook */
             char file[1024];
             snprintf(file, sizeof file, "%s", alt + k + 1);
             /* A locked file (NPD) of the mod's, with its plain copy beside it: the plain copy, as the game's own

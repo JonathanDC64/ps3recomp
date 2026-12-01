@@ -127,10 +127,35 @@ int main(int argc, char** argv)
     assert(s_index == 1);
     assert(strcmp(s_rel, "chr/new.sdat") == 0);
     assert(strstr(path, "/game/USRDIR/chr/c.sdat") != NULL);
+#ifndef _WIN32
+    /* A mod made on Windows names its folders and files in another case than the game does: the file as the mod
+     * folder holds it (vfs_any_case.c), told to the hook as the disk spells it. (A volume that is not
+     * case-sensitive finds it by the game's own spelling.) */
+    snprintf(d, sizeof d, "%s/Texture", modB); MKDIR(d);
+    snprintf(d, sizeof d, "%s/Texture/Big.TPF", modB); write_file(d);
+    snprintf(d, sizeof d, "%s/texture", modB);
+    {
+        struct stat sb;
+        const int sensitive = stat(d, &sb) != 0;
+        resolve(game, "USRDIR/texture/big.tpf", path, sizeof path);
+        assert(s_calls == 6);
+        assert(s_index == 1);
+        if (sensitive) {
+            assert(strcmp(s_rel, "Texture/Big.TPF") == 0);
+            assert(strstr(path, "/b/Texture/Big.TPF") != NULL);
+        }
+        assert(strcmp(s_host, path) == 0);
+        /* One that is in no case: the game's own */
+        resolve(game, "USRDIR/texture/small.tpf", path, sizeof path);
+        assert(s_calls == 7);
+        assert(s_index == -1);
+    }
+#endif
     /* The hook taken away: not told */
+    const int told = s_calls;
     ps3_vfs_set_mod_hook(NULL);
     resolve(game, "USRDIR/map/m.msb", path, sizeof path);
-    assert(s_calls == 5);
+    assert(s_calls == told);
     printf("test_sys_fs_mod_hook: ok (rel \"%s\")\n", s_rel);
     return 0;
 }
