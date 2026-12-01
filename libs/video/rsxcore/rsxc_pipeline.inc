@@ -410,7 +410,7 @@ static DWORD WINAPI pxi_build_thread(LPVOID gs_id)
         printf("[D3D12] pipeline index: %ld built, %ld there already, %ld not built, of %u, in %.0f ms\n",
                s_pxb_built, s_pxb_had, s_pxb_failed, s_pxb_n, 1000.0 * (perf_now() - s_pxb_t0));
         pxi_why_print(s_pxb_why, "pipeline index", s_pxb_failed);
-        if (done == s_pxb_n && s_pxb_hash) {
+        if (done == s_pxb_n && s_pxb_hash && !(s_rc_dev->caps.bits & GPU_CAP_PIPELINES_KEPT)) {
             char path[MAX_PATH + 32], txt[24];
             pso_lib_path(path, sizeof path, "index.built");   /* (the GPU layer's library's own) */
             pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx\n",
