@@ -12,7 +12,8 @@
  * Each picked patch is applied if every write in it changes data:
  *
  * - a write into the program's code (an executable section, or an SPU program the program carries) is not applied:
- *   the code was lifted from the original bytes, so a code change needs the program lifted again;
+ *   the code was lifted from the original bytes, so a code change needs the program lifted again (unless the game's
+ *   module was lifted with that patch: PS3_PATCHES_BUILT, ppu_patch_set_built);
  * - neither are writes outside the program's loaded segments, the patch types that need code, a debugger or the
  *   file system (alloc, calloc, jump, jumpl, jumpf, bpex, move_file, hide_file), and writes the title's guard
  *   refuses (ppu_patch_set_guard).
@@ -52,6 +53,11 @@ int ppu_patch_elf_key(const uint8_t* elf, size_t size, char key[45]);
 /* Called by the loader once the ELF's segments are in guest memory (`mem` + a guest address): the files PS3_PATCHES
  * names, applied. Returns the number of patches applied (0 without PS3_PATCHES). */
 int ppu_patch_load(const uint8_t* elf, size_t size, uint8_t* mem);
+
+/* The code patches the game's module was lifted and built with, one "<file>\t<patch name>" a line (<file> as it is
+ * in PS3_PATCHES). Such a patch's writes into the code are applied to memory too, not refused: the module's lifted
+ * code already has them. ppu_patch_load reads the list from the file PS3_PATCHES_BUILT names. */
+void ppu_patch_set_built(const char* lines);
 
 /* The same for one file's text, named `name` in the log: the number of patches applied, -1 when the text can't be
  * read as a patch file or the ELF isn't one. */

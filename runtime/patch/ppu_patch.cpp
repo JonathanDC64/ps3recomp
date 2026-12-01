@@ -31,6 +31,9 @@ namespace {
 ppu_patch_guard_fn s_guard = nullptr;
 char s_key[45] = "";
 std::string s_title_id, s_app_ver;   /* ppu_patch_set_title */
+/* The code patches the game's module was lifted and built with (PS3_PATCHES_BUILT: the file, a tab, the patch's
+ * name): their code writes are already in the lifted code, so they are applied to memory too, not refused */
+std::vector<std::string> s_built;
 
 /* ---- the key: SHA-1, as RPCS3 hashes the program ------------------------ */
 
@@ -808,11 +811,11 @@ const Range* overlap(const std::vector<Range>& ranges, uint32_t a, uint64_t end)
 }
 
 /* Why the writes can't be made ("" when they can) */
-std::string check(const Program& prog, const std::vector<Write>& writes)
+std::string check(const Program& prog, const std::vector<Write>& writes, bool built = false)
 {
     for (const Write& w : writes) {
         const uint64_t end = (uint64_t)w.addr + w.bytes.size();
-        if (overlap(prog.code, w.addr, end))
+        if (!built && overlap(prog.code, w.addr, end))
             return "it changes the program's code at " + hex32(w.addr) +
                    ", and the code was lifted from the original: the program would need lifting again";
         if (const Range* r = overlap(prog.spu, w.addr, end))
@@ -1000,7 +1003,9 @@ int apply_files(const std::vector<File>& files, const Program& prog, uint8_t* me
                 for (const NodeP& e : list->seq) b.entry(e.get(), 0, 0);
             why = b.why;
         }
-        if (why.empty()) why = check(prog, b.writes);
+        const bool built = std::find(s_built.begin(), s_built.end(), files[pk.file].name + "\t" + pk.desc) !=
+                           s_built.end();
+        if (why.empty()) why = check(prog, b.writes, built);
         if (!why.empty()) {
             fprintf(stderr, "[patch] %s: \"%s\" not applied: %s\n", name, pk.desc.c_str(), why.c_str());
             continue;
@@ -1010,8 +1015,8 @@ int apply_files(const std::vector<File>& files, const Program& prog, uint8_t* me
             memcpy(mem + w.addr, w.bytes.data(), w.bytes.size());
             bytes += w.bytes.size();
         }
-        fprintf(stderr, "[patch] %s: \"%s\" applied (%zu writes, %zu bytes)\n", name, pk.desc.c_str(), b.writes.size(),
-                bytes);
+        fprintf(stderr, "[patch] %s: \"%s\" applied (%zu writes, %zu bytes)%s\n", name, pk.desc.c_str(),
+                b.writes.size(), bytes, built ? ", its code built into the game's module" : "");
         applied++;
     }
     return applied;
@@ -1052,10 +1057,39 @@ extern "C" int ppu_patch_apply_text(const char* text, size_t len, const char* na
     return apply_files(files, prog, mem);
 }
 
+extern "C" void ppu_patch_set_built(const char* lines)
+{
+    s_built.clear();
+    const std::string all(lines ? lines : "");
+    size_t at = 0;
+    while (at < all.size()) {
+        size_t nl = all.find('\n', at);
+        if (nl == std::string::npos) nl = all.size();
+        std::string line = all.substr(at, nl - at);
+        at = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.find('\t') != std::string::npos) s_built.push_back(line);
+    }
+}
+
 extern "C" int ppu_patch_load(const uint8_t* elf, size_t size, uint8_t* mem)
 {
     const char* names = getenv("PS3_PATCHES");
     if (!names || !*names) return 0;
+    if (const char* built = getenv("PS3_PATCHES_BUILT"); built && *built) {
+        std::string text;
+        if (FILE* f = fopen(built, "rb")) {
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, n);
+            fclose(f);
+        } else {
+            fprintf(stderr, "[patch] %s (PS3_PATCHES_BUILT): cannot open, so no code patch applies\n", built);
+        }
+        ppu_patch_set_built(text.c_str());
+        fprintf(stderr, "[patch] the game's module was built with %zu code patch(es) (PS3_PATCHES_BUILT)\n",
+                s_built.size());
+    }
     Program prog;
     if (!read_program(elf, size, prog)) {
         fprintf(stderr, "[patch] the program isn't an ELF this reader knows: no patches\n");

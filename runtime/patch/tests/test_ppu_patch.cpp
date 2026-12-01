@@ -393,6 +393,31 @@ int main(int argc, char** argv)
     assert(run("- just\n- a list\n") == -1);
     assert(run(with_key("Version: 1.2\nKEY:\n  X:\n    Patch:\n      - [ load, *nothing ]\n")) == -1);
     printf("nothing for the program, and text that isn't a patch file: ok\n");
+
+    /* Code patches the game's module was built with (PS3_PATCHES_BUILT): applied to memory, code and data; another
+     * code patch, or the same patch from another file, is still left out; an alloc is still refused */
+    const std::string code = with_key("Version: 1.2\nKEY:\n"
+                                      "  Built:\n    G\n    Patch:\n      - [ be32, 0x10100, 0x4E800020 ]\n"
+                                      "      - [ be32, 0x20010, 7 ]\n"
+                                      "  Not built:\n    G\n    Patch:\n      - [ be32, 0x10104, 0x4E800020 ]\n");
+    write_file("test_ppu_patch_c.yml", code);
+    write_file("test_ppu_patch_built.txt", "test_ppu_patch_c.yml\tBuilt\r\nother.yml\tNot built\n");
+    set_env("PS3_PATCHES", "test_ppu_patch_c.yml");
+    set_env("PS3_PATCHES_BUILT", "test_ppu_patch_built.txt");
+    load(s_elf);
+    n = ppu_patch_load(s_elf.data(), s_elf.size(), s_mem.data());
+    assert(n == 1 && rd32(0x10100) == 0x4E800020 && rd32(0x20010) == 7 && rd32(0x10104) == 0x60000000);
+    set_env("PS3_PATCHES_BUILT", "test_ppu_patch_none.txt");   /* a list that can't be read: none built */
+    load(s_elf);
+    assert(ppu_patch_load(s_elf.data(), s_elf.size(), s_mem.data()) == 0 && rd32(0x10100) == 0x60000000);
+    set_env("PS3_PATCHES_BUILT", "");
+    set_env("PS3_PATCHES", "");
+    remove("test_ppu_patch_c.yml");
+    remove("test_ppu_patch_built.txt");
+    ppu_patch_set_built("test.yml\tAdds code\n");
+    assert(run(with_key("Version: 1.2\nKEY:\n  Adds code:\n    G\n    Patch:\n      - [ alloc, 0x01000000, 0x100 ]\n")) == 0);
+    ppu_patch_set_built(nullptr);
+    printf("code patches the module was built with: ok\n");
     puts("ok");
     return 0;
 }
