@@ -360,6 +360,38 @@ python tools/ppu_lifter.py game/EBOOT.ELF --functions out/EBOOT.functions.json \
     --single-file --output src/recomp/
 ```
 
+### Code outside the lifted window: `--extra-code`
+
+The lifter drops a `b`, `bl` or `bc` whose target is outside the code it lifts,
+because that is usually data misread as code. A game patch can put real code
+there: a code cave in `.rodata`, or an `alloc` block at an address no segment
+covers. `--extra-code` tells the lifter that this code is real, so it is lifted
+and branches into it become calls. It can be repeated.
+
+```bash
+# A cave whose bytes are in the ELF (any segment that holds them)
+python tools/ppu_lifter.py game/EBOOT.ELF --functions out/EBOOT.functions.json \
+    --extra-code 0x00B31040-0x00B31080 --output src/recomp/
+
+# Code that is in no segment: the bytes come from a JSON file
+python tools/ppu_lifter.py game/EBOOT.ELF --functions out/EBOOT.functions.json \
+    --extra-code @extra_code.json --output src/recomp/
+```
+
+```json
+{"ranges": [{"start": "0x00B31040", "end": "0x00B31080"},
+            {"start": "0x00F00000", "data": "3860002a48000000"}],
+ "functions": ["0x00B31060"]}
+```
+
+- A range with `end` has its bytes in the ELF. A range with `data` (hex bytes)
+  brings its own, so it must not overlap a segment of the ELF: write those bytes
+  into the program instead.
+- `functions` are extra function starts. A range with none gets its start. A
+  start inside an existing function splits that function in two.
+- Everything else is lifted as before, so a lift without `--extra-code` is
+  unchanged.
+
 ### Output Files
 
 | File | Contents |

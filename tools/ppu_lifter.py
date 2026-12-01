@@ -826,6 +826,10 @@ class PPULifter:
         # legacy behaviour (no bound).
         self.code_lo: int = 0
         self.code_hi: int | None = None
+        # --extra-code ranges [lo, hi): code outside the window above (a cave in
+        # .rodata, a block a patch allocates where no segment is). Branches into
+        # them are real calls, not data misread as code.
+        self.extra_code: list[tuple[int, int]] = []
         # Firmware-import stubs: {stub_addr -> NID}. A function lifted at a stub
         # address is emitted as `ps3_hle_call(nid, ctx)` instead of the literal
         # `.lib.stub` trampoline (which derefs an import pointer table the recomp
@@ -3510,7 +3514,8 @@ class PPULifter:
         cont = func.fallthrough_to
         if not cont:
             return
-        if self.code_hi is not None and not (self.code_lo <= cont < self.code_hi):
+        if (self.code_hi is not None and not (self.code_lo <= cont < self.code_hi)
+                and not self._in_extra_code(cont)):
             return
         self.branch_targets.add(cont)
 
@@ -3721,7 +3726,16 @@ class PPULifter:
             return False
         if tgt in self.hle_stub_nids:
             return False
+        if self._in_extra_code(tgt):
+            return False
         return not (self.code_lo <= tgt < self.code_hi)
+
+    def _in_extra_code(self, addr: int) -> bool:
+        """True if addr is inside a --extra-code range."""
+        for lo, hi in self.extra_code:
+            if lo <= addr < hi:
+                return True
+        return False
 
     def _function_def_lines(self, func, func_by_addr, sorted_addrs,
                             addr_index) -> list[str]:
@@ -4390,7 +4404,7 @@ _WORKER_STATE: dict = {}
 def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
                  function_entries=None, code_lo=0, code_hi=None, jump_tables=None,
                  toc_base=0, override_funcs=None, insn_hooks=None,
-                 setjmp_addrs=None, longjmp_addrs=None):
+                 setjmp_addrs=None, longjmp_addrs=None, extra_code=None):
     _WORKER_STATE["segs"] = segs
     _WORKER_STATE["be"] = big_endian
     _WORKER_STATE["names"] = name_map
@@ -4404,6 +4418,7 @@ def _worker_init(segs, big_endian, name_map, prefix, hle_stub_nids=None,
     _WORKER_STATE["function_entries"] = function_entries or set()
     _WORKER_STATE["code_lo"] = code_lo
     _WORKER_STATE["code_hi"] = code_hi
+    _WORKER_STATE["extra_code"] = extra_code or []
     _WORKER_STATE["jump_tables"] = jump_tables or {}
     _WORKER_STATE["override_funcs"] = override_funcs or {}
     _WORKER_STATE["insn_hooks"] = insn_hooks or {}
@@ -4422,6 +4437,7 @@ def _worker_lift(task):
     lifter.function_entries = _WORKER_STATE.get("function_entries", set())
     lifter.code_lo = _WORKER_STATE.get("code_lo", 0)
     lifter.code_hi = _WORKER_STATE.get("code_hi", None)
+    lifter.extra_code = _WORKER_STATE.get("extra_code", [])
     lifter.jump_tables = _WORKER_STATE.get("jump_tables", {})
     lifter.toc_base = _WORKER_STATE.get("toc_base", 0)
     lifter.override_funcs = _WORKER_STATE.get("override_funcs", {})
@@ -4464,7 +4480,8 @@ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
                              lifter.code_lo, lifter.code_hi, lifter.jump_tables,
                              getattr(lifter, "toc_base", 0),
                              lifter.override_funcs, lifter.insn_hooks,
-                             lifter.setjmp_addrs, lifter.longjmp_addrs))
+                             lifter.setjmp_addrs, lifter.longjmp_addrs,
+                             lifter.extra_code))
     try:
         for idx0, results, ct, bt, osyms in pool.imap_unordered(_worker_lift, tasks):
             results_by_idx[idx0] = results
@@ -4488,6 +4505,134 @@ def _parallel_lift(lifter, func_bounds, segs, big_endian, jobs):
             lifter.functions.append(LiftedFunction(
                 name=name, start_addr=s, end_addr=e,
                 body_lines=body, calls=calls, fallthrough_to=ft))
+
+
+def _parse_extra_code(parser, specs):
+    """The --extra-code values -> ([(start, end, data or None)], [seed, ...])."""
+    def num(v, what):
+        try:
+            return int(v, 0) if isinstance(v, str) else int(v)
+        except (TypeError, ValueError):
+            parser.error(f"--extra-code: {what} {v!r} is not a number")
+
+    ranges: list[tuple[int, int, bytes | None]] = []
+    seeds: list[int] = []
+    for spec in specs:
+        if spec.startswith("@"):
+            try:
+                with open(spec[1:], encoding="utf-8") as f:
+                    doc = json.load(f)
+            except (OSError, ValueError) as exc:
+                parser.error(f"--extra-code: cannot read {spec[1:]}: {exc}")
+            if not isinstance(doc, dict):
+                parser.error(f"--extra-code: {spec[1:]} must hold a JSON object")
+            for r in doc.get("ranges") or []:
+                if not isinstance(r, dict) or "start" not in r:
+                    parser.error(f"--extra-code: {spec[1:]}: a range needs a start")
+                start = num(r["start"], "start")
+                if "data" in r:
+                    try:
+                        data = bytes.fromhex(r["data"])
+                    except (TypeError, ValueError):
+                        parser.error(f"--extra-code: the data at 0x{start:08X} is not a hex string")
+                    ranges.append((start, start + len(data), data))
+                elif "end" in r:
+                    ranges.append((start, num(r["end"], "end"), None))
+                else:
+                    parser.error(f"--extra-code: the range at 0x{start:08X} needs an end or data")
+            seeds += [num(a, "function") for a in doc.get("functions") or []]
+        else:
+            lo, sep, hi = spec.partition("-")
+            if not sep:
+                parser.error(f"--extra-code: {spec!r} is not START-END or @FILE")
+            ranges.append((num(lo, "start"), num(hi, "end"), None))
+
+    ranges.sort(key=lambda r: r[0])
+    for i, (start, end, _data) in enumerate(ranges):
+        if start % 4 or end % 4 or end <= start:
+            parser.error(f"--extra-code: 0x{start:08X}-0x{end:08X} must be a non-empty "
+                         "range of whole 4-byte instructions")
+        if i and start < ranges[i - 1][1]:
+            parser.error(f"--extra-code: 0x{start:08X} lies inside the range before it")
+    return ranges, seeds
+
+
+def _resolve_extra_code(parser, ranges, seeds, load_segs, seg_blobs, func_bounds):
+    """Check the --extra-code ranges against the input and fetch their bytes.
+
+    load_segs: [(vaddr, memsz, filesz, bytes)] of the input's PT_LOADs (or its one
+    raw blob). Returns (extra_ranges, extra_blobs, seeds): extra_blobs are the
+    (start, bytes) not already in an executable blob of seg_blobs; seeds gets each
+    range's start when no seed lies inside it."""
+    extra_ranges: list[tuple[int, int]] = []
+    extra_blobs: list[tuple[int, bytes]] = []
+    for start, end, data in ranges:
+        span = f"0x{start:08X}-0x{end:08X}"
+        if data is not None:
+            for v, memsz, fsz, _d in load_segs:
+                if start < v + max(memsz, fsz) and v < end:
+                    parser.error(f"--extra-code: {span} has its own bytes but overlaps the "
+                                 f"input's segment at 0x{v:08X}; write the bytes into the "
+                                 "program instead")
+            blob = data
+        else:
+            blob = None
+            for v, _memsz, fsz, d in load_segs:
+                if v <= start and end <= v + fsz:
+                    blob = d[start - v:end - v]
+                    break
+            if blob is None:
+                parser.error(f"--extra-code: {span} is not inside the bytes of one segment "
+                             "of the input (give it as a range with data)")
+        if not any(v <= start and end <= v + len(b) for v, b in seg_blobs):
+            if any(v < end and start < v + len(b) for v, b in seg_blobs):
+                parser.error(f"--extra-code: {span} runs over the edge of the executable code")
+            extra_blobs.append((start, blob))
+        extra_ranges.append((start, end))
+
+    for a in seeds:
+        if a % 4:
+            parser.error(f"--extra-code: function 0x{a:08X} is not 4-byte aligned")
+        if not (any(lo <= a < hi for lo, hi in extra_ranges)
+                or any(s <= a < e for s, e in func_bounds)
+                or any(v <= a < v + len(b) for v, b in seg_blobs)):
+            parser.error(f"--extra-code: function 0x{a:08X} is in no extra range, "
+                         "function or executable segment")
+    seeds = list(seeds)
+    for lo, hi in extra_ranges:
+        if not any(lo <= a < hi for a in seeds):
+            seeds.append(lo)
+    return extra_ranges, extra_blobs, sorted(set(seeds))
+
+
+def _add_extra_functions(func_bounds, extra_ranges, seeds, seg_blobs):
+    """func_bounds plus one function per --extra-code seed.
+
+    A seed inside a bound splits it in two. Any other seed ends at the next
+    seed of its range, the range end, or the next function, whichever is first
+    (a seed in no range: the next function or the end of its blob)."""
+    import bisect
+    fb = dict(func_bounds)
+    starts = sorted(fb)
+    for seed in seeds:
+        if seed in fb:
+            continue
+        k = bisect.bisect_right(starts, seed) - 1
+        if k >= 0 and seed < fb[starts[k]]:
+            s = starts[k]
+            fb[seed] = fb[s]
+            fb[s] = seed
+        else:
+            ends = [starts[k + 1]] if k + 1 < len(starts) else []
+            ends += [a for a in seeds if a > seed][:1]
+            rng = next(((lo, hi) for lo, hi in extra_ranges if lo <= seed < hi), None)
+            if rng is not None:
+                ends.append(rng[1])
+            else:
+                ends += [v + len(b) for v, b in seg_blobs if v <= seed < v + len(b)]
+            fb[seed] = min(ends)
+        bisect.insort(starts, seed)
+    return list(fb.items())
 
 
 def main() -> None:
@@ -4571,7 +4716,20 @@ def main() -> None:
                              "Adds per-call overhead; off by default (DS_FRAME no-op). "
                              "Compiling with DS_NO_SHADOW_STACK defined turns it off "
                              "again without a new lift.")
+    parser.add_argument("--extra-code", metavar="START-END|@FILE", action="append",
+                        default=[],
+                        help="Lift code outside the lifted window: a code cave in "
+                             ".rodata, or a block a game patch allocates (alloc) where "
+                             "no segment is. START-END is a range [START, END) whose "
+                             "bytes are in the input. @FILE is JSON: {\"ranges\": "
+                             "[{\"start\": \"0x..\", \"end\": \"0x..\"} or "
+                             "{\"start\": \"0x..\", \"data\": \"<hex bytes>\"}], "
+                             "\"functions\": [\"0x..\"]}. A range with data brings "
+                             "its own bytes (it must not overlap the input). functions "
+                             "are extra function starts; a range with none gets its "
+                             "start. May be repeated.")
     args = parser.parse_args()
+    extra_specs = _parse_extra_code(parser, args.extra_code) if args.extra_code else None
 
     override_funcs: dict[int, str] = {}
     if args.override_funcs:
@@ -4619,6 +4777,7 @@ def main() -> None:
 
     # Get instructions (and keep the raw executable blobs for worker processes)
     seg_blobs: list[tuple[int, bytes]] = []
+    load_segs = None            # [(vaddr, memsz, filesz, bytes)], for --extra-code
     if args.raw:
         all_insns = disassemble_bytes(file_data, base_addr, big_endian)
         seg_blobs = [(base_addr, file_data)]
@@ -4628,6 +4787,10 @@ def main() -> None:
             elf = ELFFile(args.input)
             elf.load()
             big_endian = elf.elf_header.big_endian
+            if extra_specs:
+                load_segs = [(ph.p_vaddr, ph.p_memsz, ph.p_filesz, elf.get_segment_data(i))
+                             for i, ph in enumerate(elf.program_headers)
+                             if ph.p_type == PT_LOAD and ph.p_filesz > 0]
             all_insns = []
             for ph in elf.program_headers:
                 if ph.p_type == PT_LOAD and (ph.p_flags & 1):
@@ -4658,6 +4821,18 @@ def main() -> None:
     if not func_bounds:
         print("No functions found. Use --functions to provide a function list.", file=sys.stderr)
         sys.exit(1)
+
+    # --extra-code: check the ranges and fetch their bytes now (so a bad one stops
+    # the run early); they join the lift only after everything computed from the
+    # base functions (jump tables, window), see below.
+    extra_ranges: list[tuple[int, int]] = []
+    extra_blobs: list[tuple[int, bytes]] = []
+    extra_seeds: list[int] = []
+    if extra_specs:
+        if load_segs is None:
+            load_segs = [(base_addr, len(file_data), len(file_data), file_data)]
+        extra_ranges, extra_blobs, extra_seeds = _resolve_extra_code(
+            parser, *extra_specs, load_segs, seg_blobs, func_bounds)
 
     # ----- recover merged function boundaries -----------------------------
     # The call-graph-derived function list can merge several real functions into
@@ -5023,6 +5198,22 @@ def main() -> None:
         print(f"  hle-stubs: {len(hle_stubs)} import stubs -> ps3_hle_call "
               f"(dropped {dropped} overlapping function(s))")
 
+    # --extra-code joins here, after everything above was computed from the base
+    # list. The code window below is made from the base bounds too: widened over
+    # .rodata it would bring back data misread as code.
+    base_func_bounds = func_bounds
+    base_seg_blobs = list(seg_blobs)
+    if extra_ranges:
+        func_bounds = _add_extra_functions(func_bounds, extra_ranges, extra_seeds, seg_blobs)
+        for _a, _blob in extra_blobs:
+            seg_blobs.append((_a, _blob))
+            all_insns.extend(disassemble_bytes(_blob, _a, big_endian))
+        if extra_blobs:
+            all_insns.sort(key=lambda i: i.addr)
+        print(f"  extra code: {len(extra_ranges)} range(s), {len(extra_seeds)} function(s)")
+        for _lo, _hi in extra_ranges:
+            print(f"    0x{_lo:08X}-0x{_hi:08X}")
+
     print(f"Lifting {len(func_bounds)} functions...")
 
     lifter = PPULifter(prefix=args.symbol_prefix)
@@ -5041,16 +5232,17 @@ def main() -> None:
     # garbage target decoded from data (e.g. dead bytes after a blrl reached by
     # fallthrough) is emitted as a call to a nonexistent func_XXXXXXXX and the
     # link fails (LBP: func_FFFFFFEC from a literal pool misread as a bc).
-    if lifter.code_hi is None and func_bounds:
-        lifter.code_lo = min(s for s, _ in func_bounds)
-        lifter.code_hi = max(e for _, e in func_bounds)
+    lifter.extra_code = extra_ranges
+    if lifter.code_hi is None and base_func_bounds:
+        lifter.code_lo = min(s for s, _ in base_func_bounds)
+        lifter.code_hi = max(e for _, e in base_func_bounds)
         # The first listed function is not where code starts: the linker puts
         # TOC-switching long-branch stubs ahead of it. Demon's Souls' _init
         # reaches __do_global_ctors_aux through one at 0x10200, and clamping the
         # window at the first function dropped that `bl` -- no C++ static
         # constructor ran. Start the window at the executable segment instead;
         # the data misread as code lives past .text, which code_hi still guards.
-        for _v0, _blob in seg_blobs:
+        for _v0, _blob in base_seg_blobs:
             if _v0 <= lifter.code_lo < _v0 + len(_blob):
                 lifter.code_lo = _v0
                 break
@@ -5061,7 +5253,7 @@ def main() -> None:
     lifter.function_entries = _func_entries
     lifter.jump_tables = jt_dispatchers
     lifter.setjmp_addrs, lifter.longjmp_addrs = find_guest_setjmp(
-        seg_blobs, [s for s, _ in func_bounds], big_endian)
+        base_seg_blobs, [s for s, _ in base_func_bounds], big_endian)
     if lifter.setjmp_addrs or lifter.longjmp_addrs:
         print("  guest setjmp at " + (", ".join(f"0x{a:08X}" for a in sorted(lifter.setjmp_addrs)) or "-") +
               ", longjmp at " + (", ".join(f"0x{a:08X}" for a in sorted(lifter.longjmp_addrs)) or "-"))
