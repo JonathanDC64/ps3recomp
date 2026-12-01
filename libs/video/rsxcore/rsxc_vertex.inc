@@ -1882,7 +1882,7 @@ static void vfo_room_grow(u32 e, u32 r0, u32 g0, u32 g1)
     E->g1 = g1;
 }
 
-/* VF_GROW (live, default 2): a mesh whose index ranges slide along a big
+/* VF_GROW (live, default 8): a mesh whose index ranges slide along a big
  * vertex buffer, each range's [lo,hi] starting inside the copy an earlier
  * range made and running past its end, copied each range's whole window
  * again: an overhaul's new area copied ~12 GB/s of vertex spans this way,
@@ -1892,11 +1892,13 @@ static void vfo_room_grow(u32 e, u32 r0, u32 g0, u32 g1)
  * the next span that slides past that copy copies only the bytes it adds,
  * into that room, and points at the whole copy. The room is the frame's
  * ring and is never read: a descriptor reads only its own [lo,hi]. Guest
- * state alone decides it (where the index windows lie). 0: off. */
+ * state alone decides it (where the index windows lie). 0: off. In that
+ * area 2 gave +56% fps, 4 +5% more, 8 +7.5% more and 16 only +1% more; a
+ * larger cap (8 MB, at 16) lost 8%: rooms that big run the ring out. */
 static u32 vfo_grow_room(u32 len)
 {
     static int x = -1, mx = -1;
-    PS3_KNOB(x, ps3_env_int("VF_GROW", 2));
+    PS3_KNOB(x, ps3_env_int("VF_GROW", 8));
     PS3_KNOB(mx, ps3_env_int("VF_GROW_MAX_KB", 1024));
     if (x <= 0 || mx <= 0) return 0;
     u64 h = (u64)len * (u32)x;
