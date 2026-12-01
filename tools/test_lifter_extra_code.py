@@ -174,6 +174,15 @@ class ExtraCode(unittest.TestCase):
         self.assertIsNotNone(function(text, CAVE + 4))
         self.assertIsNotNone(function(text, A_TAIL))
 
+    def test_seeds_without_ranges(self):
+        # a seed alone (no range) still becomes a function: here it splits A at A+4
+        spec = self.root / 'seeds_only.json'
+        spec.write_text(json.dumps({'ranges': [], 'functions': [hex(A_TAIL)]}))
+        out, proc = lift(self.root, 'seeds_only', build_elf(B),
+                         '--extra-code', '@' + str(spec))
+        self.assertIn('0 range(s), 1 function(s)', proc.stdout)
+        self.assertIsNotNone(function(source(out), A_TAIL))
+
     def test_e_functions_outside_the_cave_do_not_change(self):
         base, _ = lift(self.root, 'e0', build_elf(CAVE, CAVE))
         # nothing branches into this range, so A and B must come out as before

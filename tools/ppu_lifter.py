@@ -4630,6 +4630,8 @@ def _add_extra_functions(func_bounds, extra_ranges, seeds, seg_blobs):
                 ends.append(rng[1])
             else:
                 ends += [v + len(b) for v, b in seg_blobs if v <= seed < v + len(b)]
+            if not ends:  # _resolve_extra_code refuses such a seed; never guess an end
+                continue
             fb[seed] = min(ends)
         bisect.insort(starts, seed)
     return list(fb.items())
@@ -5203,7 +5205,7 @@ def main() -> None:
     # .rodata it would bring back data misread as code.
     base_func_bounds = func_bounds
     base_seg_blobs = list(seg_blobs)
-    if extra_ranges:
+    if extra_ranges or extra_seeds:
         func_bounds = _add_extra_functions(func_bounds, extra_ranges, extra_seeds, seg_blobs)
         for _a, _blob in extra_blobs:
             seg_blobs.append((_a, _blob))
