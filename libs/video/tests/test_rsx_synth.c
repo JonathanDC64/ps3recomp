@@ -1948,6 +1948,20 @@ static int stores_test(const char* exe, const char* out, const char* route, cons
     snprintf(what, sizeof what, "guest-FP pipelines compiled %ld (loaded %ld)", r.fp_compiled, r.fp_loaded);
     store_check(r.fp_compiled == 0 && r.fp_loaded > 0, "F", what);
 
+    if (vk) {   /* K: kept pipelines (a Mac's drivers, PS3_PSO_KEEP=1): E's mark dropped, the rows built again */
+        const char* ku[64];
+        int nk = 0;
+        for (int i = 0; i < nuser && nk < 62; i++) ku[nk++] = user[i];
+        ku[nk++] = "PS3_PSO_KEEP=1";
+        store_child(exe, out, "K", route, ce, ku, nk, "RSX_SYNTH_PLAY=0", rows_env, &r);
+        snprintf(what, sizeof what, "index rows with pipelines kept: %ld built, %ld there already, %ld not built, of %ld",
+                 r.ix[0], r.ix[1], r.ix[2], r.ix[3]);
+        store_check(r.ix[3] == m && r.ix[2] == 0 && r.ix[0] + r.ix[1] == m, "K", what);
+        snprintf(q, sizeof q, "%s/gpu/vulkan/index.built", ce);
+        store_check(GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES, "K",
+                    "no index mark: the next start builds the index again (its pipelines are not in the file)");
+    }
+
     store_child(exe, out, "G", route, cg, user, nuser, "RSX_SYNTH_PLAY=0", NULL, &r);
     snprintf(what, sizeof what, "another driver's library: %s; the manifest's build: %ld built, %ld there already, "
              "%ld not built, of %ld", r.lib_new ? "a new one" : "not refused", r.mb[0], r.mb[1], r.mb[2], r.mb[3]);

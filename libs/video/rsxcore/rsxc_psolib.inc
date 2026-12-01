@@ -326,7 +326,10 @@ static void pso_lib_open(void)
     s_pso_lib_on = 1;
     gm_open(loaded);   /* (step P3S: the neutral manifest, on every backend) */
     if (!rc_be_cache_files) {   /* (step VC2: Vulkan: the pipeline cache alone, no manifest) */
-        if (!loaded) {
+        /* GPU_CAP_PIPELINES_KEPT (a Mac's drivers): the index's pipelines are
+         * kept only in this process (gm_open's note), so the index is built
+         * at every start, and a mark an earlier build wrote is dropped. */
+        if (!loaded || (s_rc_dev->caps.bits & GPU_CAP_PIPELINES_KEPT)) {
             char ip[MAX_PATH + 32];
             pso_lib_path(ip, sizeof ip, "index.built");
             DeleteFileA(ip);
