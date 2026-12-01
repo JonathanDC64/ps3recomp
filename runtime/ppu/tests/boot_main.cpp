@@ -636,6 +636,8 @@ static DWORD WINAPI vblank_clock(LPVOID)
 {
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), "vblank clock");   /* the report's CPU table */
+#elif defined(__APPLE__)
+    pthread_setname_np("vblank clock");   /* (Darwin names only the calling thread) */
 #endif
     if (uint32_t sp = sys_ppu_thread_alloc_host_stack(0x10000u)) ppu_guest_call_set_stack(sp);
     else fprintf(stderr, "[vblank] no guest stack for the clock thread; sharing the callback stack%c", 10);
@@ -716,6 +718,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
 {
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), "RSX");   /* the report's CPU table */
+#elif defined(__APPLE__)
+    pthread_setname_np("RSX");
 #endif
     /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
      * gave cellGame, else a neutral name. It used to fall back to a specific
@@ -1720,6 +1724,60 @@ static void dbg_report_head(void)
         if (g_spu_image_runs[k]) dbg_printf("  image %2d: %llu run(s)%c", k, g_spu_image_runs[k], 10);
 }
 
+/* ps3_diag_report's part on the FIFO thread, for every platform: the
+ * counters are the portable renderer's own (rsx_commands.h) and the ticker's
+ * wait for commands, so the Windows report and the other one share it and
+ * say the same. Take a snapshot before the CPU sample and another after, then
+ * print the difference. */
+struct dbg_fifo_snap {
+    rsx_waits rw, rf;   /* the FIFO thread's and the replay thread's */
+    long long kick;     /* s_kick_wait_qpc */
+};
+
+static dbg_fifo_snap dbg_fifo_snapshot(void)
+{
+    dbg_fifo_snap s;
+    s.rw = g_rsx_waits;
+    s.rf = g_rsx_waits_rf;
+    s.kick = s_kick_wait_qpc;
+    return s;
+}
+
+/* Where the FIFO thread's time went in the window: the waits the
+ * new path's renderer counts (rsx_commands.h) and the ticker's own wait
+ * for commands. The rest is its work: the FIFO's commands, recording
+ * the draws. Most of the window in the GPU waits says the GPU's side
+ * holds the frame (its work, the bus to it, or a present held back);
+ * most of it waiting for commands says the game's side does. */
+static void dbg_fifo_report(const dbg_fifo_snap& a, const dbg_fifo_snap& b)
+{
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    dbg_printf("%c--- the FIFO thread in that time (it reads the game's commands, draws and presents) ---%c", 10, 10);
+    dbg_printf("  waiting for the game's commands: %.1f ms%c",
+               (double)(b.kick - a.kick) * 1000.0 / (double)f.QuadPart, 10);
+    auto rsx_waits_say = [](const rsx_waits& x, const rsx_waits& y) {
+        dbg_printf("  waiting for the GPU to finish work: %.1f ms in %llu waits%c",
+                   (double)(y.gpu_us - x.gpu_us) / 1000.0, (unsigned long long)(y.gpu_n - x.gpu_n), 10);
+        dbg_printf("  presenting: %.1f ms in %llu presents%c",
+                   (double)(y.present_us - x.present_us) / 1000.0,
+                   (unsigned long long)(y.present_n - x.present_n), 10);
+        dbg_printf("  getting the window's next image: %.1f ms in %llu%c",
+                   (double)(y.acquire_us - x.acquire_us) / 1000.0,
+                   (unsigned long long)(y.acquire_n - x.acquire_n), 10);
+        dbg_printf("  batches drawn: %llu%c", (unsigned long long)(y.batches - x.batches), 10);
+    };
+    if (b.rw.measured || b.rf.measured) {
+        rsx_waits_say(a.rw, b.rw);
+    } else {
+        dbg_printf("  (this renderer does not count its waits)%c", 10);
+    }
+    if (b.rf.measured) {   /* RSX_RF_THREAD: what that thread waited on, apart from the FIFO thread's */
+        dbg_printf("%c--- the replay thread in that time (RSX_RF_THREAD: it draws and presents the frames the FIFO"
+                   " thread recorded) ---%c", 10, 10);
+        rsx_waits_say(a.rf, b.rf);
+    }
+}
+
 #ifdef _WIN32   /* the console's Windows half, again: to the end of hang_watchdog */
 static void dbg_waits(unsigned sec, unsigned rows)
 {
@@ -2276,49 +2334,18 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     memset(g_waits, 0, sizeof(ppu_waits_ent) * PPU_WAITS_N);
     g_waits_dropped = 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    const rsx_waits rw0 = g_rsx_waits, rf0 = g_rsx_waits_rf;   /* (the FIFO thread's and the replay thread's) */
-    const long long kick0 = s_kick_wait_qpc;
+    const dbg_fifo_snap fifo0 = dbg_fifo_snapshot();
     const uint64_t w0 = ppu_waits_now();
     g_waits_armed = 1;
     dbg_cpu(sample_sec);
     g_waits_armed = 0;
     const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
-    const rsx_waits rw1 = g_rsx_waits, rf1 = g_rsx_waits_rf;
-    const long long kick1 = s_kick_wait_qpc;
+    const dbg_fifo_snap fifo1 = dbg_fifo_snapshot();
     Sleep(100);   /* calls in flight at the close land */
     dbg_printf("%c--- calls each guest thread finished in that time (a call still blocked is not here) ---%c", 10, 10);
     dbg_waits_report(win_ms, 30);
 
-    /* Where the FIFO thread's time went in the same window: the waits the
-     * new path's renderer counts (rsx_commands.h) and the ticker's own wait
-     * for commands. The rest is its work: the FIFO's commands, recording
-     * the draws. Most of the window in the GPU waits says the GPU's side
-     * holds the frame (its work, the bus to it, or a present held back);
-     * most of it waiting for commands says the game's side does. */
-    dbg_printf("%c--- the FIFO thread in that time (it reads the game's commands, draws and presents) ---%c", 10, 10);
-    dbg_printf("  waiting for the game's commands: %.1f ms%c",
-               (double)(kick1 - kick0) * 1000.0 / (double)f.QuadPart, 10);
-    auto rsx_waits_say = [](const rsx_waits& a, const rsx_waits& b) {
-        dbg_printf("  waiting for the GPU to finish work: %.1f ms in %llu waits%c",
-                   (double)(b.gpu_us - a.gpu_us) / 1000.0, (unsigned long long)(b.gpu_n - a.gpu_n), 10);
-        dbg_printf("  presenting: %.1f ms in %llu presents%c",
-                   (double)(b.present_us - a.present_us) / 1000.0,
-                   (unsigned long long)(b.present_n - a.present_n), 10);
-        dbg_printf("  getting the window's next image: %.1f ms in %llu%c",
-                   (double)(b.acquire_us - a.acquire_us) / 1000.0,
-                   (unsigned long long)(b.acquire_n - a.acquire_n), 10);
-        dbg_printf("  batches drawn: %llu%c", (unsigned long long)(b.batches - a.batches), 10);
-    };
-    if (rw1.measured || rf1.measured) {
-        rsx_waits_say(rw0, rw1);
-    } else {
-        dbg_printf("  (this renderer does not count its waits)%c", 10);
-    }
-    if (rf1.measured) {   /* RSX_RF_THREAD: what that thread waited on, apart from the FIFO thread's */
-        dbg_printf("%c--- the replay thread in that time (RSX_RF_THREAD: it draws and presents the frames the FIFO"
-                   " thread recorded) ---%c", 10, 10);
-        rsx_waits_say(rf0, rf1);
-    }
+    dbg_fifo_report(fifo0, fifo1);
 
     dbg_printf("%c--- host threads ---%c", 10, 10);
     dump_threads("report", self, 0);
@@ -2399,8 +2426,9 @@ static DWORD WINAPI hang_watchdog(LPVOID)
  * whole machine (plat_system_cpu): CPUs busy beyond this process's are other
  * programs'. Each thread by the name the kernel has for it: a guest thread's
  * host thread carries the guest thread's name, an SPU group's its group's,
- * cut to 15 characters (the main thread keeps the program's). macOS has no
- * table yet. */
+ * cut to 15 characters (the main thread keeps the program's). On macOS Mach
+ * counts only the time on a CPU: waited% and wait/run show "-", runs/s too,
+ * and the ids are Mach's thread ids. */
 static void dbg_cpu_posix(unsigned sec)
 {
     enum { MAXT = 512, ROWS = 32 };
@@ -2449,7 +2477,7 @@ static void dbg_cpu_posix(unsigned sec)
         if (cpu + waited < 0.5) break;
         char nm[32], who[64];
         snprintf(who, sizeof who, "%s%s", plat_thread_name(tid[i], nm, sizeof nm) ? nm : "?",
-                 tid[i] == (long)getpid() ? " (the main thread)" : "");
+                 tid[i] == plat_main_thread_id() ? " (the main thread)" : "");
         char wcol[16], rcol[16], pcol[16];
         if (kind[i] == 2) snprintf(wcol, sizeof wcol, "%.1f", waited);
         else snprintf(wcol, sizeof wcol, "-");
@@ -2485,14 +2513,17 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     memset(g_waits, 0, sizeof(ppu_waits_ent) * PPU_WAITS_N);
     g_waits_dropped = 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    const dbg_fifo_snap fifo0 = dbg_fifo_snapshot();
     const uint64_t w0 = ppu_waits_now();
     g_waits_armed = 1;
     dbg_cpu_posix(sample_sec);
     g_waits_armed = 0;
     const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
+    const dbg_fifo_snap fifo1 = dbg_fifo_snapshot();
     Sleep(100);   /* calls in flight at the close land */
     dbg_printf("%c--- calls each guest thread finished in that time (a call still blocked is not here) ---%c", 10, 10);
     dbg_waits_report(win_ms, 30);
+    dbg_fifo_report(fifo0, fifo1);
 
     dbg_printf("%c--- SPU history, the last 60 events ---%c", 10, 10);
     dbg_spuhist(0, 60);

@@ -394,27 +394,36 @@ static inline int  plat_core_reserve(int mode) { (void)mode; return -1; }
 static inline void plat_core_keep(void) {}
 #endif
 
-/* ---- The process's threads, as the kernel counts them (Linux) ------------- */
+/* ---- The process's threads, as the kernel counts them (Linux, macOS) ------ */
 
 /* For the problem report's CPU table off Windows (ps3_diag_report).
- * plat_threads_list writes up to `max` kernel thread ids of this process and
+ * plat_threads_list writes up to `max` thread ids of this process and
  * gives how many it wrote. plat_thread_times gives a thread's time on a CPU
  * and its time ready to run but waiting for one, in nanoseconds since it
  * started: 2 when both are known (the kernel's schedstat), 1 when only the
- * time on a CPU is (its stat file, to the clock tick; *wait_ns is 0), 0 when
+ * time on a CPU is (Linux: its stat file, to the clock tick; macOS: Mach's
+ * user and system time, which has no run-queue wait; *wait_ns is 0), 0 when
  * neither (the thread has ended). plat_thread_runs gives how many times the
  * thread has been put on a CPU (schedstat's third count): 1 when known, else
- * 0 with *runs 0. plat_thread_name gives the thread's name (15 characters at
- * most), 0 if it has none to read. plat_system_cpu gives the whole machine's
- * time busy and its time in all, summed over its CPUs, in clock ticks since
- * the system started (/proc/stat), and how many CPUs it has; 0 when unknown.
- * Off Linux all of them give 0. */
-#if defined(__linux__)
+ * 0 with *runs 0 (always, on macOS). plat_thread_name gives the thread's
+ * name (15 characters at most on Linux), 0 if it has none to read.
+ * plat_system_cpu gives the whole machine's time busy and its time in all,
+ * summed over its CPUs, in clock ticks since the system started (/proc/stat;
+ * on macOS Mach's per-CPU load counts), and how many CPUs it has; 0 when
+ * unknown. plat_main_thread_id gives the id plat_threads_list has for the
+ * process's first thread (Linux: the process id; macOS: the first thread's
+ * thread id, not the thread plat_main runs the program on), 0 when unknown.
+ * On macOS a thread's id is its 64-bit thread id (thread_info's
+ * THREAD_IDENTIFIER_INFO), not a Mach port name: ports are looked up afresh
+ * for each call and every right is given back, so nothing is held between
+ * calls. Elsewhere all of them give 0. */
+#if defined(__linux__) || defined(__APPLE__)
 int plat_threads_list(long* tids, int max);
 int plat_thread_times(long tid, uint64_t* run_ns, uint64_t* wait_ns);
 int plat_thread_runs(long tid, uint64_t* runs);
 int plat_thread_name(long tid, char* out, size_t cap);
 int plat_system_cpu(uint64_t* busy, uint64_t* total);
+long plat_main_thread_id(void);
 #else
 static inline int plat_threads_list(long* tids, int max) { (void)tids; (void)max; return 0; }
 static inline int plat_thread_times(long tid, uint64_t* run_ns, uint64_t* wait_ns)
@@ -423,6 +432,7 @@ static inline int plat_thread_runs(long tid, uint64_t* runs) { (void)tid; *runs 
 static inline int plat_thread_name(long tid, char* out, size_t cap)
 { (void)tid; if (cap) out[0] = 0; return 0; }
 static inline int plat_system_cpu(uint64_t* busy, uint64_t* total) { *busy = 0; *total = 0; return 0; }
+static inline long plat_main_thread_id(void) { return 0; }
 #endif
 
 /* ---- The first thread (macOS) ------------------------------------------- */

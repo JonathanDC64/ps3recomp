@@ -26,6 +26,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
 #endif
 
 /* ---- Threads ------------------------------------------------------------ */
@@ -477,6 +482,159 @@ int plat_system_cpu(uint64_t* busy, uint64_t* total)
     fclose(f);
     if (!ok || !cpus) { *busy = 0; *total = 0; return 0; }
     return cpus;
+}
+
+long plat_main_thread_id(void)
+{
+    return (long)getpid();   /* the first thread's id is the process's */
+}
+
+#elif defined(__APPLE__)
+
+/* ---- The process's threads, as Mach counts them (macOS) ------------------- */
+
+/* A thread's id here is its 64-bit thread id (THREAD_IDENTIFIER_INFO), not a
+ * Mach port name: an id holds no right to anything, so the list hands out
+ * nothing to give back. The port a call needs is found again by walking
+ * task_threads, which gives a send right for every thread: apple_threads_close
+ * gives each back, and the array's pages. A process has about 70 threads and
+ * a report asks every few seconds, so walking the list once per thread asked
+ * about is cheap enough. */
+static int apple_thread_id(thread_act_t t, uint64_t* id)
+{
+    thread_identifier_info_data_t info;
+    mach_msg_type_number_t cnt = THREAD_IDENTIFIER_INFO_COUNT;
+    if (thread_info(t, THREAD_IDENTIFIER_INFO, (thread_info_t)&info, &cnt) != KERN_SUCCESS) return 0;
+    *id = info.thread_id;
+    return 1;
+}
+
+static int apple_threads_open(thread_act_array_t* list, mach_msg_type_number_t* n)
+{
+    *list = NULL;
+    *n = 0;
+    return task_threads(mach_task_self(), list, n) == KERN_SUCCESS;
+}
+
+static void apple_threads_close(thread_act_array_t list, mach_msg_type_number_t n)
+{
+    for (mach_msg_type_number_t i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), list[i]);
+    if (list) vm_deallocate(mach_task_self(), (vm_address_t)list, (vm_size_t)n * sizeof(thread_act_t));
+}
+
+/* The port of the thread with id `tid` in an opened list, MACH_PORT_NULL if
+ * it is not there (it has ended). The port is the list's: it is given back
+ * with the list, not by the caller. */
+static thread_act_t apple_thread_find(thread_act_array_t list, mach_msg_type_number_t n, long tid)
+{
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        uint64_t id;
+        if (apple_thread_id(list[i], &id) && (long)id == tid) return list[i];
+    }
+    return MACH_PORT_NULL;
+}
+
+int plat_threads_list(long* tids, int max)
+{
+    thread_act_array_t list;
+    mach_msg_type_number_t n;
+    if (!apple_threads_open(&list, &n)) return 0;
+    int k = 0;
+    for (mach_msg_type_number_t i = 0; i < n && k < max; i++) {
+        uint64_t id;
+        if (apple_thread_id(list[i], &id)) tids[k++] = (long)id;
+    }
+    apple_threads_close(list, n);
+    return k;
+}
+
+/* Mach counts a thread's user and system time (to the microsecond) and not
+ * its time ready to run, so the answer is 1: time on a CPU only. */
+int plat_thread_times(long tid, uint64_t* run_ns, uint64_t* wait_ns)
+{
+    *run_ns = 0;
+    *wait_ns = 0;
+    thread_act_array_t list;
+    mach_msg_type_number_t n;
+    if (!apple_threads_open(&list, &n)) return 0;
+    int kind = 0;
+    const thread_act_t t = apple_thread_find(list, n, tid);
+    if (t != MACH_PORT_NULL) {
+        thread_basic_info_data_t bi;
+        mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&bi, &cnt) == KERN_SUCCESS) {
+            const uint64_t us = ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds) * 1000000u
+                              + (uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds;
+            *run_ns = us * 1000u;
+            kind = 1;
+        }
+    }
+    apple_threads_close(list, n);
+    return kind;
+}
+
+int plat_thread_runs(long tid, uint64_t* runs)
+{
+    (void)tid;
+    *runs = 0;   /* Mach has no count of a thread's turns on a CPU */
+    return 0;
+}
+
+int plat_thread_name(long tid, char* out, size_t cap)
+{
+    if (!cap) return 0;
+    out[0] = 0;
+    thread_act_array_t list;
+    mach_msg_type_number_t n;
+    if (!apple_threads_open(&list, &n)) return 0;
+    const thread_act_t t = apple_thread_find(list, n, tid);
+    if (t != MACH_PORT_NULL) {
+        thread_extended_info_data_t ei;
+        mach_msg_type_number_t cnt = THREAD_EXTENDED_INFO_COUNT;
+        if (thread_info(t, THREAD_EXTENDED_INFO, (thread_info_t)&ei, &cnt) == KERN_SUCCESS)
+            snprintf(out, cap, "%s", ei.pth_name);
+    }
+    apple_threads_close(list, n);
+    return out[0] != 0;
+}
+
+/* host_processor_info's PROCESSOR_CPU_LOAD_INFO is, for each CPU, its ticks
+ * in user, system, idle and nice: the counts /proc/stat has, summed over the
+ * CPUs here as there. The counters are 32 bits and wrap after weeks; the
+ * report ignores a window in which busy went back. mach_host_self gives a
+ * new send right on each call, which is given back. */
+int plat_system_cpu(uint64_t* busy, uint64_t* total)
+{
+    *busy = 0;
+    *total = 0;
+    const mach_port_t host = mach_host_self();
+    natural_t cpus = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t cnt = 0;
+    const kern_return_t kr = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &cnt);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS || !info) return 0;
+    uint64_t all = 0, idle = 0;
+    for (natural_t c = 0; c < cpus; c++) {
+        const processor_cpu_load_info_t l = &((processor_cpu_load_info_t)info)[c];
+        for (int s = 0; s < CPU_STATE_MAX; s++) all += l->cpu_ticks[s];
+        idle += l->cpu_ticks[CPU_STATE_IDLE];
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)info, (vm_size_t)cnt * sizeof(integer_t));
+    if (!cpus || !all) return 0;
+    *total = all;
+    *busy = all - idle;
+    return (int)cpus;
+}
+
+/* The first thread's id as plat_threads_list gives it (pthread_main_thread_np
+ * is the process's first thread; pthread_mach_thread_np gives its port
+ * without a new right). */
+long plat_main_thread_id(void)
+{
+    uint64_t id = 0;
+    const mach_port_t t = pthread_mach_thread_np(pthread_main_thread_np());
+    return t != MACH_PORT_NULL && apple_thread_id(t, &id) ? (long)id : 0;
 }
 #endif
 
