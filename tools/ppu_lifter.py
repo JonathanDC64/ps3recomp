@@ -789,6 +789,8 @@ def _write_if_changed(path: str, text: str) -> bool:
 class PPULifter:
     """Translates PPU instructions into C source."""
 
+    extra_code: "list[tuple[int, int]] | tuple" = ()   # (also for a lifter made without __init__, as tests do)
+
     def __init__(self, prefix: str = ""):
         self.functions: list[LiftedFunction] = []
         self.call_targets: set[int] = set()
