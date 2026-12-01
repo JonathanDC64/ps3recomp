@@ -1903,6 +1903,26 @@ static u32 vfo_grow_room(u32 len)
     if (h > ((u64)(u32)mx << 10)) h = (u64)(u32)mx << 10;
     return (u32)h & ~255u;
 }
+/* VF_ONCE_CHECK=1: after a copy (at at, from guest cg0) grew in its room
+ * from guest gm to g1, compare what the draw reads of it, guest [sg0,g1),
+ * with guest memory, as the reuse check does, and count those that differ;
+ * apart, those that differ in the bytes just copied, [gm,g1), which never
+ * should. */
+static void vfo_check_grown(const u8* at, u32 cg0, u32 sg0, u32 gm, u32 g1)
+{
+    static int chk = -1;
+    PS3_KNOB(chk, ps3_env_int("VF_ONCE_CHECK", 0));
+    if (!chk) return;
+    extern uint8_t* vm_base;
+    static u64 n, bad, badnew;
+    vpj_sync();
+    n++;
+    if (memcmp(at + (sg0 - cg0), vm_base + sg0, g1 - sg0)) bad++;
+    if (memcmp(at + (gm - cg0), vm_base + gm, g1 - gm)) badnew++;
+    if (n % 20000u == 0)
+        fprintf(stderr, "[VF] grow: %llu grown copies checked, %llu differ from guest memory (%llu in the bytes just copied)%c",
+                (unsigned long long)n, (unsigned long long)bad, (unsigned long long)badnew, 10);
+}
 /* Whether guest [g0,g1) slides past entry e's copy (starts in it, or right
  * at its end, and runs past): 1, and 2 when the copy can grow in place to g1
  * (its room holds it, in the chunk this frame writes in). */
@@ -2073,10 +2093,12 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
                      * guest bytes to ring bytes one to one, so bytes another
                      * descriptor grew the copy by are the same bytes again. */
                     if ((u64)s_fx.end + add <= s_fx.re) {
-                        vf_copy(s_vf_wp + (s_fx.end - s_vf_lo), s_fx.g1[j], add);
+                        const u32 gm = s_fx.g1[j];
+                        vf_copy(s_vf_wp + (s_fx.end - s_vf_lo), gm, add);
                         s_fx.end += add; s_fx.g1[j] = g1;
                         vfo_room_grow(s_fx.ce, s_fx.r0[j], s_fx.g0[j], g1);
                         s_vfo_copied += add; s_vfo_grown += add;
+                        vfo_check_grown(s_vf_wp + (s_fx.r0[j] - s_vf_lo), s_fx.g0[j], gm, gm, g1);
                         s_vf_stat[2]++;
                     } else ok = 0;
                 } else if ((u64)s_vf_off + add <= s_vf_end) {
@@ -2158,16 +2180,15 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
                 if (e == ~0u && es[j] != ~0u && vfo_slides(es[j], g0[j], g1[j]) == 2) {
                     /* Slides past a copy with room: only the bytes it adds,
                      * into that room. */
-                    const u32 eg = es[j];
-                    {
-                        VFOEntry* E = vfo_at(eg);
-                        add = g1[j] - E->g1;
-                        vf_copy(base + (E->r0 + (E->g1 - E->g0) - lo), E->g1, add);
-                        vfo_pages(eg, E->g1, g1[j]);
-                        E->g1 = g1[j];
-                        s_vfo_copied += add; s_vfo_grown += add;
-                        e = eg;
-                    }
+                    VFOEntry* E = vfo_at(es[j]);
+                    const u32 gm = E->g1;
+                    add = g1[j] - gm;
+                    vf_copy(base + (E->r0 + (gm - E->g0) - lo), gm, add);
+                    vfo_pages(es[j], gm, g1[j]);
+                    E->g1 = g1[j];
+                    s_vfo_copied += add; s_vfo_grown += add;
+                    vfo_check_grown(base + (E->r0 - lo), E->g0, g0[j], gm, g1[j]);
+                    e = es[j];
                 }
                 if (e == ~0u) {
                     const u32 len = g1[j] - g0[j];
