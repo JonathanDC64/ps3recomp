@@ -420,11 +420,13 @@ static void sail_open_movie(int slot)
     SailAdapter* g = sail_adapter(s_sail_players[slot].gfx_ea, 0, 1);
     if (g && g->have_pref && g->pref[0] == 1 /* RGBA_INTERLEAVED */) coding = SAIL_MOVIE_RGBA;
     /* A mod's movie in an open format beside the original's name (movie/x.pam: movie/x.webm), through the same file
-     * layers: it plays in the original's place when it is there and can be played. */
+     * layers: it plays in the original's place when it is there and can be played. Only with mods on (PS3_VFS_MODS):
+     * without, every title opens its movies as it always did. */
     SailMovie* m = NULL;
+    const char* mods = getenv("PS3_VFS_MODS");
     const char* dot = strrchr(guest_path, '.');
     const char* slash = strrchr(guest_path, '/');
-    if (dot && (!slash || dot > slash) && (size_t)(dot - guest_path) + 6 < sizeof host) {
+    if (mods && *mods && dot && (!slash || dot > slash) && (size_t)(dot - guest_path) + 6 < sizeof host) {
         char guest_webm[1024], host_webm[1024];
         snprintf(guest_webm, sizeof guest_webm, "%.*s.webm", (int)(dot - guest_path), guest_path);
         sys_fs_translate_path(guest_webm, host_webm, (int)sizeof host_webm);
