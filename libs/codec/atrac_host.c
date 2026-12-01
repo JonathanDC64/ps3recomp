@@ -5,10 +5,10 @@
  * one 2048-sample frame). A WAV of another rate than the track's is resampled linearly as it is read.
  *
  * Any other file goes through FFmpeg's readers when the runtime has them (ffmpeg_runtime.h, ps3_ffmpeg_formats):
- * FLAC, Ogg Vorbis, Opus and the rest. It is decoded as the reads come, at the track's rate in stereo
- * (libswresample), and what is decoded is kept (16-bit), so a loop back to an earlier sample is a copy. Up to
- * kMaxMinutes of it: past that, silence. A file whose sound changes part way (a chained Ogg: stereo, then mono, or
- * another rate) gets a resampler for each part.
+ * FLAC, Ogg Vorbis, Opus and the rest. It is decoded as the reads come, at the track's rate (libswresample; a mono
+ * file stays mono there, with no level change, and is kept as stereo with both sides alike), and what is decoded is
+ * kept (16-bit), so a loop back to an earlier sample is a copy. Up to kMaxMinutes of it: past that, silence. A file
+ * whose sound changes part way (a chained Ogg: stereo, then mono, or another rate) gets a resampler for each part.
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS   /* fopen, _wfopen */
@@ -47,7 +47,7 @@ struct AtracHost {
     u8* buf;
     size_t buf_cap;
 #ifdef PS3RECOMP_FFMPEG_FORMATS
-    /* Through FFmpeg (fmtc set): decoded so far, stereo at the track's rate */
+    /* Through FFmpeg (fmtc set): decoded so far, stereo at the track's rate (a mono file: both sides alike) */
     const PS3FFmpeg* ff;
     const PS3FFmpegFormats* fx;
     AVFormatContext* fmtc;
@@ -57,6 +57,7 @@ struct AtracHost {
     AVFrame* frame;
     AVChannelLayout swr_layout;   /* what the resampler takes: the decoder's frames' layout, format and rate */
     int swr_fmt, swr_rate;
+    int swr_mono;   /* the resampler's output is one channel (a mono input), which ff_put copies to both sides */
     int stream, draining, ended;
     s16* pcm;
     size_t pcm_frames, pcm_cap;
@@ -78,8 +79,9 @@ static void ff_free(AtracHost* h)
     h->pcm = NULL;
 }
 
-/* A resampler for frames of this layout, format and rate, to stereo 16-bit at the track's rate, in place of the one
- * there was. 0 when it can't be set up (then there is none). */
+/* A resampler for frames of this layout, format and rate, to 16-bit at the track's rate, in place of the one there
+ * was: stereo, or mono for a mono input (libswresample would mix that up to stereo at -3 dB a side). 0 when it can't
+ * be set up (then there is none). */
 static int ff_resampler(AtracHost* h, const AVChannelLayout* layout, int fmt, int rate)
 {
     AVChannelLayout in, out;
@@ -89,7 +91,7 @@ static int ff_resampler(AtracHost* h, const AVChannelLayout* layout, int fmt, in
     h->fx->av_channel_layout_uninit(&h->swr_layout);
     if (layout->order == AV_CHANNEL_ORDER_UNSPEC || h->fx->av_channel_layout_copy(&in, layout) < 0)
         h->fx->av_channel_layout_default(&in, layout->nb_channels);
-    h->fx->av_channel_layout_default(&out, 2);
+    h->fx->av_channel_layout_default(&out, layout->nb_channels == 1 ? 1 : 2);
     const int ok = rate > 0 && in.nb_channels > 0 &&
                    h->fx->swr_alloc_set_opts2(&h->swr, &out, AV_SAMPLE_FMT_S16, (int)h->rate, &in,
                                               (enum AVSampleFormat)fmt, rate, 0, NULL) >= 0 &&
@@ -103,6 +105,7 @@ static int ff_resampler(AtracHost* h, const AVChannelLayout* layout, int fmt, in
     if (h->fx->av_channel_layout_copy(&h->swr_layout, layout) < 0) memset(&h->swr_layout, 0, sizeof h->swr_layout);
     h->swr_fmt = fmt;
     h->swr_rate = rate;
+    h->swr_mono = layout->nb_channels == 1;
     h->src_rate = (u32)rate;
     h->channels = (u32)layout->nb_channels;
     return 1;
@@ -126,7 +129,15 @@ static void ff_put(AtracHost* h, const u8* const* in, int in_count)
         }
         u8* out[1] = {(u8*)(h->pcm + h->pcm_frames * 2)};
         const int got = h->fx->swr_convert(h->swr, out, (int)room, in, in_count);
-        if (got > 0) h->pcm_frames += (size_t)got;
+        if (got > 0) {
+            if (h->swr_mono) {
+                /* One channel was written: both sides of each, from the last down (each is read before its place
+                 * is written) */
+                s16* const m = h->pcm + h->pcm_frames * 2;
+                for (int i = got - 1; i >= 0; i--) m[2 * i] = m[2 * i + 1] = m[i];
+            }
+            h->pcm_frames += (size_t)got;
+        }
         if (in || got <= 0) return;   /* (a flush goes on until the resampler is empty) */
     }
 }

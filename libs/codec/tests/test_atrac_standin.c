@@ -10,6 +10,7 @@
  *   * with a silent data chunk the title streams in, the same samples and loop;
  *   * a WAV at half the track's rate plays resampled, as long as the track;
  *   * a missing file plays silence for the track's length;
+ *   * a mono track (one float per sample out) plays a mono WAV as it is, and a stereo WAV mixed down: (L + R) / 2;
  *   * WAVs read straight (atrac_host_open): an odd-sized fmt chunk and its pad byte, and a chunk before the data;
  *     none for a chunk that would end past the file (a size of 2^31 or more once looped forever on Windows, where
  *     a long is 32 bits), 8-bit PCM, or no data chunk.
@@ -61,7 +62,10 @@ static void p32(uint8_t** p, uint32_t v) { for (int i = 0; i < 4; i++) *(*p)++ =
 static void p16(uint8_t** p, uint32_t v) { *(*p)++ = (uint8_t)v; *(*p)++ = (uint8_t)(v >> 8); }
 static void tag(uint8_t** p, const char* t) { memcpy(*p, t, 4); *p += 4; }
 
-/* A stand-in track at FILE_EA: 2 channels, `rate`, fact = samples (offsets 0), a loop over the whole track, SBst,
+/* The tracks' channel count (standin writes it; decode_all reads that many floats per sample) */
+static uint32_t s_ch = 2;
+
+/* A stand-in track at FILE_EA: s_ch channels, `rate`, fact = samples (offsets 0), a loop over the whole track, SBst,
  * and a data chunk that is empty or (`silent`) as long as the track's frames, all zero bytes. */
 static uint32_t standin(uint32_t rate, uint32_t samples, const char* guest, int silent)
 {
@@ -73,7 +77,7 @@ static uint32_t standin(uint32_t rate, uint32_t samples, const char* guest, int 
     tag(&p, "WAVE");
     tag(&p, "fmt ");
     p32(&p, 52);
-    p16(&p, 0xFFFE); p16(&p, 2); p32(&p, rate); p32(&p, rate * 4); p16(&p, 0x230); p16(&p, 0);
+    p16(&p, 0xFFFE); p16(&p, s_ch); p32(&p, rate); p32(&p, rate * 2 * s_ch); p16(&p, 0x230); p16(&p, 0);
     p16(&p, 34); p16(&p, 0); p32(&p, 3);
     memcpy(p, k_at3p_guid, 16); p += 16;
     for (int i = 0; i < 12; i++) *p++ = 0;   /* (the codec's own bytes) */
@@ -114,6 +118,21 @@ static void write_wav(const char* path, uint32_t rate, uint32_t samples)
         const short l = (short)((int)(i % 2000) * 16 - 16000), r = (short)(-(int)(i % 3000) * 10 + 15000);
         fwrite(&l, 2, 1, f);
         fwrite(&r, 2, 1, f);
+    }
+    fclose(f);
+}
+
+/* A 16-bit mono WAV: the stereo WAV's left channel */
+static void write_wav_mono(const char* path, uint32_t rate, uint32_t samples)
+{
+    FILE* f = fopen(path, "wb");
+    assert(f);
+    const uint32_t data = samples * 2, hdr[] = {0x46464952, 36 + data, 0x45564157, 0x20746D66, 16, 0x00010001u,
+                                                rate, rate * 2, 2u | (16u << 16), 0x61746164, data};
+    fwrite(hdr, 4, 11, f);
+    for (uint32_t i = 0; i < samples; i++) {
+        const short l = (short)((int)(i % 2000) * 16 - 16000);
+        fwrite(&l, 2, 1, f);
     }
     fclose(f);
 }
@@ -170,15 +189,15 @@ static float* decode_all(s32 loops, u32* samples, int stream)
         assert(rc == CELL_OK);
         if (!stream) assert((s32)rd32(ARGS + 8) == CELL_ATRAC_ALLDATA_IS_ON_MEMORY);
         const u32 got = rd32(ARGS);
-        if (n + got * 2 > cap) pcm = realloc(pcm, (cap *= 2) * sizeof(float));
-        for (u32 i = 0; i < got * 2; i++) {
+        if (n + got * s_ch > cap) pcm = realloc(pcm, (cap *= 2) * sizeof(float));
+        for (u32 i = 0; i < got * s_ch; i++) {
             u32 bits = rd32(OUT + i * 4);
             memcpy(&pcm[n + i], &bits, 4);
         }
-        n += got * 2;
+        n += got * s_ch;
         if (rd32(ARGS + 4)) break;
     }
-    *samples = (u32)(n / 2);
+    *samples = (u32)(n / s_ch);
     return pcm;
 }
 
@@ -273,6 +292,39 @@ int main(void)
     assert(n4 == N);
     for (u32 i = 0; i < 2 * N; i++) assert(quiet[i] == 0.0f);
     printf("no file: %u samples of silence\n", n4);
+
+    /* A mono track: a mono WAV plays as it is, a stereo WAV mixed down to (L + R) / 2 */
+    char mono[600];
+    snprintf(mono, sizeof mono, "%s/test_atrac_standin_mono.wav", dir);
+    write_wav_mono(mono, 44100, N);
+    s_ch = 1;
+    bytes = standin(44100, N, "/dev_bdvd/test_atrac_standin_mono.wav", 0);
+    start(bytes);
+    u32 n6;
+    float* m1 = decode_all(0, &n6, 0);
+    assert(n6 == N);
+    double err6 = 0;
+    for (u32 i = 0; i < N; i++)
+        err6 = fmax(err6, fabs(m1[i] - (float)((int)(i % 2000) * 16 - 16000) / 32768.0f));
+    printf("mono track, mono WAV: %u samples, max |diff| from the WAV %.2e\n", n6, err6);
+    assert(err6 < 1e-6);
+    bytes = standin(44100, N, "/dev_bdvd/test_atrac_standin.wav", 0);
+    start(bytes);
+    u32 n7;
+    float* m2 = decode_all(0, &n7, 0);
+    assert(n7 == N);
+    double err7 = 0;
+    for (u32 i = 0; i < N; i++) {
+        const float l = (float)((int)(i % 2000) * 16 - 16000) / 32768.0f;
+        const float r = (float)(-(int)(i % 3000) * 10 + 15000) / 32768.0f;
+        err7 = fmax(err7, fabs(m2[i] - 0.5f * (l + r)));
+    }
+    printf("mono track, stereo WAV: %u samples, max |diff| from (L + R) / 2 %.2e\n", n7, err7);
+    assert(err7 < 1e-6);
+    s_ch = 2;
+    free(m1);
+    free(m2);
+    remove(mono);
 
     /* WAVs read straight: the chunks found from each one's end, the pad byte after an odd one skipped */
     char odd[600];

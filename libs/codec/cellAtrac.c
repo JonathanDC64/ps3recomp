@@ -163,8 +163,12 @@ static int decode_frame(AtracSlot* s, s32 k)
     if (s->pcm_frame == k) return 0;
     if (s->t.standin_frames) {
         /* A stand-in: the frame's samples from its file (the first audible one is the file's first) */
-        if (s->host) atrac_host_read(s->host, (s64)k * AT3P_SAMPLES - s->t.first, AT3P_SAMPLES, s->pcm[0], s->pcm[1]);
-        else memset(s->pcm, 0, sizeof(s->pcm));
+        if (s->host) {
+            atrac_host_read(s->host, (s64)k * AT3P_SAMPLES - s->t.first, AT3P_SAMPLES, s->pcm[0], s->pcm[1]);
+            /* A mono track plays one channel: a stereo file is mixed down to it */
+            if (s->t.channels == 1)
+                for (int i = 0; i < AT3P_SAMPLES; i++) s->pcm[0][i] = 0.5f * (s->pcm[0][i] + s->pcm[1][i]);
+        } else memset(s->pcm, 0, sizeof(s->pcm));
         s->pcm_frame = k;
         return 0;
     }
