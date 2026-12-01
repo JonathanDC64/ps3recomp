@@ -316,8 +316,9 @@ int64_t sys_mmapper_allocate_address(ppu_context* ctx)
 
     bump_unlock();
 
-    /* Commit the reserved region */
-    vm_commit(alloc_addr, size);
+    /* Commit the reserved region (a range of no size has nothing to commit) */
+    if (size && vm_commit(alloc_addr, size) != CELL_OK)
+        return (int64_t)(int32_t)CELL_ENOMEM;
 
     if (addr_out != 0) {
         write_be32(addr_out, alloc_addr);
@@ -413,7 +414,8 @@ int64_t sys_mmapper_allocate_memory(ppu_context* ctx)
     if (!addr)
         return (int64_t)(int32_t)CELL_ENOMEM;
 
-    vm_commit(addr, size);
+    if (vm_commit(addr, size) != CELL_OK)
+        return (int64_t)(int32_t)CELL_ENOMEM;
 
     if (addr_out != 0)
         write_be32(addr_out, addr);
