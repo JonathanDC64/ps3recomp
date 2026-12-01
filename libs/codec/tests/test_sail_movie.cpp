@@ -30,6 +30,8 @@
  *   test_sail_movie filefar <dir>     the same, the second half of the pictures
  *                                     stamped a million seconds late: all of
  *                                     them still come, none held for it
+ *   test_sail_movie filespike <dir>   the same, one picture stamped a million
+ *                                     seconds late: the rest still on time
  *   test_sail_movie filehuge <dir>    the same, the video 20000 pixels wide:
  *                                     the movie does not open
  */
@@ -148,9 +150,10 @@ std::vector<uint8_t> encode()
 
 #ifdef SAIL_TEST_FILES
 /* A Matroska file: the pictures at half the PAMF's size (kW/2 x kH/2) and kAudioFrames of the same stereo
- * samples as 16-bit PCM at 48 kHz. With far, the pictures from the second half on are stamped a million seconds late;
+ * samples as 16-bit PCM at 48 kHz. With far, the pictures from the second half on are stamped a million seconds late
+ * (with spike, only the first of them: the rest are on time again);
  * with wide, the video is raw pictures 20000 pixels wide (the decoder says the size, not the file's header). */
-bool write_file_movie(const std::string& path, bool far = false, bool wide = false)
+bool write_file_movie(const std::string& path, bool far = false, bool wide = false, bool spike = false)
 {
     AVFormatContext* oc = nullptr;
     if (avformat_alloc_output_context2(&oc, nullptr, "matroska", path.c_str()) < 0) {
@@ -213,10 +216,13 @@ bool write_file_movie(const std::string& path, bool far = false, bool wide = fal
     } else
     encode_frames(v, [&](AVPacket* p) {
         av_packet_rescale_ts(p, v->time_base, vs->time_base);
-        if (far && coded++ >= kFrames / 2) {
+        const int n = coded++;
+        if (far && n >= kFrames / 2) {
             const int64_t late = av_rescale_q(1000000, AVRational{ 1, 1 }, vs->time_base);
             p->pts += late;
             p->dts += late;
+        } else if (spike && n == kFrames / 2) {
+            p->pts += av_rescale_q(1000000, AVRational{ 1, 1 }, vs->time_base);   /* (the order stays: dts as it was) */
         }
         p->stream_index = vs->index;
         av_interleaved_write_frame(oc, p);
@@ -436,11 +442,11 @@ int main(int argc, char** argv)
         remove(path.c_str());
         return 77;
 #endif
-    } else if (mode == "filefar" || mode == "filehuge") {
+    } else if (mode == "filefar" || mode == "filehuge" || mode == "filespike") {
 #ifdef SAIL_TEST_FILES
         const std::string file = std::string(argv[2]) + "/sail_movie_test_" + mode + ".mkv";
-        if (!write_file_movie(file, mode == "filefar", mode == "filehuge")) return 1;
-        if (mode == "filefar") {
+        if (!write_file_movie(file, mode == "filefar", mode == "filehuge", mode == "filespike")) return 1;
+        if (mode != "filehuge") {
             play(path, SAIL_MOVIE_RGBA, file);
         } else {
             SailMovie* m = sail_movie_open_file(file.c_str(), path.c_str(), SAIL_MOVIE_RGBA);

@@ -1119,6 +1119,7 @@ jobs:
           grep -q "sail_movie_file .*Passed" codec-tests.txt
           grep -q "sail_movie_file_far .*Passed" codec-tests.txt
           grep -q "sail_movie_file_huge .*Passed" codec-tests.txt
+          grep -q "sail_movie_file_spike .*Passed" codec-tests.txt
 
       # ---- sccache: its counts, and its cache from a push to master -------------------------------------------
 
