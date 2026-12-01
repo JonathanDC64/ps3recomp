@@ -102,10 +102,15 @@ static void anycase_mtime(const struct stat* st, int64_t* s, int64_t* ns)
 #endif
 }
 
-/* A folder changed in the last few seconds (or in the future: a clock that disagrees) may change again without its
- * time moving (the file system's clock ticks in milliseconds, or in 2 s on a FAT volume): its listing is read again
- * at each use until it has been still that long. */
-static int anycase_recent(int64_t sec) { return (int64_t)time(NULL) - sec < 3; }
+/* A folder changed in the last few seconds may change again without its time moving (the file system's clock ticks
+ * in milliseconds, or in 2 s on a FAT volume): its listing is read again at each use until it has been still that
+ * long. A time in the future (a clock that disagrees, a copy that kept its times) is not recent: a change moves the
+ * time to now, which the stat at each use sees, and the listing isn't read again at every use forever. */
+static int anycase_recent(int64_t sec)
+{
+    const int64_t age = (int64_t)time(NULL) - sec;
+    return age >= 0 && age < 3;
+}
 
 /* Reads folder `path` into d (names sorted); 0 when it can't be read. */
 static int anycase_read(const char* path, anycase_dir* d)

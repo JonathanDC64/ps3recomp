@@ -161,6 +161,22 @@ int main(void)
     CHECK(misses(MOD "/menu/new.tpf", root));
     CHECK(finds(MOD "/menu/foo.tpf", root, MOD "/Menu/Foo.TPF"));
 
+    /* A folder whose time is in the future (a clock that disagrees, a copy that kept its times) is not "changed a
+     * moment ago", so its listing isn't read again at every use; a change moves its time and is seen */
+    {
+        const long now = (long)time(NULL);
+        set_mtime(MOD "/Menu", now + 3600);
+        CHECK(finds(MOD "/menu/foo.tpf", root, MOD "/Menu/Foo.TPF"));
+        int recent = -1;
+        for (size_t i = 0; i < s_dir_count; i++)
+            if (!strcmp(s_dirs[i].path, MOD "/Menu")) recent = s_dirs[i].recent;
+        CHECK(recent == 0);
+        make_file(MOD "/Menu/Late.TPF");
+        set_mtime(MOD "/Menu", now);
+        CHECK(finds(MOD "/menu/late.tpf", root, MOD "/Menu/Late.TPF"));
+        unlink(MOD "/Menu/Late.TPF");
+    }
+
     /* More folders and names than the cache keeps: still right, the cache drops and reads again */
     {
         char dir[256], file[300], want[256], ask[256];
