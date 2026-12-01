@@ -689,6 +689,14 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_path libs/filesystem/tests/test_vfs_path.c
           /tmp/test_vfs_path
 
+      # A mod's file whatever the case of its folder and file names (Linux and macOS only):
+      # the exact name first, else the same name in any case; the mod folder as given.
+      - name: Run the mod file case test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c
+          (cd /tmp && /tmp/test_vfs_any_case)
+
       # A host stick to the PS3's axis bytes: the radial deadzone and RPCS3's
       # squircling (pad_stick.h), on directions, lengths and the deadzone's edge.
       - name: Run the stick conversion test
