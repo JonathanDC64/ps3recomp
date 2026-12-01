@@ -91,7 +91,11 @@ uint32_t vm_sysmem_take(uint32_t* low, uint32_t* high, uint32_t size, uint32_t a
         return (uint32_t)at;
     }
     const uint32_t hsize = vm_sysmem_high_size();
-    if (!hsize) return 0;
+    if (!hsize) {
+        /* (As the bump allocator always did: a block that doesn't fit still moves it to the aligned address.) */
+        if (at <= 0xFFFFFFFFu) *low = (uint32_t)at;
+        return 0;
+    }
     if (!*high) *high = VM_SYSMEM_HIGH_BASE;
     at = ((uint64_t)*high + align - 1) & ~(uint64_t)(align - 1);
     if (at + size <= (uint64_t)VM_SYSMEM_HIGH_BASE + hsize) {

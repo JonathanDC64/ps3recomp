@@ -65,6 +65,9 @@ int main(int argc, char** argv)
         assert(vm_sysmem_take(&low, &hi, 0x10000u, 0x10000u) == 0x40400000u);
     } else {
         assert(at == 0);
+        /* without a second range, one that doesn't fit still moves the bump to the aligned address, as it did */
+        uint32_t l3 = 0x40310000u, h3 = 0;
+        assert(vm_sysmem_take(&l3, &h3, big, 0x100000u) == 0 && l3 == (high ? 0x40310000u : 0x40400000u));
     }
     /* Fill the first range to its end: then blocks go high, then none */
     const uint32_t left = VM_SYSMEM_END - low;
