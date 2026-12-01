@@ -1848,14 +1848,14 @@ static void vfo_pages(u32 e, u32 g0, u32 g1)
     }
 }
 /* A way of this stretch's that isn't in use, else the set's oldest. */
-static u32 vfo_add(u32 g0, u32 g1, u32 r0)
+static u32 vfo_add(u32 g0, u32 g1, u32 r0, u32 re)
 {
     const u32 s = vfo_set(g0);
     u32 w = 0;
     while (w < VFO_WAYS && s_vfo[s][w].ep == s_vfo_ep) w++;
     if (w == VFO_WAYS) { w = s_vfo_rr[s]; s_vfo_rr[s] = (u8)((w + 1) % VFO_WAYS); }
     VFOEntry* E = &s_vfo[s][w];
-    E->g0 = g0; E->g1 = g1; E->r0 = r0; E->ep = s_vfo_ep;
+    E->g0 = g0; E->g1 = g1; E->r0 = r0; E->ep = s_vfo_ep; E->re = re;
     vfo_pages(s * VFO_WAYS + w, g0, g1);
     return s * VFO_WAYS + w;
 }
@@ -1869,6 +1869,64 @@ static void vfo_grow(u32 j, u32 g1)
     if (E->ep != s_vfo_ep || E->r0 != s_fx.r0[j] || E->g0 != s_fx.g0[j]) return;
     if (E->g1 < g1) vfo_pages(e, E->g1, g1);
     E->g1 = g1;
+    if (E->re < E->r0 + (g1 - E->g0)) E->re = E->r0 + (g1 - E->g0);
+}
+/* Entry e's copy (at ring r0, from guest g0) was written up to guest g1 in
+ * its room: so does the entry say, while it is this stretch's. */
+static void vfo_room_grow(u32 e, u32 r0, u32 g0, u32 g1)
+{
+    if (e == ~0u) return;
+    VFOEntry* E = vfo_at(e);
+    if (E->ep != s_vfo_ep || E->r0 != r0 || E->g0 != g0 || E->g1 >= g1) return;
+    vfo_pages(e, E->g1, g1);
+    E->g1 = g1;
+}
+
+/* VF_GROW (live, default 2): a mesh whose index ranges slide along a big
+ * vertex buffer, each range's [lo,hi] starting inside the copy an earlier
+ * range made and running past its end, copied each range's whole window
+ * again: an overhaul's new area copied ~12 GB/s of vertex spans this way,
+ * against ~1.6 in Boletaria, and its FIFO thread spent ~40% in memcpy. When
+ * a span slides past a copy of this stretch, its new copy keeps room after
+ * it (VF_GROW times its length, at most VF_GROW_MAX_KB, default 1024), and
+ * the next span that slides past that copy copies only the bytes it adds,
+ * into that room, and points at the whole copy. The room is the frame's
+ * ring and is never read: a descriptor reads only its own [lo,hi]. Guest
+ * state alone decides it (where the index windows lie). 0: off. */
+static u32 vfo_grow_room(u32 len)
+{
+    static int x = -1, mx = -1;
+    PS3_KNOB(x, ps3_env_int("VF_GROW", 2));
+    PS3_KNOB(mx, ps3_env_int("VF_GROW_MAX_KB", 1024));
+    if (x <= 0 || mx <= 0) return 0;
+    u64 h = (u64)len * (u32)x;
+    if (h > ((u64)(u32)mx << 10)) h = (u64)(u32)mx << 10;
+    return (u32)h & ~255u;
+}
+/* Whether guest [g0,g1) slides past entry e's copy (starts in it, or right
+ * at its end, and runs past): 1, and 2 when the copy can grow in place to g1
+ * (its room holds it, in the chunk this frame writes in). */
+static int vfo_slides(u32 e, u32 g0, u32 g1)
+{
+    const VFOEntry* E = vfo_at(e);
+    if (E->ep != s_vfo_ep || g0 < E->g0 || g0 > E->g1 || g1 <= E->g1) return 0;
+    return E->r0 - s_vf_lo < s_vf_cap && (u64)E->r0 + (g1 - E->g0) <= E->re ? 2 : 1;
+}
+/* An entry of this stretch whose copy [g0,g1) slides past and can grow to
+ * g1, else ~0; *seen: [g0,g1) slides past one at all. */
+static u32 vfo_slide(u32 g0, u32 g1, int* seen)
+{
+    *seen = 0;
+    u32 c[VFO_WAYS + VFO_PWAYS], n = 0;
+    const u32 s = vfo_set(g0), ps = vfo_pset(g0 >> 16);
+    for (u32 w = 0; w < VFO_WAYS; w++) c[n++] = s * VFO_WAYS + w;
+    for (u32 w = 0; w < VFO_PWAYS; w++) if (s_vfop[ps].ep[w] == s_vfo_ep) c[n++] = s_vfop[ps].e[w];
+    for (u32 i = 0; i < n; i++) {
+        const int k = vfo_slides(c[i], g0, g1);
+        if (k) *seen = 1;
+        if (k == 2) return c[i];
+    }
+    return ~0u;
 }
 
 /* Returns the indices written (0 is a range that made no triangle), or -1
@@ -1994,7 +2052,8 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
             for (u32 k = 0; k < pl.n_on && ok; k++) {
                 int in = 0;
                 for (u32 j = 0; j < s_fx.nsp; j++) {
-                    const int last = (j + 1 == s_fx.nsp) && s_fx.end == s_vf_off;
+                    /* (at the ring's end, or with room left after it) */
+                    const int last = (j + 1 == s_fx.nsp) && (s_fx.end == s_vf_off || s_fx.end < s_fx.re);
                     if (sg0[k] >= s_fx.g0[j] && (sg1[k] <= s_fx.g1[j] || (last && sg0[k] <= s_fx.g1[j]))) {
                         if (s_fx.r0[j] + (sg0[k] - s_fx.g0[j]) - sx[k] != s_fx.x[pl.on[k].idx]) continue;
                         if (sg1[k] > s_fx.g1[j] && sg1[k] > ng1) ng1 = sg1[k];
@@ -2009,9 +2068,21 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
                 /* Only inside the descriptor's chunk, the one this frame
                  * writes in (it is the last descriptor); past its end the
                  * range takes a new descriptor in the next. */
-                if ((u64)s_vf_off + add <= s_vf_end) {
+                if (s_fx.end != s_vf_off) {
+                    /* Into the room its copy keeps (VF_GROW). The copy maps
+                     * guest bytes to ring bytes one to one, so bytes another
+                     * descriptor grew the copy by are the same bytes again. */
+                    if ((u64)s_fx.end + add <= s_fx.re) {
+                        vf_copy(s_vf_wp + (s_fx.end - s_vf_lo), s_fx.g1[j], add);
+                        s_fx.end += add; s_fx.g1[j] = g1;
+                        vfo_room_grow(s_fx.ce, s_fx.r0[j], s_fx.g0[j], g1);
+                        s_vfo_copied += add; s_vfo_grown += add;
+                        s_vf_stat[2]++;
+                    } else ok = 0;
+                } else if ((u64)s_vf_off + add <= s_vf_end) {
                     vf_copy(s_vf_wp + (s_vf_off - s_vf_lo), s_fx.g1[j], add);
                     s_vf_off += add; s_fx.end = s_vf_off; s_fx.g1[j] = g1;
+                    if (s_fx.re < s_fx.end) s_fx.re = s_fx.end;
                     vfo_grow(j, g1);
                     s_vf_stat[2]++;
                 } else ok = 0;
@@ -2032,11 +2103,27 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
                 if (nsp && a <= g1[nsp - 1] + 256u) { if (b > g1[nsp - 1]) g1[nsp - 1] = b; }
                 else { g0[nsp] = a; g1[nsp] = b; nsp++; }
             }
-            u64 total = 512;
-            for (u32 j = 0; j < nsp; j++) total += g1[j] - g0[j];
+            /* hr: the room a span's copy keeps after it (VF_GROW), when it
+             * slides past a copy of this stretch. */
+            const int once = vfo_on();
+            const int grow = once && vfo_grow_room(1u << 16) != 0;
+            /* ef: each span's VF_ONCE copy; es: the copy it can grow. Looked
+             * up once here, checked again below. */
+            u32 hr[16], ef[16], es[16];
+            u64 total = 512, room = 0;
+            for (u32 j = 0; j < nsp; j++) {
+                total += g1[j] - g0[j];
+                hr[j] = 0; es[j] = ~0u;
+                ef[j] = once ? vfo_find(g0[j], g1[j]) : ~0u;
+                int seen = 0;
+                if (ef[j] == ~0u && grow) es[j] = vfo_slide(g0[j], g1[j], &seen);
+                if (seen) { hr[j] = vfo_grow_room(g1[j] - g0[j]); room += hr[j]; }
+            }
             /* Bigger than a chunk: the CPU path (rc_arena_fit is never asked
              * for more than a chunk). */
             if (total > s_vf_cap) { s_vf_stat[5]++; return -1; }
+            if (total + room > s_vf_cap) { for (u32 j = 0; j < nsp; j++) hr[j] = 0; room = 0; }
+            total += room;
             if ((u64)s_vf_off + total > s_vf_end) {
                 /* Past the end of the chunk this frame writes in, or its
                  * first descriptor: the next chunk (made now when the frame
@@ -2053,7 +2140,7 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
             const u32 lo = s_vf_lo;        /* which starts at virtual offset lo */
             const u32 fdesc = s_vf_off;
             u32 r = fdesc + 512;
-            const int once = vfo_on();
+            u32 sre = 0, sce = ~0u;   /* the last span's room end and entry */
             for (u32 j = 0; j < nsp; j++) {
                 /* Inside a copy an earlier span of this descriptor points at. */
                 u32 i = 0;
@@ -2061,21 +2148,44 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
                 if (once && i < j) {
                     s_fx.g0[j] = s_fx.g0[i]; s_fx.g1[j] = s_fx.g1[i]; s_fx.r0[j] = s_fx.r0[i]; s_fx.ve[j] = ~0u;
                     s_vfo_reused += g1[j] - g0[j];
+                    sre = 0; sce = ~0u;
                     continue;
                 }
-                const u32 e = once ? vfo_find(g0[j], g1[j]) : ~0u;
+                /* (a copy made for an earlier span can have taken the
+                 * entry's way, and a new chunk leaves the old one behind) */
+                u32 e = ef[j], add = 0;
+                if (e != ~0u && !vfo_holds(vfo_at(e), g0[j], g1[j])) e = vfo_find(g0[j], g1[j]);
+                if (e == ~0u && es[j] != ~0u && vfo_slides(es[j], g0[j], g1[j]) == 2) {
+                    /* Slides past a copy with room: only the bytes it adds,
+                     * into that room. */
+                    const u32 eg = es[j];
+                    {
+                        VFOEntry* E = vfo_at(eg);
+                        add = g1[j] - E->g1;
+                        vf_copy(base + (E->r0 + (E->g1 - E->g0) - lo), E->g1, add);
+                        vfo_pages(eg, E->g1, g1[j]);
+                        E->g1 = g1[j];
+                        s_vfo_copied += add; s_vfo_grown += add;
+                        e = eg;
+                    }
+                }
                 if (e == ~0u) {
-                    vf_copy(base + (r - lo), g0[j], g1[j] - g0[j]);
+                    const u32 len = g1[j] - g0[j];
+                    u32 h = hr[j];
+                    if ((u64)r + len + h > s_vf_end) h = 0;   /* (total kept it; never) */
+                    vf_copy(base + (r - lo), g0[j], len);
                     s_fx.g0[j] = g0[j]; s_fx.g1[j] = g1[j]; s_fx.r0[j] = r;
-                    s_fx.ve[j] = once ? vfo_add(g0[j], g1[j], r) : ~0u;
-                    r += g1[j] - g0[j];
-                    s_vfo_copied += g1[j] - g0[j];
+                    s_fx.ve[j] = once ? vfo_add(g0[j], g1[j], r, r + len + h) : ~0u;
+                    sre = r + len + h; sce = s_fx.ve[j];
+                    r += len + h;
+                    s_vfo_copied += len;
                 } else {
                     /* The whole copy, so a draw that continues this one
                      * finds its range there too. */
                     const VFOEntry* E = vfo_at(e);
                     s_fx.g0[j] = E->g0; s_fx.g1[j] = E->g1; s_fx.r0[j] = E->r0; s_fx.ve[j] = ~0u;
-                    s_vfo_reused += g1[j] - g0[j];
+                    sre = E->re; sce = e;
+                    s_vfo_reused += g1[j] - g0[j] - add;
                 }
             }
             struct { u32 x, y, z, w; float c[4]; } rec[16];
@@ -2101,6 +2211,7 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
             /* Where the last span ends: the ring's end only if it was copied
              * here, and only then can a draw that continues this one append. */
             s_fx.end = s_fx.r0[nsp - 1] + (s_fx.g1[nsp - 1] - s_fx.g0[nsp - 1]); s_fx.nsp = nsp;
+            s_fx.re = sre > s_fx.end ? sre : s_fx.end; s_fx.ce = sce;
             s_vf_stat[0]++;
         }
         s_up_fdesc = s_fx.fdesc;
@@ -2120,11 +2231,12 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
       PS3_KNOB(st, ps3_env_int("VP_FETCH_STATS", 0));
       if (st && ++calls % 20000u == 0)
           fprintf(stderr, "[VF] new %llu reuse %llu append %llu | cpu: sparse %llu type/addr %llu room %llu | ring %u KB"
-                          " | spans: copied %llu MB, pointed at a copy %llu MB%c",
+                          " | spans: copied %llu MB (grown in place %llu MB), pointed at a copy %llu MB%c",
                   (unsigned long long)s_vf_stat[0], (unsigned long long)s_vf_stat[1],
                   (unsigned long long)s_vf_stat[2], (unsigned long long)s_vf_stat[3],
                   (unsigned long long)s_vf_stat[4], (unsigned long long)s_vf_stat[5],
                   s_vf_off >> 10, (unsigned long long)(s_vfo_copied >> 20),
+                  (unsigned long long)(s_vfo_grown >> 20),
                   (unsigned long long)(s_vfo_reused >> 20), 10); }
     return (int)ni;
 }

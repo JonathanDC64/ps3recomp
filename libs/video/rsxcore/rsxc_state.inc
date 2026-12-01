@@ -516,6 +516,7 @@ static u8* s_vf_wp = NULL;
  * virtual ones, in the chunk this frame writes in. */
 static struct {
     int valid; u32 epoch, fdesc, end, nsp;
+    u32 re, ce;                   /* the last span's copy: where its room ends (VF_GROW) and its VF_ONCE entry, or ~0 */
     u32 g0[16], g1[16], r0[16];   /* guest [g0,g1) copied to ring offset r0 */
     u32 ve[16];                   /* each span's VF_ONCE entry if copied here, or ~0 */
     u32 x[16];                    /* the records' x, slot by slot (a record holds it less s_vf_lo) */
@@ -526,7 +527,9 @@ static struct {
  * entry of an older stretch is empty. */
 #define VFO_SETS 256u
 #define VFO_WAYS 4u
-typedef struct { u32 g0, g1, r0, ep; } VFOEntry;
+/* re: where the room kept for the copy ends (ring offset): r0 + (g1 - g0)
+ * when it has none, more when VF_GROW left it room to grow into. */
+typedef struct { u32 g0, g1, r0, ep, re; } VFOEntry;
 static VFOEntry s_vfo[VFO_SETS][VFO_WAYS];
 static u8 s_vfo_rr[VFO_SETS];   /* the way a set's next entry replaces when all are this stretch's */
 static u32 s_vfo_ep = 1;
@@ -538,7 +541,7 @@ static u32 s_vfo_ep = 1;
 #define VFO_PWAYS 8u
 #define VFO_PAGES 16u
 static struct { u32 ep[VFO_PWAYS]; u16 e[VFO_PWAYS]; u8 rr; } s_vfop[VFO_PSETS];
-static u64 s_vfo_copied, s_vfo_reused;   /* span bytes, for VP_FETCH_STATS */
+static u64 s_vfo_copied, s_vfo_reused, s_vfo_grown;   /* span bytes, for VP_FETCH_STATS */
 /* Per 64 KB guest page, the stretch a span copy last read it in (vf_copy,
  * vpj_sync_write_hook). */
 static u32* s_vpg;
