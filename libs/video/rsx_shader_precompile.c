@@ -70,7 +70,12 @@ void rsx_d3d12_pso_index_ready(uint64_t hash);
  * on D3D12, spv's to Vulkan), through the route switch, only when that is the
  * route this process runs (asked at _index, s_rows_taken). A build without
  * the route switch has no renderer to take them. */
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D)
+/* (the route switch is built where rsx_out.c is: Windows, vkd3d, and a Mac
+ * with the Vulkan backend) */
+#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL_VULKAN))
+#define PRECOMPILE_ROUTE_SWITCH 1
+#endif
+#if defined(PRECOMPILE_ROUTE_SWITCH)
 static int s_rows_taken;
 static void rows_add(int vs_fetch, uint64_t vs_key, int clamp, uint64_t ps_key, uint32_t blend, int nrt,
                      uint32_t rtfmt, uint32_t cmask, uint32_t cull, uint32_t depth)
@@ -540,7 +545,7 @@ int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
     free(s_rows);
     s_rows = NULL; s_nrows = 0;
 #if defined(PS3RECOMP_RSX_HAL)
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D)
+#if defined(PRECOMPILE_ROUTE_SWITCH)
     /* Step P3S: the target's renderer takes them when it is this process's. */
     s_rows_taken = s_sink && s_sink->route && !strcmp(rsx_out_renderer(), s_sink->route);
     const int taken = s_sink && s_sink->pso_index_add && s_rows_taken;
