@@ -29,9 +29,10 @@ static int knob_present(void)   { static int v = -1; PS3_KNOB(v, ps3_env_int("RS
  * live: render_frame remakes the targets at the next batch (rsx_scale_apply),
  * and until then rsx_scale_pct stays at the scale they were made at. A target
  * whose larger side is
- * RSX_SCALE_MIN (default 64) or less stays at its guest size: Demon's Souls's
- * exposure chain (64x64, then 16x16 targets the title reads back) must keep
- * its texel counts. Each target keeps its guest size (w, h; what matching and
+ * RSX_SCALE_MIN (default 64; with RSX_FX on, RSX_FX_SCALE_MIN, see rsx_fx_on)
+ * or less stays at its guest size: Demon's Souls's exposure chain (64x64,
+ * then 16x16 targets the title reads back) must keep its texel counts.
+ * Each target keeps its guest size (w, h; what matching and
  * the guest's viewport use) and its host size (hw, hh; the resource). */
 static u32 rsx_scale_wanted(void)
 {
@@ -48,12 +49,70 @@ static u32 rsx_scale_pct(void)
     }
     return s_scale_pct;
 }
+/* RSX_FX=1 (live, default 0): the fragment-program variants of dr_fxv
+ * (rsxc_fp.inc). They read a scaled
+ * target of the post chain at the game's step, which the targets of
+ * RSX_SCALE_MIN or less (not scaled) do not need but the DoF pair
+ * (640x360) does: RSX_FX_SCALE_MIN (default RSX_SCALE_MIN's value) is the
+ * threshold while RSX_FX is on, so the port can name a smaller one. */
+static int rsx_fx_on(void)
+{
+    static int on = 0;
+    PS3_KNOB(on, ps3_env_int("RSX_FX", 0) != 0);
+    return on;
+}
+static u32 rsx_scale_min_wanted(void)
+{
+    static int lo = 64;
+    PS3_KNOB(lo, rsx_fx_on() ? ps3_env_int("RSX_FX_SCALE_MIN", ps3_env_int("RSX_SCALE_MIN", 64))
+                             : ps3_env_int("RSX_SCALE_MIN", 64));
+    return (u32)lo;
+}
+/* RSX_FX_SCALE_MAX=<percent> (live, default 200, 100-800): with RSX_FX on, the
+ * targets of the band the FX threshold opens (larger side above
+ * RSX_FX_SCALE_MIN, at most RSX_SCALE_MIN) are made at the lesser of RSX_SCALE
+ * and this, not the full scale: the blur's pair at 300% would be 1920x1080
+ * with 16 samples for each of its taps; below 100% they keep their guest size
+ * (rt_host_pct). The band is empty (top 0) with RSX_FX off
+ * or an FX threshold at or above RSX_SCALE_MIN, and then so is the cap (0). */
+static u32 rsx_scale_band_wanted(void)
+{
+    static int top = 0;
+    PS3_KNOB(top, rsx_fx_on() ? ps3_env_int("RSX_SCALE_MIN", 64) : 0);
+    return rsx_fx_on() && (u32)top > rsx_scale_min_wanted() ? (u32)top : 0u;
+}
+static u32 rsx_scale_cap_wanted(void)
+{
+    static int cap = 200;
+    PS3_KNOB(cap, ps3_env_int("RSX_FX_SCALE_MAX", 200));
+    return rsx_scale_band_wanted() ? (u32)(cap < 100 ? 100 : cap > 800 ? 800 : cap) : 0u;
+}
+static int s_scale_min = -1;   /* the threshold the targets were made at (rsx_scale_apply moves it) */
+static u32 s_scale_band, s_scale_cap;   /* and the band's top and cap (0: no band) */
+static u32 rsx_scale_min(void)
+{
+    if (s_scale_min < 0) {
+        s_scale_min = (int)rsx_scale_min_wanted();
+        s_scale_band = rsx_scale_band_wanted();
+        s_scale_cap = rsx_scale_cap_wanted();
+    }
+    return (u32)s_scale_min;
+}
+/* The scale a target of guest size w x h is made at, in percent: 100 when it
+ * is not scaled (RSX_SCALE 100%, or its larger side at most the threshold); in
+ * the band, at most the cap, and 100 below 100% (the band is for the effects
+ * above 100%). */
+static u32 rt_host_pct(u32 w, u32 h)
+{
+    const u32 pct = rsx_scale_pct(), big = w > h ? w : h;
+    if (pct == 100 || big <= rsx_scale_min()) return 100;
+    if (s_scale_band && big <= s_scale_band) return pct < 100 ? 100 : pct > s_scale_cap ? s_scale_cap : pct;
+    return pct;
+}
 static u32 rt_host_dim(u32 w, u32 h, u32 n)
 {
-    static int lo = -1;
-    if (lo < 0) lo = ps3_env_int("RSX_SCALE_MIN", 64);
-    const u32 pct = rsx_scale_pct();
-    if (pct == 100 || (w > h ? w : h) <= (u32)lo) return n;
+    const u32 pct = rt_host_pct(w, h);
+    if (pct == 100) return n;
     u64 v = ((u64)n * pct + 50) / 100;
     return (u32)(v < 1 ? 1 : v > 16384 ? 16384 : v);
 }

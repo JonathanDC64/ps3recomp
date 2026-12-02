@@ -98,7 +98,7 @@ static const rsx_shader_precompile_sink s_sink_d3d12 = {
     "d3d12", "FXC", NULL,
     rsx_d3d12_shader_hlsl, rsx_d3d12_shader_hdr, rsx_d3d12_shader_key, rsx_d3d12_shader_cache_put,
     rsx_d3d12_shader_cache_path, rsx_d3d12_shader_fp_variants, rsx_d3d12_program_hash64,
-    ROWS_ADD, ROWS_READY, "legacy", NULL
+    ROWS_ADD, ROWS_READY, "legacy", NULL, NULL
 };
 
 static int dxbc_put(int fragment, const char* hlsl)
@@ -114,7 +114,7 @@ static const rsx_shader_precompile_sink s_sink_dxbc = {
     "dxbc", "FXC", dxbc_tag,
     rsxc_shader_hlsl, rsxc_shader_hdr, rsxc_shader_key, dxbc_put,
     gpu_sc_cache_dir, rsxc_shader_fp_variants, rsxc_program_hash64,
-    ROWS_ADD, ROWS_READY, "d3d12", "gpu/d3d12/index.built"
+    ROWS_ADD, ROWS_READY, "d3d12", "gpu/d3d12/index.built", rsxc_shader_fx
 };
 #endif
 
@@ -145,7 +145,7 @@ static const rsx_shader_precompile_sink s_sink_spv = {
     "spv", "glslang", spv_tag,
     rsxc_shader_hlsl, rsxc_shader_hdr, rsxc_shader_key, spv_put,
     gpu_sc_cache_dir, rsxc_shader_fp_variants, rsxc_program_hash64,
-    ROWS_ADD, ROWS_READY, "vulkan", "gpu/vulkan/index.built"
+    ROWS_ADD, ROWS_READY, "vulkan", "gpu/vulkan/index.built", rsxc_shader_fx
 };
 #endif
 
@@ -166,6 +166,11 @@ static const rsx_shader_precompile_sink* s_sink = NULL;   /* no target here: _st
 #define rsx_d3d12_program_hash64     (s_sink->program_hash64)
 #define rsx_d3d12_pso_index_add(...) (s_sink->pso_index_add ? s_sink->pso_index_add(__VA_ARGS__) : (void)0)
 #define rsx_d3d12_pso_index_ready(h) (s_sink->pso_index_ready ? s_sink->pso_index_ready(h) : (void)0)
+#define rsx_pc_have_fx()             (s_sink->shader_fx != NULL)
+#define rsx_pc_shader_fx(b, c, v)    (s_sink->shader_fx((b), (c), (v)))
+#else
+#define rsx_pc_have_fx()             0   /* the effects-quality variants are the portable renderer's */
+#define rsx_pc_shader_fx(b, c, v)    ((void)(b), (void)(c), (void)(v), 0)
 #endif
 
 #define CG_PROFILE_SCE_VP_RSX 0x1B5Bu
@@ -202,6 +207,7 @@ typedef struct {
     uint64_t vp, fp;
     uint32_t vstart, vfetch, exp32, cube, d2c, clamp, blend, nrt, rtfmt, cmask, cull, depth;
     uint32_t hdrv;   /* the 15th field, 0 when the row has none */
+    uint32_t fxv;    /* the 16th: the effects-quality variant (RSX_FX), 0 when the row has none */
 } IndexRow;
 static IndexRow* s_rows;
 static unsigned  s_nrows, s_rows_found;
@@ -477,13 +483,15 @@ static FormKey* form_slot(uint64_t form)
 }
 
 /* The cache key of one program's text in one form (rsx_d3d12_shader_hlsl's
- * kind and kinds, and an HDR variant: rsx_d3d12_shader_hdr), made and queued
+ * kind and kinds, an HDR variant: rsx_d3d12_shader_hdr, and an effects-quality
+ * variant: the sink's shader_fx), made and queued
  * for the compile threads the first time; 0 if it cannot be made. */
 static uint64_t form_key(const Program* p, int kind, uint32_t exp32, uint32_t cube, uint32_t d2c, uint32_t hdrv,
-                         char* buf)
+                         uint32_t fxv, char* buf)
 {
-    const uint32_t f[6] = { (uint32_t)(p - s_progs), (uint32_t)kind, exp32, cube, d2c, hdrv };
-    uint64_t form = text_hash((const char*)f, sizeof f);
+    /* (a row without an fxv hashes as it did, so its key is the one it had) */
+    const uint32_t f[7] = { (uint32_t)(p - s_progs), (uint32_t)kind, exp32, cube, d2c, hdrv, fxv };
+    uint64_t form = text_hash((const char*)f, fxv ? sizeof f : sizeof f - sizeof f[0]);
     if (!form) form = 1;
     FormKey* slot = form_slot(form);
     if (slot && slot->form) return slot->key;
@@ -492,6 +500,7 @@ static uint64_t form_key(const Program* p, int kind, uint32_t exp32, uint32_t cu
     if (cg_ucode(p, &uc, &usz, &fragment) &&
         rsx_d3d12_shader_hlsl(kind, uc, usz, 0, (int)exp32, cube, d2c, buf, HLSL_CAP) > 0) {
         if (hdrv) rsx_d3d12_shader_hdr(buf, HLSL_CAP, hdrv);
+        if (fxv) rsx_pc_shader_fx(buf, HLSL_CAP, fxv);
         key = rsx_d3d12_shader_key(kind == 1 || kind == 3, buf);
         char* c = pc_strdup(buf);
         if (c) push_job(p->name, kind == 1 || kind == 3, c);
@@ -504,7 +513,8 @@ static uint64_t form_key(const Program* p, int kind, uint32_t exp32, uint32_t cu
  * fingerprints, and their texts as a draw makes them (vp_get_vs_mode,
  * vp_get_fp_pso): the vertex program at branch base 0, as the draw
  * decompiles it; the fragment program with the row's kinds, in the clamp
- * form if the row has it, and in its HDR variant if it has one. The texts go
+ * form if the row has it, and in its HDR and effects-quality variants if it has
+ * them. The texts go
  * to the compile threads, so the cache has them, and the row to the backend.
  * A pipeline is found by its description (the library), so a variant needs
  * nothing from the backend beyond its text. */
@@ -528,8 +538,9 @@ static void index_resolve(void)
         const Program* vp = print_find(t, nt, w->vp, 0);
         const Program* fp = print_find(t, nt, w->fp, 1);
         if (!vp || !fp) continue;
-        const uint64_t vk = form_key(vp, w->vfetch ? 2 : 0, 0, 0, 0, 0, buf);
-        const uint64_t pk = vk ? form_key(fp, w->clamp ? 3 : 1, w->exp32, w->cube, w->d2c, w->hdrv, buf) : 0;
+        if (w->fxv && !rsx_pc_have_fx()) continue;   /* a variant this target does not have */
+        const uint64_t vk = form_key(vp, w->vfetch ? 2 : 0, 0, 0, 0, 0, 0, buf);
+        const uint64_t pk = vk ? form_key(fp, w->clamp ? 3 : 1, w->exp32, w->cube, w->d2c, w->hdrv, w->fxv, buf) : 0;
         if (!pk) continue;
         rsx_d3d12_pso_index_add((int)w->vfetch, vk, (int)w->clamp, pk, w->blend, (int)w->nrt, w->rtfmt,
                                 w->cmask, w->cull, w->depth);
@@ -568,9 +579,9 @@ int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
             IndexRow w;
             unsigned long long vp, fp;
             memset(&w, 0, sizeof w);
-            if (sscanf(line, "%llx %x %x %llx %x %x %x %x %x %x %x %x %x %x %x", &vp, &w.vstart, &w.vfetch, &fp,
+            if (sscanf(line, "%llx %x %x %llx %x %x %x %x %x %x %x %x %x %x %x %x", &vp, &w.vstart, &w.vfetch, &fp,
                        &w.exp32, &w.cube, &w.d2c, &w.clamp, &w.blend, &w.nrt, &w.rtfmt, &w.cmask, &w.cull,
-                       &w.depth, &w.hdrv) >= 14) {   /* hdrv: an optional 15th field */
+                       &w.depth, &w.hdrv, &w.fxv) >= 14) {   /* hdrv, fxv: optional 15th and 16th fields */
                 w.vp = vp; w.fp = fp;
                 if (s_nrows == cap) {
                     const unsigned c = cap ? cap * 2 : 1024;

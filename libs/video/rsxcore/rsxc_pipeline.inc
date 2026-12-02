@@ -109,7 +109,7 @@ static void vp_fp_desc(gpu_pipeline_desc* pd, gpu_shader vs, int fetch, gpu_shad
  * (until the list changes, or a new library removes the file: pso_lib_open).
  *
  * A row, tab-separated, in hex:
- *   vp vstart vfetch fp exp32 cube d2c clamp blend nrt rtfmt cmask cull depth [hdrv]
+ *   vp vstart vfetch fp exp32 cube d2c clamp blend nrt rtfmt cmask cull depth [hdrv [fxv]]
  * vp: FNV-1a 64 of the vertex program's words up to its END instruction, as
  *   the transform program store holds them (little-endian); vstart: the
  *   transform program start it was decompiled at; vfetch: 1 for the fetch
@@ -120,7 +120,10 @@ static void vp_fp_desc(gpu_pipeline_desc* pd, gpu_shader vs, int fetch, gpu_shad
  * The rest are vp_get_fp_pso's arguments. hdrv, only in a row with HDR on
  * (RSX_HDR), when it is not 0: the program's HDR variant (dr_hdrv), a read
  * clamp's mask cut to the units the program samples. A row without it builds
- * the plain text, as every row did before the field.
+ * the plain text, as every row did before the field. fxv, only in a row with
+ * RSX_FX on, when it is not 0: the program's effects-quality variant
+ * (dr_fxv, rsxc_shader_fx), after hdrv (written as 0 if the row has no HDR
+ * variant).
  * A program whose constants are in its text (rsxc_fp_baked) is not recorded.
  * PS3_PSO_INDEX=0 turns recording and building off. */
 static int pso_index_on(void)
@@ -190,7 +193,7 @@ static void pxr_load(void)
 }
 
 static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u32 cube, u32 d2c, int clamp,
-                           u32 blend, int nrt, gpu_format rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv)
+                           u32 blend, int nrt, gpu_format rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv, u32 fxv)
 {
     if (!pso_index_on() || !vs->code64 || rsxc_fp_baked() || !shader_cache_dir()[0]) return;
     const u32 used = rsx_fp_texture_units(fp_ucode, RSX_FP_MAX_BYTES);
@@ -203,7 +206,8 @@ static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u
                      (unsigned long long)rsx_fp_code_hash64(fp_ucode, RSX_FP_MAX_BYTES),
                      exp32 ? 1 : 0, cube, d2c, clamp ? 1 : 0, blend, nrt, (u32)rtfmt, cmask & 0xFu,
                      cull, depth);
-    if (n > 0 && n < (int)sizeof row && hdrv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
+    if (n > 0 && n < (int)sizeof row && (hdrv || fxv)) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
+    if (n > 0 && n < (int)sizeof row && fxv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", fxv);
     if (n <= 0 || n >= (int)sizeof row) return;
     AcquireSRWLockExclusive(&s_pxr_lock);
     if (!s_pxr_loaded) pxr_load();
@@ -522,7 +526,7 @@ static void pso_builds_finish(void)
 static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                 gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
                                 u32 depth, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
-                                u32 hdrv)
+                                u32 hdrv, u32 fxv)
 {
     s_psj_last = -1;
     s_fp_vs4 = 0;
@@ -573,7 +577,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.gen = s_d3d.vp_gen; key.blend = blend; key.nrt = nrt;
     key.rtfmt = (u32)rtfmt; key.exp32 = exp32; key.ucode_hash = uhash;
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
-    key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv;
+    key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv; key.fxv = fxv;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
       if (hit) {
@@ -818,6 +822,12 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                         sat ? (k == 1 ? "sample clamped" : "samples clamped")
                                             : (k == 1 ? "clamp raised" : "clamps raised"));
     }
+    if (fxv) {   /* RSX_FX: the post chain's taps made for the scale (rsxc_shader_fx) */
+        const int k = rc_shader_fx(hlsl, sizeof hlsl, fxv);
+        static int said;
+        if (said < 16 && ++said) printf("[D3D12] FX: fp 0x%X's variant, %d %s\n", fp_addr, k,
+                                        k == 1 ? "sample changed" : "samples changed");
+    }
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
     if (!GPU_VALID(pb)) {
         static int _e2=0; if (_e2 < 16 && ++_e2)
@@ -830,7 +840,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                pb, gsb, blend, nrt, rtfmt, cmask, cull, depth);
     if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask,
-                       GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv);
+                       GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv, fxv);
     s_fp_vs4 = (int)key.vs4;
     /* Step P3S: its record in the neutral manifest: the two texts' keys and
      * vp_fp_desc's state (a draw on vp_vs_shader, which no key names, has

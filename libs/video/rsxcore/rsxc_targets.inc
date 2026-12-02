@@ -229,6 +229,15 @@ static float s_vcb_z[2];
  * RSX_SCALE factor, half a guest pixel in host pixels. render_frame raises it
  * for a draw that samples the port's image (uvclamp_k_image). */
 static inline float uvclamp_k(void) { return (float)rsx_scale_pct() / 200.0f; }
+/* k for draw dr: with RSX_FX's band, a draw into one of its targets is at that
+ * target's own scale (rt_host_pct), which the band's cap can hold below
+ * RSX_SCALE. */
+static inline float uvclamp_k_dr(const D3D12DrawRecord* dr)
+{
+    if (!dr || !dr->rt_off || !s_scale_band) return uvclamp_k();
+    const u32 w = dr->rt_w ? dr->rt_w : s_d3d.width, h = dr->rt_h ? dr->rt_h : s_d3d.height;
+    return (float)rt_host_pct(w, h) / 200.0f;
+}
 /* k for a draw that samples the port's image (rsx_texture_override.h), s times
  * the size of the guest's texture. A sample half a guest texel inside a
  * sprite's edge reads the image's texels within one of theirs (1/s of a guest
@@ -237,7 +246,11 @@ static inline float uvclamp_k(void) { return (float)rsx_scale_pct() / 200.0f; }
  * texel: Demon's Souls' port draws its button pages so, and at 2x the HUD's
  * pieces on them each showed a line along their edges. Half of one of the
  * image's texels more keeps the sample clear of those: k (1 + 1/s). */
-static inline float uvclamp_k_image(float s) { return s > 1.0f ? uvclamp_k() * (1.0f + 1.0f / s) : uvclamp_k(); }
+static inline float uvclamp_k_image(const D3D12DrawRecord* dr, float s)
+{
+    const float k = uvclamp_k_dr(dr);
+    return s > 1.0f ? k * (1.0f + 1.0f / s) : k;
+}
 /* The sprite-edge clamp's least margin for unit t, in its coordinate's own
  * units (rsx_texscale[u].zw, fp_inject_uvclamp): half a texel, and half of
  * one of the port's image's texels more when the unit holds one (s its scale,
@@ -290,7 +303,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
          * palette drew as an opaque square). w: half the RSX_SCALE factor,
          * for the sprite-edge clamp (fp_inject_uvclamp); a shader without
          * the clamp never reads it. */
-        const float half_scale = uvclamp_k();
+        const float half_scale = uvclamp_k_dr(dr);
         static int noat = -1;   /* knobs: this runs for every draw */
         PS3_KNOB(noat, getenv("NO_ALPHATEST") ? 1 : 0);
         if (dr && !noat) {

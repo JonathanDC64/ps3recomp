@@ -190,7 +190,7 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->ucode_hash == k->ucode_hash && q->cmask == k->cmask &&
             q->cull == k->cull && q->depth == k->depth &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
-            q->uvclamp == k->uvclamp && q->hdrv == k->hdrv)
+            q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv)
             return q;
     }
     return NULL;
@@ -667,6 +667,74 @@ static u32 dr_hdrv(const D3D12DrawRecord* dr)
  * makes it (rsxc_shader_hdr); also the route's shader_hdr. Returns how many
  * clamps or samples it changed. */
 static int rc_shader_hdr(char* hlsl, u32 cap, u32 hdrv) { return rsxc_shader_hdr(hlsl, cap, hdrv); }
+
+/* RSX_FX_BOX_FP=<hex fp>[,...], RSX_FX_LINE_FP=<hex fp>[,...] and
+ * RSX_FX_SPREAD_FP=<hex fp>[,...] (live; the port names 0xB41801, 0xB40D01 and
+ * 0xB41881,0xB41C81): the programs that get each effects-quality variant while
+ * RSX_FX is on. 1 if fp is in list w (FX_BOX, FX_LINE, FX_SPREAD). */
+#define FX_FP_MAX 8
+enum { FX_BOX, FX_LINE, FX_SPREAD, FX_LISTS };
+static int fx_fp_named(int w, u32 fp)
+{
+    static const char* const k_name[FX_LISTS] = { "RSX_FX_BOX_FP", "RSX_FX_LINE_FP", "RSX_FX_SPREAD_FP" };
+    static u32 s_fp[FX_LISTS][FX_FP_MAX];
+    static int n[FX_LISTS];
+    static unsigned gen[FX_LISTS];
+    if (gen[w] != ps3_env_gen) {
+        gen[w] = ps3_env_gen;
+        n[w] = 0;
+        const char* e = getenv(k_name[w]);
+        while (e && *e && n[w] < FX_FP_MAX) {
+            char* end = NULL;
+            const unsigned long v = strtoul(e, &end, 16);
+            if (end == e) break;
+            if (v) s_fp[w][n[w]++] = (u32)v;
+            e = end;
+            while (*e == ',' || *e == ' ') e++;
+        }
+    }
+    for (int i = 0; i < n[w]; i++) if (s_fp[w][i] == fp) return 1;
+    return 0;
+}
+
+/* The effects-quality variant of a draw (PSO key; RSX_FX): 0 with RSX_FX off,
+ * for a program not named, or when the target it samples (unit 0) is not
+ * scaled above 100% (then the game's taps already meet).
+ * LINE (a line blur with few taps): FXV_LINE.
+ * SPREAD (the depth-of-field blur passes, taps 2 game texels apart): a named
+ * program whose unit-0 source is scaled above 100%: FXV_BOX and FXV_ALL (every
+ * tap) with the source's scale in percent (at most 800); otherwise 0.
+ * BOX (the one-tap shrink): a named program that shrinks the target it samples
+ * (unit 0) 2:1 or more at its guest size. How many host texels its tap spans
+ * is the source's scale over the destination's, s_eff (the destination: the
+ * scale rt_host_dim gives a target of the draw's guest viewport size):
+ * FXV_BOX and s_eff in percent (at most 800) when it is above 100, else 0, as
+ * the tap then reads one texel's worth of the destination's. */
+static u32 dr_fxv(const D3D12DrawRecord* dr)
+{
+    if (!rsx_fx_on() || !dr->fp_addr) return 0;
+    const int line = fx_fp_named(FX_LINE, dr->fp_addr);
+    const int spread = !line && fx_fp_named(FX_SPREAD, dr->fp_addr);
+    if (!line && !spread && !fx_fp_named(FX_BOX, dr->fp_addr)) return 0;
+    const int k = dr->tex_rt[0];
+    if (k < 0 || k >= MAX_OFF_RTS || !GPU_VALID(s_d3d.off_rt[k].tex)) return 0;
+    const OffRT* r = &s_d3d.off_rt[k];
+    if (!r->w || !r->h || (!line && (!dr->vp_w || !dr->vp_h))) return 0;
+    const u32 pct = (u32)(((u64)r->hw * 100 + r->w / 2) / r->w);
+    if (pct <= 100) return 0;
+    if (line) return FXV_LINE;
+    if (spread) return FXV_BOX | FXV_ALL | (pct > 800 ? 800u : pct);
+    if ((u64)dr->vp_w * 2 > r->w || (u64)dr->vp_h * 2 > r->h) return 0;
+    const u32 dst = rt_host_dim(dr->vp_w, dr->vp_h, 100);
+    const u32 eff = dst ? (u32)(((u64)pct * 100 + dst / 2) / dst) : 0;
+    if (eff <= 100) return 0;
+    return FXV_BOX | (eff > 800 ? 800u : eff);
+}
+
+/* A fragment program's text in effects-quality variant fxv (dr_fxv), as
+ * vp_get_fp_pso makes it (rsxc_shader_fx). Returns how many samples it
+ * changed. */
+static int rc_shader_fx(char* hlsl, u32 cap, u32 fxv) { return rsxc_shader_fx(hlsl, cap, fxv); }
 
 /* At a batch's start, before any target is made: the targets promoted in this
  * batch, as the last batch found them. */

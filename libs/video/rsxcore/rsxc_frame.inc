@@ -414,7 +414,7 @@ static void rf_vp_pass(RfJob* const j)
                                                      : GPU_FORMAT_R8G8B8A8_UNORM,
                                           dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
                                           dr_cube_mask(dr), dr->d2c_mask,
-                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr));
+                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr));
                         if (dpso.v && look.v != dpso.v) {
                             static int n = 0;
                             if (n < 8) {
@@ -1296,7 +1296,7 @@ static void rf_pso_retry(RfJob* const j)
                                            : GPU_FORMAT_R8G8B8A8_UNORM,
                                 dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
                                 dr_cube_mask(dr), dr->d2c_mask,
-                                s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr));
+                                s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr));
         dr->pso_serial = s_rf_serial;
     }
 }
@@ -1991,7 +1991,7 @@ rtt_dump_done:;
          * the units are bound; vp_record_cb wrote the guest texture's into the
          * draw's b1 block, which the GPU has not read yet (uvclamp_k_image). */
         if (_tov_s > 1.0f && fpcb_has(dr->cb_slot) && dr->cb_slot < MAX_DRAWS)
-            ((float*)fpcb_ptr(dr->cb_slot, s_rf_par))[FPCB_ALPHA * 4 + 3] = uvclamp_k_image(_tov_s);
+            ((float*)fpcb_ptr(dr->cb_slot, s_rf_par))[FPCB_ALPHA * 4 + 3] = uvclamp_k_image(dr, _tov_s);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         const int _pm0 = s_perf_pso_miss;
@@ -2002,7 +2002,7 @@ rtt_dump_done:;
                                     dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
                                                : GPU_FORMAT_R8G8B8A8_UNORM,
                                     dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr));
+                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr));
             dr->pso_serial = s_rf_serial;
             /* Step V5: a clamp draw in the vertex-shader form gets its table
              * of corners; with no room it is drawn without the clamp. */
@@ -2012,7 +2012,7 @@ rtt_dump_done:;
                                              dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
                                                         : GPU_FORMAT_R8G8B8A8_UNORM,
                                              dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr));
+                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr), dr_fxv(dr));
             }
             if (s_psj_last >= 0) {   /* filled in by psj_finish */
                 s_psj_fix[s_psj_fix_n].draw = _d;

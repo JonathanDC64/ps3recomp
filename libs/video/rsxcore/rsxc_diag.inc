@@ -537,14 +537,32 @@ static void frame_log(long long q0, long long q1)
  * at the start of a batch, with the GPU idle and the last write-back stored,
  * everything sized from it is dropped and made again at the new size. Colour
  * targets refill from guest memory, which the write-back keeps current at any
- * scale; depth surfaces start cleared, as a new one does. */
+ * scale; depth surfaces start cleared, as a new one does. The same when the
+ * threshold below which a target is not scaled moved (RSX_FX, RSX_FX_SCALE_MIN:
+ * rsx_scale_min_wanted), or the band above it with its cap (RSX_FX_SCALE_MAX:
+ * rsx_scale_band_wanted, rsx_scale_cap_wanted), unless the scale is 100% before
+ * and after, which they do not touch. */
 static void rsx_scale_apply(void)
 {
-    const u32 want = rsx_scale_wanted();
-    if (want == rsx_scale_pct()) return;
+    const u32 want = rsx_scale_wanted(), want_min = rsx_scale_min_wanted();
+    const u32 want_band = rsx_scale_band_wanted(), want_cap = rsx_scale_cap_wanted();
+    const int min_moved = want_min != rsx_scale_min() || want_band != s_scale_band || want_cap != s_scale_cap;
+    const int moved = min_moved && (want != 100 || rsx_scale_pct() != 100);
+    if (want == rsx_scale_pct() && !moved) {
+        s_scale_min = (int)want_min; s_scale_band = want_band; s_scale_cap = want_cap;
+        return;
+    }
     wb_store_all();   /* the GPU idle and every write-back stored before the targets go */
     s_scale_pct = want;
-    printf("[D3D12] RSX_SCALE: render targets at %u%%%c", want, 10);
+    s_scale_min = (int)want_min; s_scale_band = want_band; s_scale_cap = want_cap;
+    if (moved && want_band && want > 100)
+        printf("[D3D12] RSX_SCALE: render targets at %u%%, the ones of %u px or less at their guest size, "
+               "those of %u px or less at most %u%%%c", want, want_min, want_band, want_cap, 10);
+    else if (moved)
+        printf("[D3D12] RSX_SCALE: render targets at %u%%, the ones of %u px or less at their guest size%c",
+               want, want_band && want < 100 ? want_band : want_min, 10);   /* the band keeps its size below 100% */
+    else
+        printf("[D3D12] RSX_SCALE: render targets at %u%%%c", want, 10);
     for (int i = 0; i < MAX_OFF_RTS; i++) {
         OffRT* r = &s_d3d.off_rt[i];
         off_rt_drop_target(r);   /* the target and its staging (step C5a) */

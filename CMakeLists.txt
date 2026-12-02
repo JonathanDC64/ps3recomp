@@ -562,6 +562,25 @@ if(PS3RECOMP_RSX_HAL)
     enable_testing()
     add_test(NAME gpu_contract COMMAND test_gpu_contract)
 
+    # The effects-quality variants' text rewrite (rsxc_shader_fx; RSX_FX, the port's "Effects quality: High" row):
+    # the box, spread and line variants on short texts shaped like the programs they are made for, and every shape or
+    # buffer that must leave a text as it was. Whether the variant texts compile is test_gpu_sc_spv's.
+    #   cmake --build build --target test_shader_fx
+    #   ctest --test-dir build -R shader_fx
+    add_executable(test_shader_fx EXCLUDE_FROM_ALL
+        libs/video/tests/test_shader_fx.c
+        runtime/host/host_stubs.c
+    )
+    target_compile_definitions(test_shader_fx PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(test_shader_fx PRIVATE ps3recomp_runtime)
+    target_include_directories(test_shader_fx PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    )
+    set_target_properties(test_shader_fx PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME shader_fx COMMAND test_shader_fx)
+
     # The compile service's spv target (PS3RECOMP_RSX_HAL_SPV from gpu_deps.cmake): glslang and SPIRV-Tools, static.
     # Public, as PS3RECOMP_RSX_HAL is: a backend or setup asks gpu_sc_available(GPU_SC_SPV) at run time anyway.
     # Its test puts the seeded generator's programs and the built-in passes through it: every module compiles and
