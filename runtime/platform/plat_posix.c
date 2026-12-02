@@ -10,9 +10,6 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE   /* pthread_getattr_np, sched_setaffinity, CPU_AND */
 #endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE   /* pthread_main_thread_np: hidden when a POSIX level is asked for */
-#endif
 
 #include "plat.h"
 
@@ -630,14 +627,20 @@ int plat_system_cpu(uint64_t* busy, uint64_t* total)
     return (int)cpus;
 }
 
-/* The first thread's id as plat_threads_list gives it (pthread_main_thread_np
- * is the process's first thread; pthread_mach_thread_np gives its port
- * without a new right). */
+/* The first thread's id as plat_threads_list gives it. macOS has no public
+ * call that names the main thread from another one (pthread_main_thread_np is
+ * FreeBSD's), so it is noted as the program loads, on that thread:
+ * pthread_threadid_np gives the same 64-bit id as THREAD_IDENTIFIER_INFO. */
+static uint64_t s_main_thread_id;
+
+__attribute__((constructor)) static void apple_note_main_thread(void)
+{
+    pthread_threadid_np(NULL, &s_main_thread_id);
+}
+
 long plat_main_thread_id(void)
 {
-    uint64_t id = 0;
-    const mach_port_t t = pthread_mach_thread_np(pthread_main_thread_np());
-    return t != MACH_PORT_NULL && apple_thread_id(t, &id) ? (long)id : 0;
+    return (long)s_main_thread_id;
 }
 #endif
 
