@@ -669,6 +669,11 @@ endif()
 # ---------------------------------------------------------------------------
 if(PS3RECOMP_BUILD_TESTS)
     include(CTest)
+    # A mod's file whatever the case of its folder and file names (ps3_vfs_find_any_case): the test includes the source.
+    add_executable(test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c)
+    target_include_directories(test_vfs_any_case PRIVATE include)
+    add_test(NAME vfs_any_case COMMAND test_vfs_any_case)
+    set_tests_properties(vfs_any_case PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     # Controller slots must survive SDL device changes and non-gamepad devices, by instance ID (pad_sdl3_slots.h).
     add_executable(test_pad_sdl3_slots libs/input/tests/test_pad_sdl3_slots.c)
     target_include_directories(test_pad_sdl3_slots PRIVATE libs/input)

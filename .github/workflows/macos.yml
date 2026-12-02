@@ -321,6 +321,13 @@ jobs:
           clang -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_path libs/filesystem/tests/test_vfs_path.c
           /tmp/test_vfs_path
 
+      # A mod's file whatever the case of its folder and file names (the checks that need two spellings
+      # of one name are skipped on a volume that is not case-sensitive).
+      - name: Run the mod file case test
+        run: |
+          clang -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c
+          (cd /tmp && /tmp/test_vfs_any_case)
+
       # Drives a real NV4097 command buffer through cellGcm -> RSX -> the Metal
       # backend and asserts the presented pixel matches the guest clear colour.
       # Headless, so it needs no display: exit 0 means the whole graphics bridge

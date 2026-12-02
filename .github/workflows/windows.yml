@@ -422,6 +422,16 @@ jobs:
           .\test_vfs_path.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # A mod's file whatever the case of its folder and file names: nothing to find on Windows (its names are
+      # not case-sensitive), the test only builds and says so.
+      - name: Run the mod file case test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_vfs_any_case.exe libs/filesystem/tests/test_vfs_any_case.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_vfs_any_case.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # A save file that another program holds (a virus scanner or a sync
       # client reading it the moment it is written): the swap of its temp file
       # waits the hold out, a longer one gets the file written in place, and a
