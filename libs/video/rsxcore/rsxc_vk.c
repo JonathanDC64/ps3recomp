@@ -68,7 +68,9 @@
  * Mesa fixed it in 3b1fece6ff52 (26.2.7 and 26.3), but LTS distributions
  * ship older. Without the mode, denormal handling is the driver's, as on
  * D3D12. RSX_SPV_DENORM=0 or 1 forces it off or on (where the device keeps
- * denormals). */
+ * denormals). RSX_SPV_FLOAT_PRESERVE=0 leaves SignedZeroInfNanPreserve out
+ * (an A/B knob): MoltenVK compiles a module that has it without Metal's fast
+ * maths. */
 static void rc_vk_spv_options(gpu_device* d)
 {
     VkPhysicalDeviceVulkan12Properties p12;
@@ -84,7 +86,8 @@ static void rc_vk_spv_options(gpu_device* d)
     p12.pNext = &p13;
     vkGetPhysicalDeviceProperties2(GPU_VK_DEV(d)->phys, &p2);
     unsigned opts = GPU_SC_SPV_DEFAULT & ~(GPU_SC_SPV_FLOAT_PRESERVE | GPU_SC_SPV_DENORM_PRESERVE);
-    if (p12.shaderSignedZeroInfNanPreserveFloat32) opts |= GPU_SC_SPV_FLOAT_PRESERVE;
+    if (p12.shaderSignedZeroInfNanPreserveFloat32 && ps3_env_int("RSX_SPV_FLOAT_PRESERVE", 1))
+        opts |= GPU_SC_SPV_FLOAT_PRESERVE;
     const int aco_gcn = p12.driverID == VK_DRIVER_ID_MESA_RADV && p13.minSubgroupSize >= 64;
     const int denorm = ps3_env_int("RSX_SPV_DENORM", -1);
     if (p12.shaderDenormPreserveFloat32 && (denorm > 0 || (denorm < 0 && !aco_gcn)))

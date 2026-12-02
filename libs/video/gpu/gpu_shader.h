@@ -134,7 +134,7 @@ int gpu_sc_put(gpu_sc_target target, gpu_sc_stage stage, const char* src);
  * leave out what its device lacks: set them before compiling. The default
  * is all but BASE_VERTEX (every draw today starts at vertex 0, where the two
  * agree) and FETCH_CLAMP; RSX_SPV_NOCONTRACT=0 leaves NoContraction out
- * (an A/B knob). */
+ * and =1 keeps it where the backend leaves it out (A/B knobs). */
 #define GPU_SC_SPV_FLOAT_PRESERVE  1u   /* SignedZeroInfNanPreserve 32 (shaderSignedZeroInfNanPreserveFloat32) */
 #define GPU_SC_SPV_DENORM_PRESERVE 2u   /* DenormPreserve 32 (shaderDenormPreserveFloat32) */
 #define GPU_SC_SPV_NO_CONTRACT     4u   /* NoContraction on float arithmetic: no fused multiply-add */
