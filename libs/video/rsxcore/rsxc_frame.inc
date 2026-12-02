@@ -1670,10 +1670,31 @@ rtt_dump_done:;
      * once for the per-draw loops below: a loop whose body calls out would
      * read s_d3d.draws again for every draw. */
     D3D12DrawRecord* const draws = s_d3d.draws;
+    /* The depth surfaces a draw or a colour clear with a colour target uses
+     * this frame keep the render resolution's size; the others are shadow maps
+     * (RSX_SHADOW_SCALE, zeta_host_dim). A depth-only clear doesn't count: the
+     * shadow pass's may still have a colour target bound. Each use of a
+     * surface takes the same answer, so none is remade twice a frame. More
+     * than the list holds: all of them keep it. */
+    u32 zcol[32], nzcol = 0;
+    int zcol_full = 0;
+    if (zeta_shadow_pct())
+        for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+            const D3D12DrawRecord* dr = &draws[_d];
+            if (!dr->is_vp || !dr->zfmt || dr->ctgt == 0 || (dr->is_clear && !(dr->clr_flags & 0xF0u))) continue;
+            u32 _k = 0;
+            while (_k < nzcol && zcol[_k] != dr->zeta) _k++;
+            if (_k < nzcol) continue;
+            if (nzcol == 32) { zcol_full = 1; break; }
+            zcol[nzcol++] = dr->zeta;
+        }
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &draws[_d];
-        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)))
-            zeta_get(dr->zeta, dr->rt_w, dr->rt_h);
+        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))) {
+            int nocol = !zcol_full;
+            for (u32 _k = 0; nocol && _k < nzcol; _k++) nocol = zcol[_k] != dr->zeta;
+            zeta_get(dr->zeta, dr->rt_w, dr->rt_h, nocol);
+        }
         u32 _offs[4] = { dr->rt_off, dr->rt_mrt[0], dr->rt_mrt[1], dr->rt_mrt[2] };
         for (int _m = 0; _m < 4; _m++) {
             if (!dr->is_vp || !_offs[_m]) continue;

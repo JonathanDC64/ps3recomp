@@ -1045,17 +1045,63 @@ static void zeta_transition(int slot, gpu_state to)
     z->st = to;
 }
 
+/* RSX_SHADOW_SCALE=<percent of the guest size, 0-400> (default 0): the size of
+ * a depth surface that only depth-only passes draw this frame, a shadow map
+ * (Demon's Souls's 2048x2048 atlas of four cascades). 0 keeps today's, the
+ * render resolution's (rt_host_dim); 100, 200 and 400 give it 1x, 2x and 4x
+ * of its guest size, whatever the render resolution. On an integrated GPU it
+ * stops at RSX_SHADOW_MAX (default 200 there, 400 elsewhere): 4x costs up to
+ * 15% of the frame on a 2-compute-unit one, and 256 MB of shared memory.
+ * Surfaces of RSX_SCALE_MIN or less keep their size, as rt_host_dim does.
+ * Live: zeta_get remakes a surface whose size no longer matches. The passes
+ * take their viewports from the surface's size (tgt_sx/tgt_sy), and the
+ * receivers sample it by normalised coordinates, so no shader changes. */
+static u32 zeta_shadow_pct(void)
+{
+    static int sh = 0, mx = -1, igpu = -1;
+    PS3_KNOB(sh, ps3_env_int("RSX_SHADOW_SCALE", 0));
+    if (sh <= 0) return 0;
+    if (igpu < 0) {
+        gpu_adapter_info ai;
+        memset(&ai, 0, sizeof ai);
+        if (s_rc_dev) gpu_adapter(s_rc_dev, &ai);
+        igpu = ai.integrated ? 1 : 0;
+    }
+    PS3_KNOB(mx, ps3_env_int("RSX_SHADOW_MAX", igpu ? 200 : 400));
+    const int cap = mx < 100 ? 100 : mx > 400 ? 400 : mx;
+    return (u32)(sh < 100 ? 100 : sh > cap ? cap : sh);
+}
+
+/* The host size of one side n of a w x h depth surface: a shadow map's
+ * (nocol: no pass with a colour target draws it this frame) follows
+ * RSX_SHADOW_SCALE, every other one the render resolution. */
+static u32 zeta_host_dim(u32 w, u32 h, u32 n, int nocol)
+{
+    static int lo = -1;
+    if (lo < 0) lo = ps3_env_int("RSX_SCALE_MIN", 64);
+    const u32 pct = nocol ? zeta_shadow_pct() : 0;
+    if (!pct || (w > h ? w : h) <= (u32)lo) return rt_host_dim(w, h, n);
+    const u64 v = ((u64)n * pct + 50) / 100;
+    return (u32)(v < 1 ? 1 : v > 16384 ? 16384 : v);
+}
+
 /* Ensure a depth surface for this zeta offset at least w x h. A larger clip
  * recreates it (content lost once); a smaller one reuses it, since a pass may
- * render a sub-rectangle of the same surface. New surfaces start cleared. */
-static int zeta_get(u32 off, u32 w, u32 h)
+ * render a sub-rectangle of the same surface. So does a surface whose host
+ * size no longer fits its use (nocol, RSX_SHADOW_SCALE): with the knob at 0
+ * both uses give rt_host_dim's size, so nothing is remade. New surfaces start
+ * cleared. */
+static int zeta_get(u32 off, u32 w, u32 h, int nocol)
 {
     if (!w) w = s_d3d.width;
     if (!h) h = s_d3d.height;
     int slot = zeta_find(off);
     if (slot >= 0) {
         ZetaRT* z = &s_zeta[slot];
-        if (z->w >= w && z->h >= h) { z->used = 1; return slot; }
+        if (z->w >= w && z->h >= h && z->hw == zeta_host_dim(z->w, z->h, z->w, nocol) &&
+            z->hh == zeta_host_dim(z->w, z->h, z->h, nocol)) {
+            z->used = 1; return slot;
+        }
         if (z->w > w) w = z->w;
         if (z->h > h) h = z->h;
         zeta_drop(z);
@@ -1076,7 +1122,7 @@ static int zeta_get(u32 off, u32 w, u32 h)
      * D32S8 with RSX_DEPTH_FORMAT=d32s8, rc_ds_typeless). */
     gpu_texture_desc td;
     memset(&td, 0, sizeof td);
-    td.width = rt_host_dim(w, h, w); td.height = rt_host_dim(w, h, h);
+    td.width = zeta_host_dim(w, h, w, nocol); td.height = zeta_host_dim(w, h, h, nocol);
     td.layers = 1; td.mips = 1;
     td.format = rc_ds_typeless(); td.samples = 1;
     td.use = GPU_USE_DS | GPU_USE_SAMPLED;
