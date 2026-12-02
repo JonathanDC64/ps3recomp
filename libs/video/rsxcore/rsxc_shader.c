@@ -271,6 +271,33 @@ static int fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask
         static int _e=0; if(_e < 16 && ++_e) printf("[FP] b1 binding failed (fp=0x%08X)\n", fp_addr);
         return 0;
     }
+    /* RSX_DIAG_FLAT_FP=1 (a measuring switch, not a setting): every game
+     * fragment program returns a flat colour at its start, so no texture is
+     * read and no maths is done. Against a normal run it splits the main
+     * pass's GPU time into fragment work and the rest (issue #847). The
+     * text changes, so cached shaders for the normal text are not used. */
+    static int flat = -1;
+    PS3_KNOB(flat, ps3_env_int("RSX_DIAG_FLAT_FP", 0));
+    if (flat) {
+        const char* m = strstr(hlsl, " main(PSInput input)");
+        const char* b = m ? strchr(m, '{') : NULL;
+        char ret[256] = " return float4(0.5, 0.5, 0.5, 1.0);";
+        if (strstr(hlsl, "struct PSOutput")) {   /* t0..tN, one per SV_TARGETn */
+            size_t k = (size_t)snprintf(ret, sizeof ret, " PSOutput _flat;");
+            for (int t = 0; t < 8; t++) {
+                char sem[16];
+                snprintf(sem, sizeof sem, "SV_TARGET%d;", t);
+                if (strstr(hlsl, sem))
+                    k += (size_t)snprintf(ret + k, sizeof ret - k, " _flat.t%d = float4(0.5, 0.5, 0.5, 1.0);", t);
+            }
+            snprintf(ret + k, sizeof ret - k, " return _flat;");
+        }
+        const size_t at = b ? (size_t)(b - hlsl) + 1 : 0, rl = strlen(ret), len = strlen(hlsl);
+        if (b && len + rl + 1 <= cap) {
+            memmove(hlsl + at + rl, hlsl + at, len - at + 1);
+            memcpy(hlsl + at, ret, rl);
+        }
+    }
     return n;
 }
 
