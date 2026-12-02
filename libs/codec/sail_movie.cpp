@@ -754,8 +754,8 @@ void file_picture(SailMovie* m, const AVFrame* f)
         double at = sec * fps - r.shift;
         /* (The first picture may start late, as far as the file's length when it says: its sound plays first.) */
         const bool first = r.last_pos < 0;
-        const double far = first && r.length > 0 ? r.length * fps : r.last_pos + gap;
-        if (at > far || (!first && at < r.last_pos - gap)) {
+        const double limit = first && r.length > 0 ? r.length * fps : r.last_pos + gap;
+        if (at > limit || (!first && at < r.last_pos - gap)) {
             r.shift += at - (r.last_pos + 1);
             at = r.last_pos + 1;
         }
