@@ -11,7 +11,11 @@
  * going up while this thread spins. Built twice: as the runtime has it
  * (schedstat, so both times: 2, or 1 on a kernel without schedstat) and with
  * PLAT_THREAD_TIMES_NO_SCHEDSTAT (the stat file alone: 1, a wait of 0, no
- * runs). Off Linux all of them give 0.
+ * runs). On macOS: the first thread's id (plat_main_thread_id) is in the
+ * list; plat_thread_times gives 1 with time on a CPU that goes up while this
+ * thread spins and 0 for an id that is no thread's; plat_thread_runs gives 0;
+ * plat_thread_name reads back the name this thread set; plat_system_cpu has
+ * the CPUs and busy no more than total. Elsewhere all of them give 0.
  *
  * Exit code 0 if every check passed; each failure prints a line.
  */
@@ -29,6 +33,9 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <time.h>
 #endif
 
 static int g_fail;
@@ -203,6 +210,40 @@ int main(void)
 
     g_stop = 1;
     pthread_join(th, NULL);
+    (void)x;
+#elif defined(__APPLE__)
+    long tids[512];
+    uint64_t r = 1, w = 1, b = 1, t = 1;
+    char nm[32] = "x";
+    const int n = plat_threads_list(tids, 512);
+    const long main_id = plat_main_thread_id();
+    uint64_t self_id = 0;
+    pthread_threadid_np(pthread_self(), &self_id);
+    CHECK(n >= 1 && main_id != 0);
+    int found = 0;
+    for (int i = 0; i < n; i++) found |= tids[i] == main_id;
+    CHECK(found);
+    CHECK(plat_threads_list(tids, 1) == 1);
+
+    const int k = plat_thread_times((long)self_id, &r, &w);
+    CHECK(k == 1 && w == 0);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    volatile unsigned x = 0;
+    do { for (int i = 0; i < 100000; i++) x += (unsigned)i; clock_gettime(CLOCK_MONOTONIC, &t1); }
+    while ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000 < 60);
+    uint64_t r1 = 0, w1 = 0;
+    CHECK(plat_thread_times((long)self_id, &r1, &w1) == 1 && r1 > r);
+    CHECK(plat_thread_times(1, &r, &w) == 0 && r == 0 && w == 0);   /* no thread has the id 1 */
+    CHECK(plat_thread_runs((long)self_id, &r) == 0 && r == 0);
+
+    CHECK(pthread_setname_np("ptt-self") == 0);
+    CHECK(plat_thread_name((long)self_id, nm, sizeof nm) == 1 && strcmp(nm, "ptt-self") == 0);
+    CHECK(plat_thread_name((long)self_id, nm, 4) == 1 && strcmp(nm, "ptt") == 0);
+    CHECK(plat_thread_name(1, nm, sizeof nm) == 0 && nm[0] == 0);
+
+    const int cpus = plat_system_cpu(&b, &t);
+    CHECK(cpus >= 1 && t > 0 && b <= t);
     (void)x;
 #else
     long tids[4];

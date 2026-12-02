@@ -246,6 +246,10 @@ static void* ppu_host_thread_proc(void* param)
      * program's name. */
     if (info->name[0])
         prctl(PR_SET_NAME, info->name, 0, 0, 0);
+#elif defined(__APPLE__)
+    /* The same on macOS, where a thread can name only itself. */
+    if (info->name[0])
+        pthread_setname_np(info->name);
 #endif
 
     /* Register this thread's context for lwarx/stwcx cross-thread reservation
