@@ -95,6 +95,19 @@ static void rc_vk_spv_options(gpu_device* d)
     else if (p12.shaderDenormPreserveFloat32 && denorm < 0)
         printf("[VK] shaders without DenormPreserve: Mesa's ACO compiler before 26.2.7 miscompiles it on GCN "
                "GPUs like this one (RSX_SPV_DENORM=1 keeps it)\n");
+    /* MoltenVK: no NoContraction. Its SPIRV-Cross (MoltenVK 1.4.2 pins
+     * 6c09849f) writes every add, subtract and multiply that carries it as a
+     * call to an [[clang::optnone]] helper, which the Metal compiler does not
+     * inline: one call per operation in every vertex and fragment program.
+     * SPIRV-Cross 98cbb7c0 and 95fe5ad4 inline them (26.6 ms to 6.0 ms in
+     * its PR's M4 Pro scene), but no MoltenVK release has them yet. D3D12's
+     * programs carry no such marking either. The position stays Invariant
+     * (Metal's preserveInvariance), which is what keeps the passes that
+     * test depth for equality matching. RSX_SPV_NOCONTRACT=1 keeps it. */
+    if (p12.driverID == VK_DRIVER_ID_MOLTENVK) {
+        opts &= ~GPU_SC_SPV_NO_CONTRACT;
+        printf("[VK] MoltenVK: shaders without NoContraction (RSX_SPV_NOCONTRACT=1 keeps it)\n");
+    }
     if (!(d->caps.bits & GPU_CAP_ROBUST2)) opts |= GPU_SC_SPV_FETCH_CLAMP;
     gpu_sc_spv_set_options(opts);
 }
