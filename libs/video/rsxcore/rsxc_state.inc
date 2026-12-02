@@ -319,6 +319,7 @@ typedef struct {
     u32 uvclamp;            /* 1 with the sprite-edge clamp (dr_uvclamp), else 0 (PSO key) */
     u32 vs4;                /* step V5: built in the clamp's vertex-shader form (kind 4) */
     u32 hdrv;               /* HDR: a scene program's clamp limit (dr_hdrv), float bits, or 0 (PSO key) */
+    u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
     int pending;            /* psj: in this frame's batch, pso not built yet */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */

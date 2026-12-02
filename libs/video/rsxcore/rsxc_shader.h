@@ -30,6 +30,8 @@ struct rsx_state;
  *                     shaders; their key is a vertex shader's
  *                     (rsxc_shader_key(0, ...)).
  *  rsxc_shader_hdr    rsx_d3d12_shader_hdr: the HDR variant hdrv, in place.
+ *  rsxc_shader_fx     (no export has it) the effects-quality variant fxv, in
+ *                     place; see FXV_BOX and FXV_LINE.
  *  rsxc_shader_key    rsx_d3d12_shader_key: the .dxbc cache key of a text.
  *  rsxc_program_hash64  rsx_d3d12_program_hash64: the pipeline index's
  *                     fingerprint of a program.
@@ -38,6 +40,29 @@ struct rsx_state;
 int rsxc_shader_hlsl(int fragment, const u8* ucode, u32 ucode_len, u32 vp_start_slot,
                      int exp32, u32 cube_mask, u32 d2c_mask, char* out, u32 cap);
 int rsxc_shader_hdr(char* hlsl, u32 cap, u32 hdrv);
+
+/* The effects-quality variants of a fragment program (RSX_FX, dr_fxv in
+ * rsxc_fp.inc; a port's "Effects quality: High" row): fxv is 0, or
+ * one of these, with BOX's low 16 bits the scale of the target it reads, in
+ * percent (101-800). rsxc_shader_fx rewrites the text in place and returns
+ * how many samples it changed; 0, with the text as it was, when fxv is 0, the
+ * program is not the shape the variant expects, or the text would not fit
+ * in cap.
+ *   FXV_BOX   a program with one tap of unit 0 (the shrink into the
+ *             depth-of-field and bloom targets): that tap averages the
+ *             host texels the tap covers at the game's size.
+ *   FXV_ALL   with FXV_BOX: every unit-0 tap of the program becomes the
+ *             average (the depth-of-field blur passes, whose 16 taps lie
+ *             2 game texels apart and so skip host texels at 200%), not
+ *             only a program with one; the helper is made once.
+ *   FXV_LINE  a program with one centre tap of unit 0 (its coordinate is the
+ *             interpolant's) and taps along a line from it (the camera
+ *             motion blur's): each tap averages a short run along that line
+ *             as far as the line's step is long in host texels. */
+#define FXV_BOX  0x01000000u
+#define FXV_LINE 0x02000000u
+#define FXV_ALL  0x04000000u
+int rsxc_shader_fx(char* hlsl, u32 cap, u32 fxv);
 u64 rsxc_shader_key(int fragment, const char* hlsl);
 u64 rsxc_program_hash64(int fragment, const u8* ucode, u32 ucode_len);
 int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max);

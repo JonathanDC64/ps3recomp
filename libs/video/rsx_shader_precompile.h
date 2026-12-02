@@ -153,6 +153,10 @@ typedef struct rsx_shader_precompile_sink {
     void        (*pso_index_ready)(uint64_t hash);
     const char* route;        /* the route (rsx_out_renderer) whose renderer takes the rows */
     const char* index_mark;   /* its mark that the index is built, under the cache; NULL: pso_index.built */
+    /* The effects-quality variant fxv of a fragment program's text (RSX_FX,
+     * rsxc_shader_fx), in place; NULL for a target without it (d3d12's
+     * legacy renderer): a row with an fxv is left out. */
+    int         (*shader_fx)(char* hlsl, uint32_t cap, uint32_t fxv);
 } rsx_shader_precompile_sink;
 
 #define RSX_PRECOMPILE_D3D12   0

@@ -70,6 +70,7 @@
 #include "rsx_smaa.h"
 #include "rsx_smaa_src.h"
 #include "rsx_prog_gen.h"
+#include "rsx_fx_texts.h"
 
 /* Guest memory, which host_stubs.c (the runtime's host side) names; no guest
  * runs here. */
@@ -1111,6 +1112,35 @@ static void test_generator(uint64_t seed, int nfp, int nvp)
     free(uc);
 }
 
+/* RSX_FX's variants (rsxc_shader_fx) of two texts shaped like the programs they are made for
+ * (rsx_fx_texts.h): the plain text and each variant compile and pass the guest checks, the variants'
+ * helpers taking the textures and samplers as arguments, where the edits (E5) have made them one
+ * declaration a unit. */
+static void test_fx_variants(void)
+{
+    static const struct { const char* what; const char* text; u32 fxv; } c[] = {
+        { "fx box 101%", k_fx_box_text, FXV_BOX | 101u },
+        { "fx box 200%", k_fx_box_text, FXV_BOX | 200u },
+        { "fx box 800%", k_fx_box_text, FXV_BOX | 800u },
+        { "fx line", k_fx_line_text, FXV_LINE },
+        { "fx all 150%", k_fx_spread_text, FXV_BOX | FXV_ALL | 150u },
+        { "fx all 200%", k_fx_spread_text, FXV_BOX | FXV_ALL | 200u },
+    };
+    char* v = (char*)malloc(TEXT_CAP);
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        if (!i || c[i].text != c[i - 1].text) {
+            char what[64];
+            snprintf(what, sizeof what, "%s, the plain text", c[i].what);
+            guest_job(GPU_SC_PS, c[i].text, what);
+        }
+        snprintf(v, TEXT_CAP, "%s", c[i].text);
+        snprintf(g_ctx, sizeof g_ctx, "%s", c[i].what);
+        CHECK(rsxc_shader_fx(v, TEXT_CAP, c[i].fxv) > 0, "the variant changed nothing");
+        guest_job(GPU_SC_PS, v, c[i].what);
+    }
+    free(v);
+}
+
 /* ---- what the target refuses ---------------------------------------------------- */
 static void expect_refused(gpu_sc_stage st, const char* text, const gpu_layout_desc* L, const char* says,
                            const char* what)
@@ -1555,6 +1585,7 @@ int main(int argc, char** argv)
     test_goldens();
     test_builtins();
     test_refusals();
+    test_fx_variants();
     test_generator(seed, nfp, nvp);
     printf("generated: %u texts, %u failing, %u the decompiler writes wrong (FXC refuses them too); "
            "CPU edit+glslang %.1f ms a text\n", g_gen_texts, g_gen_fail, g_gen_skipped,
