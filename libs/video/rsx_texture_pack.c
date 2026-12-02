@@ -203,7 +203,8 @@ static void tp_scan(const char* dir, int depth)
         snprintf(path, sizeof path, "%s/%s", dir, de->d_name);
         struct stat st;
         if (lstat(path, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) { tp_scan(path, depth + 1); continue; }
+        if (S_ISDIR(st.st_mode)) { tp_scan(path, depth + 1); continue; }   /* (a link to a folder: not followed) */
+        if (S_ISLNK(st.st_mode) && stat(path, &st) != 0) continue;           /* (a link to a file: its target) */
         uint64_t hash; uint32_t w, h, fmt;
         if (S_ISREG(st.st_mode) && tp_parse(de->d_name, &hash, &w, &h, &fmt)) tp_add(hash, w, h, fmt, path);
     }

@@ -148,6 +148,8 @@ struct FileReader {
     bool        sound_started = false;  /* a sound frame was seen (the silence before it, when it starts late) */
     double      origin = 0;             /* the file's start, in seconds (pictures' and sound's times count from it) */
     double      last_pos = -1;          /* the last picture's (Frame::pos) */
+    double      shift = 0;              /* frames taken off the pictures' times since a jump (file_picture) */
+    double      length = -1;            /* the file's length in seconds, when it says (-1: it doesn't) */
     long long   silence = 0;            /* frames of silence given with the pictures (silent) */
     std::vector<float> abuf;
     std::vector<int> xs;                /* the scaler's columns: source x in 16.16, for xs_src source columns */
@@ -673,6 +675,15 @@ void ff_drain_decoder(SailMovie* m)
 
 bool ring_push(SailMovie* m, std::unique_lock<std::mutex>& lk, const float* out);   /* with the audio, below */
 
+/* The widest and tallest picture of a file that is scaled: the scaler's positions are 16.16 in an int, which holds
+ * a width up to 32767, and 16384 is more than any movie of the PS3's has. A file with a larger picture isn't played. */
+constexpr int kMaxFilePicture = 16384;
+
+/* The most a picture's time may be past the last picture's, or before it, in seconds of the movie. A jump further is
+ * a bad timestamp (a movie doesn't skip so far between two pictures): the picture is the next one, and the pictures
+ * after it count from there, so neither a jump that stays nor one that comes back holds the movie up. */
+constexpr double kMaxPictureGap = 10.0;
+
 /* A 4:2:0 picture of another size than the original's, scaled to it (bilinear, each plane) and converted. The
  * columns are worked out again when the file's picture size changes (VP8 and VP9 may change it part way). */
 void convert_scaled(SailMovie* m, const AVFrame* f, uint8_t* out, const Yuv& k)
@@ -732,12 +743,24 @@ bool frame_time(const FileReader& r, int i, const AVFrame* f, double* sec)
 }
 
 /* A decoded picture, at the original's size, onto the queue, due when its timestamp says (in the movie's frames;
- * without one, a frame after the last; never before the last); with a silent file, silence to its end too. */
+ * without one, a frame after the last; after a jump of more than kMaxPictureGap, counted from the jump; never before
+ * the last); with a silent file, silence to its end too. */
 void file_picture(SailMovie* m, const AVFrame* f)
 {
     FileReader& r = m->file;
     double sec = 0, pos = r.last_pos + 1;
-    if (frame_time(r, r.vs, f, &sec)) pos = sec * m->info.fps_num / m->info.fps_den;
+    if (frame_time(r, r.vs, f, &sec)) {
+        const double fps = (double)m->info.fps_num / m->info.fps_den, gap = kMaxPictureGap * fps;
+        double at = sec * fps - r.shift;
+        /* (The first picture may start late, as far as the file's length when it says: its sound plays first.) */
+        const bool first = r.last_pos < 0;
+        const double far = first && r.length > 0 ? r.length * fps : r.last_pos + gap;
+        if (at > far || (!first && at < r.last_pos - gap)) {
+            r.shift += at - (r.last_pos + 1);
+            at = r.last_pos + 1;
+        }
+        pos = at;
+    }
     if (pos < r.last_pos) pos = r.last_pos;
     if (pos < 0) pos = 0;
     r.last_pos = pos;
@@ -747,8 +770,10 @@ void file_picture(SailMovie* m, const AVFrame* f)
         if (f->width == m->info.width && f->height == m->info.height)
             convert(m, Picture{ f->data[0], f->data[1], f->data[2], (size_t)f->linesize[0], (size_t)f->linesize[1], 1 },
                     px.data(), k);
-        else
+        else if (f->width > 0 && f->height > 0 && f->width <= kMaxFilePicture && f->height <= kMaxFilePicture)
             convert_scaled(m, f, px.data(), k);
+        else
+            fill_black(m, px);   /* (a size that changed part way to one too large) */
     } else {
         if (!r.warned)
             fprintf(stderr, "[sail_movie] picture in format %d (not 8-bit 4:2:0): shown black%c", f->format, 10);
@@ -903,7 +928,7 @@ bool file_open(SailMovie* m, const char* path)
         r.ff = nullptr;
         return false;
     }
-    if (r.fx->avformat_open_input(&r.fmt, path, nullptr, nullptr) < 0) {
+    if (ps3_ffmpeg_open_file(r.fx, &r.fmt, path) < 0) {
         r.fmt = nullptr;
         return false;
     }
@@ -914,6 +939,14 @@ bool file_open(SailMovie* m, const char* path)
     r.as = m->info.channels ? r.fx->av_find_best_stream(r.fmt, AVMEDIA_TYPE_AUDIO, -1, -1, &ac, 0) : -1;
     if ((vc && !ps3_ffmpeg_own_decoder(vc)) || (ac && !ps3_ffmpeg_own_decoder(ac))) return false;
     r.origin = r.fmt->start_time != AV_NOPTS_VALUE ? (double)r.fmt->start_time / AV_TIME_BASE : 0.0;
+    r.length = r.fmt->duration != AV_NOPTS_VALUE && r.fmt->duration > 0 ? (double)r.fmt->duration / AV_TIME_BASE : -1;
+    if (m->has_video && r.vs >= 0) {
+        const AVCodecParameters* cp = r.fmt->streams[r.vs]->codecpar;
+        if (cp->width > kMaxFilePicture || cp->height > kMaxFilePicture) {
+            fprintf(stderr, "[sail_movie] %s: picture %dx%d is too large%c", path, cp->width, cp->height, 10);
+            return false;
+        }
+    }
     if (m->has_video) {
         r.vdec = file_decoder(r, r.vs, vc);
         if (!r.vdec) {

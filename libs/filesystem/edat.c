@@ -16,8 +16,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+static SRWLOCK s_twin_lock = SRWLOCK_INIT;
+#define TWIN_LOCK()   AcquireSRWLockExclusive(&s_twin_lock)
+#define TWIN_UNLOCK() ReleaseSRWLockExclusive(&s_twin_lock)
 #else
 #include <dirent.h>
+#include <pthread.h>
+static pthread_mutex_t s_twin_lock = PTHREAD_MUTEX_INITIALIZER;
+#define TWIN_LOCK()   pthread_mutex_lock(&s_twin_lock)
+#define TWIN_UNLOCK() pthread_mutex_unlock(&s_twin_lock)
 #endif
 
 static uint64_t hdr_be64(const uint8_t* p)
@@ -129,12 +136,8 @@ static int twin_in(const char* mod_path, uint64_t size, const char* dir, const c
     return 1;
 }
 
-int edat_mod_game_twin(const char* mod_path, const char* game_path, char* buf, size_t cap)
+static int mod_game_twin_search(const char* mod_path, const char* game_path, uint64_t size, char* buf, size_t cap)
 {
-    if (!mod_path || !game_path || !buf || !cap || !edat_is_npd(mod_path)) return 0;
-    struct stat st;
-    if (stat(mod_path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) return 0;
-    const uint64_t size = (uint64_t)st.st_size;
     if (strlen(game_path) < cap && same_bytes(mod_path, game_path, size)) {   /* (its own place first) */
         memcpy(buf, game_path, strlen(game_path) + 1);
         return 1;
@@ -167,6 +170,73 @@ int edat_mod_game_twin(const char* mod_path, const char* game_path, char* buf, s
         if (e->d_name[0] != '.') found = twin_in(mod_path, size, dir, e->d_name, buf, cap);
     closedir(d);
 #endif
+    return found;
+}
+
+/* When the file was last written, in the finest step the system gives (0 when it cannot say). */
+static uint64_t file_mtime(const char* path, const struct stat* st)
+{
+#ifdef _WIN32
+    (void)st;
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return 0;
+    return ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+#elif defined(__APPLE__)
+    (void)path;
+    return (uint64_t)st->st_mtimespec.tv_sec * 1000000000u + (uint64_t)st->st_mtimespec.tv_nsec;
+#else
+    (void)path;
+    return (uint64_t)st->st_mtim.tv_sec * 1000000000u + (uint64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+/* The last answers of edat_mod_game_twin. A mod's locked file is opened and looked at over and over, and each answer
+ * reads the whole file; so an answer is kept for as long as the mod file keeps its size and time, and the game file
+ * asked about is the same. */
+enum { TWIN_CACHE_N = 16, TWIN_PATH = 1024 };
+static struct {
+    int      used, found;
+    uint64_t size, mtime;
+    char     mod[TWIN_PATH], game[TWIN_PATH], twin[TWIN_PATH];
+} s_twin_cache[TWIN_CACHE_N];
+static unsigned s_twin_next;
+
+int edat_mod_game_twin(const char* mod_path, const char* game_path, char* buf, size_t cap)
+{
+    if (!mod_path || !game_path || !buf || !cap) return 0;
+    struct stat st;
+    if (stat(mod_path, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) return 0;
+    const uint64_t size = (uint64_t)st.st_size, mtime = file_mtime(mod_path, &st);
+    const int keep = mtime && strlen(mod_path) < TWIN_PATH && strlen(game_path) < TWIN_PATH;   /* (else every time) */
+    if (keep) {
+        TWIN_LOCK();
+        for (int i = 0; i < TWIN_CACHE_N; ++i) {
+            if (!s_twin_cache[i].used || s_twin_cache[i].size != size || s_twin_cache[i].mtime != mtime ||
+                strcmp(s_twin_cache[i].mod, mod_path) != 0 || strcmp(s_twin_cache[i].game, game_path) != 0)
+                continue;
+            int answer = s_twin_cache[i].found;
+            const size_t n = strlen(s_twin_cache[i].twin);
+            if (answer && n < cap) memcpy(buf, s_twin_cache[i].twin, n + 1);
+            else if (answer) break;                       /* (no room for the name: look again) */
+            TWIN_UNLOCK();
+            return answer;
+        }
+        TWIN_UNLOCK();
+    }
+    if (!edat_is_npd(mod_path)) return 0;
+    const int found = mod_game_twin_search(mod_path, game_path, size, buf, cap);
+    if (keep && (!found || strlen(buf) < TWIN_PATH)) {
+        TWIN_LOCK();
+        const unsigned slot = s_twin_next++ % TWIN_CACHE_N;
+        s_twin_cache[slot].used = 1;
+        s_twin_cache[slot].found = found;
+        s_twin_cache[slot].size = size;
+        s_twin_cache[slot].mtime = mtime;
+        snprintf(s_twin_cache[slot].mod, TWIN_PATH, "%s", mod_path);
+        snprintf(s_twin_cache[slot].game, TWIN_PATH, "%s", game_path);
+        snprintf(s_twin_cache[slot].twin, TWIN_PATH, "%s", found ? buf : "");
+        TWIN_UNLOCK();
+    }
     return found;
 }
 

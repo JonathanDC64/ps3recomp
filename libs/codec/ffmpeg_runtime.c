@@ -208,6 +208,8 @@ static int fx_load(void)
     FX_RESOLVE(s_util_lib, av_channel_layout_default);
     FX_RESOLVE(s_util_lib, av_channel_layout_copy);
     FX_RESOLVE(s_util_lib, av_channel_layout_compare);
+    FX_RESOLVE(s_util_lib, av_dict_set);
+    FX_RESOLVE(s_util_lib, av_dict_free);
     FX_RESOLVE(s_util_lib, av_channel_layout_uninit);
     FX_RESOLVE(swr, swresample_version);
     FX_RESOLVE(swr, swr_alloc_set_opts2);
@@ -266,6 +268,19 @@ int ps3_ffmpeg_own_decoder(const AVCodec* codec)
                "of its own, so files in open formats aren't read\n", codec && codec->name ? codec->name : "none");
     }
     return 0;
+}
+
+int ps3_ffmpeg_open_file(const PS3FFmpegFormats* fx, AVFormatContext** fmt, const char* path)
+{
+    AVDictionary* opts = NULL;
+    if (fx->av_dict_set(&opts, "protocol_whitelist", "file", 0) < 0 ||
+        fx->av_dict_set(&opts, "format_whitelist", "matroska,webm,ogg,flac,wav", 0) < 0) {
+        fx->av_dict_free(&opts);
+        return -1;   /* (out of memory) */
+    }
+    const int r = fx->avformat_open_input(fmt, path, NULL, &opts);
+    fx->av_dict_free(&opts);
+    return r;
 }
 #endif /* PS3RECOMP_FFMPEG_FORMATS */
 

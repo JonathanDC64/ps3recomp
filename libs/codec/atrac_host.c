@@ -199,7 +199,7 @@ static int ff_open(AtracHost* h, const char* path)
     const AVCodec* codec = NULL;
     const AVStream* st;
     int ok;
-    if (h->fx->avformat_open_input(&h->fmtc, path, NULL, NULL) < 0) {
+    if (ps3_ffmpeg_open_file(h->fx, &h->fmtc, path) < 0) {
         h->fmtc = NULL;
         return 0;
     }

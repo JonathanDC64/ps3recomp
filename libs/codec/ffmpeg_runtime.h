@@ -115,6 +115,8 @@ typedef struct PS3FFmpegFormats {
     void (*av_channel_layout_default)(AVChannelLayout* ch_layout, int nb_channels);
     int  (*av_channel_layout_copy)(AVChannelLayout* dst, const AVChannelLayout* src);
     int  (*av_channel_layout_compare)(const AVChannelLayout* chl, const AVChannelLayout* chl1);
+    int  (*av_dict_set)(AVDictionary** pm, const char* key, const char* value, int flags);
+    void (*av_dict_free)(AVDictionary** m);
     void (*av_channel_layout_uninit)(AVChannelLayout* ch_layout);
     unsigned (*swresample_version)(void);
     int  (*swr_alloc_set_opts2)(SwrContext** ps, const AVChannelLayout* out_layout, enum AVSampleFormat out_fmt,
@@ -135,6 +137,11 @@ const PS3FFmpegFormats* ps3_ffmpeg_formats(void);
  * that loaded another libavcodec would hand that library's decoders to ours: then 0 (said once), and the file isn't
  * read. */
 int ps3_ffmpeg_own_decoder(const AVCodec* codec);
+
+/* avformat_open_input for a file at path, and only a file: no protocol but "file", and only the containers the
+ * shipped FFmpeg build has readers for (matroska/WebM, Ogg, FLAC, WAV). So a movie or sound that names a URL or
+ * another container is refused, not followed. <0 as avformat_open_input. */
+int ps3_ffmpeg_open_file(const PS3FFmpegFormats* fx, AVFormatContext** fmt, const char* path);
 #endif
 
 #ifdef __cplusplus

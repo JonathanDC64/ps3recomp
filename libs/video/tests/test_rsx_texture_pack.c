@@ -19,6 +19,7 @@
 #define MKDIR(p) _mkdir(p)
 #else
 #include <sys/stat.h>
+#include <unistd.h>
 #define MKDIR(p) mkdir((p), 0700)
 #endif
 
@@ -133,6 +134,33 @@ int main(void)
     assert(rsx_texture_pack_open(NULL) == 0);
     assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &im) == -1);
     assert(rsx_texture_pack_toggle() == -1);   /* no pack: nothing to switch */
+
+#ifndef _WIN32
+    /* A pack file that is a link to a file is read; a link to a folder is not followed (and a link to nothing is
+     * skipped). */
+    {
+        char real[700], lnk[700], lnk_dir[700], lnk_none[700], links[600];
+        snprintf(real, sizeof real, "%s/%s", sub, name);
+        snprintf(links, sizeof links, "%s/links", dir);
+        MKDIR(links);
+        snprintf(lnk, sizeof lnk, "%s/%s", links, name);
+        snprintf(lnk_dir, sizeof lnk_dir, "%s/folder", links);
+        snprintf(lnk_none, sizeof lnk_none, "%s/gone.dds", links);
+        assert(symlink(real, lnk) == 0);
+        assert(symlink(sub, lnk_dir) == 0);
+        assert(symlink("no_such_file", lnk_none) == 0);
+        assert(rsx_texture_pack_open(links) == 1);   /* the file's link only (the folder has the file too) */
+        rsx_texture_override_image li;
+        assert(rsx_texture_override_ask(guest, sizeof guest, 8, 8, 0x86, &li) == 2);
+        assert(li.width == 16 && li.height == 16 && li.levels == 2 && ((const unsigned char*)li.rgba)[0] == 128);
+        assert(rsx_texture_pack_open(NULL) == 0);
+        remove(lnk);
+        remove(lnk_dir);
+        remove(lnk_none);
+        rmdir(links);
+    }
+    puts("PASS: a pack file that is a link");
+#endif
 
     remove(path);
     snprintf(path, sizeof path, "%s/%s", sub, name);

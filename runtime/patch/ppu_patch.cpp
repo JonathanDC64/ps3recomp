@@ -135,6 +135,7 @@ bool read_program(const uint8_t* elf, size_t size, Program& prog)
     Sha1 sha;
     std::vector<Range> exec_segments;
     for (uint16_t i = 0; i < phnum; i++) {
+        if (phoff > size) return false;   /* (so the sum below can't wrap) */
         const uint64_t at = phoff + (uint64_t)i * phentsize;
         if (at + 56 > size) return false;
         const uint8_t* ph = elf + at;
@@ -142,7 +143,8 @@ bool read_program(const uint8_t* elf, size_t size, Program& prog)
         const uint32_t type = be32(ph), flags = be32(ph + 4);
         const uint64_t off = be64(ph + 8), vaddr = be64(ph + 16), filesz = be64(ph + 32), memsz = be64(ph + 40);
         if (type != 1 || !memsz) continue;
-        if (off > size || filesz > size - off || vaddr + memsz > 0x100000000ull) return false;
+        /* (vaddr + memsz is written so that it can't wrap around in 64 bits) */
+        if (off > size || filesz > size - off || vaddr > 0x100000000ull || memsz > 0x100000000ull - vaddr) return false;
         sha.update(ph + 16, 8);
         sha.update(ph + 40, 8);
         sha.update(elf + off, (size_t)filesz);
@@ -199,6 +201,8 @@ struct Node {
     std::vector<std::pair<std::string, NodeP>> map;    /* in the file's order */
     std::vector<NodeP> seq;
     int line = 0;
+    uint64_t weight = 1;                               /* this node and all under it, an alias counted each time */
+    int height = 1;                                    /* the levels under it and itself, those of an alias too */
 
     const Node* at(const std::string& key) const
     {
@@ -274,6 +278,12 @@ void put_utf8(std::string& out, uint32_t c)
     }
 }
 
+/* How deep the lists and maps of a patch file may nest (an alias counts for the levels of what it names), and how
+ * many nodes a file may come to once its aliases are counted in full (an alias is one node in the tree, but a reader
+ * of the tree meets what it names each time): a file past either is not read. */
+constexpr int kMaxDepth = 64;
+constexpr uint64_t kMaxNodes = 1000000;
+
 class Reader {
 public:
     std::string error;
@@ -292,6 +302,29 @@ private:
     std::vector<Line> lines_;
     size_t i_ = 0;
     std::map<std::string, NodeP> anchors_;
+    int depth_ = 0;
+
+    struct Deeper {
+        int& d;
+        explicit Deeper(int& x) : d(x) { d++; }
+        ~Deeper() { d--; }
+    };
+
+    /* n's weight, once its items are in; the file fails when it comes to too many nodes */
+    void weigh(Node& n)
+    {
+        uint64_t w = 1;
+        int h = 0;
+        for (const auto& kv : n.map) { w += kv.second->weight; h = std::max(h, kv.second->height); }
+        for (const NodeP& s : n.seq) { w += s->weight; h = std::max(h, s->height); }
+        n.height = h + 1;
+        if (n.height > kMaxDepth) fail(n.line, "this nests too deep");
+        if (w > kMaxNodes) {
+            w = kMaxNodes + 1;
+            fail(n.line, "this has more than " + std::to_string(kMaxNodes) + " entries once its aliases are counted");
+        }
+        n.weight = w;
+    }
 
     void fail(int no, const std::string& why)
     {
@@ -468,11 +501,13 @@ private:
     NodeP flow(const std::string& s, size_t& p, int no)
     {
         NodeP n = make(Node::Seq, no);
+        if (depth_ >= kMaxDepth) { fail(no, "lists nest too deep"); return n; }
+        const Deeper deeper(depth_);
         p++;
         for (;;) {
             while (p < s.size() && s[p] == ' ') p++;
             if (p >= s.size()) { fail(no, "a '[' isn't closed"); return n; }
-            if (s[p] == ']') { p++; return n; }
+            if (s[p] == ']') { p++; weigh(*n); return n; }
             NodeP item;
             if (s[p] == '[') {
                 item = flow(s, p, no);
@@ -555,6 +590,8 @@ private:
     NodeP seq(int ind)
     {
         NodeP n = make(Node::Seq, lines_[i_].no);
+        if (depth_ >= kMaxDepth) { fail(n->line, "this nests too deep"); return n; }
+        const Deeper deeper(depth_);
         while (error.empty() && i_ < lines_.size() && lines_[i_].indent == ind && seq_item(lines_[i_].text)) {
             Line& L = lines_[i_];
             const std::string rest = trim(L.text.substr(1));
@@ -569,12 +606,15 @@ private:
             i_++;
             n->seq.push_back(after(rest, ind, L.no, true));
         }
+        weigh(*n);
         return n;
     }
 
     NodeP map(int ind)
     {
         NodeP n = make(Node::Map, lines_[i_].no);
+        if (depth_ >= kMaxDepth) { fail(n->line, "this nests too deep"); return n; }
+        const Deeper deeper(depth_);
         while (error.empty() && i_ < lines_.size() && lines_[i_].indent == ind && !seq_item(lines_[i_].text)) {
             const Line L = lines_[i_];
             const size_t c = key_colon(L.text);
@@ -587,6 +627,7 @@ private:
             i_++;
             n->map.emplace_back(key, after(trim(L.text.substr(c + 1)), ind, L.no, false));
         }
+        weigh(*n);
         return n;
     }
 };

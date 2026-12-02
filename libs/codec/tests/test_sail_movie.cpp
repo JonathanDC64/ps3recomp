@@ -27,6 +27,13 @@
  *                                     PCM, written with libavformat; the
  *                                     title sees the PAMF's size, each picture
  *                                     scaled to it, the samples exact
+ *   test_sail_movie filefar <dir>     the same, the second half of the pictures
+ *                                     stamped a million seconds late: all of
+ *                                     them still come, none held for it
+ *   test_sail_movie filespike <dir>   the same, one picture stamped a million
+ *                                     seconds late: the rest still on time
+ *   test_sail_movie filehuge <dir>    the same, the video 20000 pixels wide:
+ *                                     the movie does not open
  */
 #include "sail_movie.h"
 
@@ -36,6 +43,7 @@ extern "C" {
 #ifdef SAIL_TEST_FILES
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/opt.h>
 #endif
 }
 
@@ -142,8 +150,10 @@ std::vector<uint8_t> encode()
 
 #ifdef SAIL_TEST_FILES
 /* A Matroska file: the pictures at half the PAMF's size (kW/2 x kH/2) and kAudioFrames of the same stereo
- * samples as 16-bit PCM at 48 kHz */
-bool write_file_movie(const std::string& path)
+ * samples as 16-bit PCM at 48 kHz. With far, the pictures from the second half on are stamped a million seconds late
+ * (with spike, only the first of them: the rest are on time again);
+ * with wide, the video is raw pictures 20000 pixels wide (the decoder says the size, not the file's header). */
+bool write_file_movie(const std::string& path, bool far = false, bool wide = false, bool spike = false)
 {
     AVFormatContext* oc = nullptr;
     if (avformat_alloc_output_context2(&oc, nullptr, "matroska", path.c_str()) < 0) {
@@ -154,6 +164,14 @@ bool write_file_movie(const std::string& path)
     if (!v) return false;
     AVStream* vs = avformat_new_stream(oc, nullptr);
     avcodec_parameters_from_context(vs->codecpar, v);
+    if (wide) {
+        vs->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+        vs->codecpar->width = 20000;
+        vs->codecpar->height = 16;
+        vs->codecpar->format = AV_PIX_FMT_YUV420P;
+        vs->codecpar->codec_tag = MKTAG('I', '4', '2', '0');
+        av_opt_set(oc->priv_data, "allow_raw_vfw", "1", 0);   /* (Matroska stores raw pictures its VFW way) */
+    }
     vs->time_base = v->time_base;
     AVStream* as = avformat_new_stream(oc, nullptr);
     as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
@@ -184,8 +202,28 @@ bool write_file_movie(const std::string& path)
         av_interleaved_write_frame(oc, pkt);
     }
     av_packet_free(&pkt);
+    int coded = 0;
+    if (wide) {   /* two pictures of the wide size, in place of the encoder's */
+        pkt = av_packet_alloc();
+        for (int i = 0; i < 2; i++) {
+            av_new_packet(pkt, 20000 * 16 * 3 / 2);
+            memset(pkt->data, 0x80, (size_t)pkt->size);
+            pkt->stream_index = vs->index;
+            pkt->pts = pkt->dts = i * 33;
+            av_interleaved_write_frame(oc, pkt);
+        }
+        av_packet_free(&pkt);
+    } else
     encode_frames(v, [&](AVPacket* p) {
         av_packet_rescale_ts(p, v->time_base, vs->time_base);
+        const int n = coded++;
+        if (far && n >= kFrames / 2) {
+            const int64_t late = av_rescale_q(1000000, AVRational{ 1, 1 }, vs->time_base);
+            p->pts += late;
+            p->dts += late;
+        } else if (spike && n == kFrames / 2) {
+            p->pts += av_rescale_q(1000000, AVRational{ 1, 1 }, vs->time_base);   /* (the order stays: dts as it was) */
+        }
         p->stream_index = vs->index;
         av_interleaved_write_frame(oc, p);
     });
@@ -398,6 +436,23 @@ int main(int argc, char** argv)
         const std::string file = std::string(argv[2]) + "/sail_movie_test_file.mkv";
         if (!write_file_movie(file)) return 1;
         play(path, SAIL_MOVIE_RGBA, file);
+        remove(file.c_str());
+#else
+        printf("skipped: built without libavformat\n");
+        remove(path.c_str());
+        return 77;
+#endif
+    } else if (mode == "filefar" || mode == "filehuge" || mode == "filespike") {
+#ifdef SAIL_TEST_FILES
+        const std::string file = std::string(argv[2]) + "/sail_movie_test_" + mode + ".mkv";
+        if (!write_file_movie(file, mode == "filefar", mode == "filehuge", mode == "filespike")) return 1;
+        if (mode != "filehuge") {
+            play(path, SAIL_MOVIE_RGBA, file);
+        } else {
+            SailMovie* m = sail_movie_open_file(file.c_str(), path.c_str(), SAIL_MOVIE_RGBA);
+            CHECK(!m, "a movie 20000 pixels wide opened");
+            sail_movie_close(m);
+        }
         remove(file.c_str());
 #else
         printf("skipped: built without libavformat\n");
