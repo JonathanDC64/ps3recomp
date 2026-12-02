@@ -10,6 +10,9 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE   /* pthread_getattr_np, sched_setaffinity, CPU_AND */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE   /* pthread_main_thread_np: hidden when a POSIX level is asked for */
+#endif
 
 #include "plat.h"
 
