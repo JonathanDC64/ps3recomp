@@ -1112,6 +1112,8 @@ static void* audio_mix_thread_func(void* arg)
     /* Named for the CPU table of a problem report on Linux (ps3_diag_report)
      * and for a system monitor. */
     prctl(PR_SET_NAME, "cellAudio mix", 0, 0, 0);
+#elif defined(__APPLE__)
+    pthread_setname_np("cellAudio mix");
 #endif
 #if AUDIO_BACKEND_SDL
     /* Off Windows there is no MMCSS. At the default priority the mixer wakes

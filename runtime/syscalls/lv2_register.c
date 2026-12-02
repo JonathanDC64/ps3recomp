@@ -731,6 +731,11 @@ static void* spu_exec_thread_proc(void* arg)
     { const spu_group_t* g = spu_find_group(t->group_id);
       if (g && g->name[0])
           prctl(PR_SET_NAME, g->name, 0, 0, 0); }
+#elif defined(__APPLE__)
+    /* The same on macOS, where a thread can name only itself. */
+    { const spu_group_t* g = spu_find_group(t->group_id);
+      if (g && g->name[0])
+          pthread_setname_np(g->name); }
 #endif
     /* libsynth2's synth: the one thread of the group the SDK names "_synth2
      * Group" mixes every voice of the title's sound engine, which waits on it
