@@ -106,7 +106,10 @@ static void rc_vk_spv_options(gpu_device* d)
      * test depth for equality matching. RSX_SPV_NOCONTRACT=1 keeps it. */
     if (p12.driverID == VK_DRIVER_ID_MOLTENVK) {
         opts &= ~GPU_SC_SPV_NO_CONTRACT;
-        printf("[VK] MoltenVK: shaders without NoContraction (RSX_SPV_NOCONTRACT=1 keeps it)\n");
+        if (ps3_env_int("RSX_SPV_NOCONTRACT", -1) > 0)   /* the knob wins (gpu_sc_spv_options) */
+            printf("[VK] MoltenVK: shaders keep NoContraction (RSX_SPV_NOCONTRACT=1)\n");
+        else
+            printf("[VK] MoltenVK: shaders without NoContraction (RSX_SPV_NOCONTRACT=1 keeps it)\n");
     }
     if (!(d->caps.bits & GPU_CAP_ROBUST2)) opts |= GPU_SC_SPV_FETCH_CLAMP;
     gpu_sc_spv_set_options(opts);

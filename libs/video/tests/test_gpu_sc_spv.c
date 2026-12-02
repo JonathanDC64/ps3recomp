@@ -60,6 +60,7 @@
 #include <time.h>
 #endif
 
+#include "ps3emu/ps3_knob.h"        /* ps3_env_gen: a knob's next read sees a setenv */
 #include "rsxcore/rsxc_shader.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_shader.h"
@@ -1530,6 +1531,21 @@ int main(int argc, char** argv)
     CHECK(gpu_sc_spv_options() == GPU_SC_SPV_DEFAULT, "the default options");
     gpu_sc_spv_set_options(GPU_SC_SPV_ALL);
     CHECK(gpu_sc_spv_options() == GPU_SC_SPV_ALL, "set_options");
+    /* RSX_SPV_NOCONTRACT: unset (or negative) gives the options as the backend
+     * set them, 0 leaves NoContraction out, 1 keeps it where the backend left
+     * it out (MoltenVK). Bumping ps3_env_gen makes the knob read again. */
+    {
+        const unsigned nc = GPU_SC_SPV_NO_CONTRACT, all = GPU_SC_SPV_ALL;
+        set_env("RSX_SPV_NOCONTRACT", "0"); ps3_env_gen++;
+        CHECK(gpu_sc_spv_options() == (all & ~nc), "RSX_SPV_NOCONTRACT=0 leaves NoContraction out");
+        gpu_sc_spv_set_options(all & ~nc);
+        set_env("RSX_SPV_NOCONTRACT", "1"); ps3_env_gen++;
+        CHECK(gpu_sc_spv_options() == all, "RSX_SPV_NOCONTRACT=1 keeps NoContraction");
+        set_env("RSX_SPV_NOCONTRACT", "-1"); ps3_env_gen++;
+        CHECK(gpu_sc_spv_options() == (all & ~nc), "RSX_SPV_NOCONTRACT unset: the backend's options");
+        gpu_sc_spv_set_options(all);
+        CHECK(gpu_sc_spv_options() == all, "RSX_SPV_NOCONTRACT unset: the backend's options (all)");
+    }
     printf("spv: %s\n", gpu_spv_compiler());
     if (corpus) return run_corpus(corpus, tsv, threads);
 
