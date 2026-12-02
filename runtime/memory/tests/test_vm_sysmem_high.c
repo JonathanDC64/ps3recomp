@@ -46,8 +46,14 @@ int main(int argc, char** argv)
     assert(vm_sysmem_take(&low, &hi, 0x100000u, 0x100000u) == 0x40000000u);
     assert(vm_sysmem_take(&low, &hi, 0x10000u, 0x10000u) == 0x40100000u);
     assert(vm_sysmem_take(&low, &hi, 0x100000u, 0x100000u) == 0x40200000u);   /* aligned up */
-    assert(vm_sysmem_take(&low, &hi, 0, 0x10000u) == 0);   /* no size */
-    assert(vm_sysmem_take(&low, &hi, 0x10000u, 0x30000u) == 0);   /* not a power of two */
+    /* The answers the bump allocator always gave: no size is the next aligned address, and nothing is taken */
+    assert(vm_sysmem_take(&low, &hi, 0, 0x10000u) == 0x40300000u && low == 0x40300000u);
+    assert(vm_sysmem_take(&low, &hi, 0, 0x100000u) == 0x40300000u && low == 0x40300000u);
+    {   /* an alignment that is not a power of two is rounded to as VM_ALIGN_UP does (on copies: the rest goes on) */
+        uint32_t l2 = 0x40310000u, h2 = hi;
+        assert(vm_sysmem_take(&l2, &h2, 0x10000u, 0x30000u) == 0x40310000u && l2 == 0x40320000u);
+        assert(vm_sysmem_take(&l2, &h2, 0x10000u, 0) == 0);   /* no alignment: none (every caller passes one) */
+    }
     /* A block bigger than what the first range has left: the second range, or none */
     const uint32_t big = 0x0FD00000u + 0x10000u;   /* 253 MB + 64 KB: more than the 253 MB left */
     const uint32_t at = vm_sysmem_take(&low, &hi, big, 0x100000u);
@@ -59,6 +65,9 @@ int main(int argc, char** argv)
         assert(vm_sysmem_take(&low, &hi, 0x10000u, 0x10000u) == 0x40400000u);
     } else {
         assert(at == 0);
+        /* without a second range, one that doesn't fit still moves the bump to the aligned address, as it did */
+        uint32_t l3 = 0x40310000u, h3 = 0;
+        assert(vm_sysmem_take(&l3, &h3, big, 0x100000u) == 0 && l3 == (high ? 0x40310000u : 0x40400000u));
     }
     /* Fill the first range to its end: then blocks go high, then none */
     const uint32_t left = VM_SYSMEM_END - low;

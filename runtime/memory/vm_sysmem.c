@@ -44,12 +44,14 @@ uint32_t vm_sysmem_base(void)
 
 #define VM_SYSMEM_HIGH_MB_MAX ((VM_SYSMEM_HIGH_END - VM_SYSMEM_HIGH_BASE) >> 20)   /* 608 */
 
-static volatile uint32_t s_high_size;   /* 0 until the first call */
-static volatile int s_high_read;
+/* Read once, by the main thread before any other starts; later calls only read. The flag is set after the size
+ * (release) and read before it (acquire), so a thread that sees the flag sees the size on any CPU (ARM too). */
+static uint32_t s_high_size;   /* 0 until the first call */
+static int s_high_read;
 
 uint32_t vm_sysmem_high_size(void)
 {
-    if (s_high_read) return s_high_size;
+    if (__atomic_load_n(&s_high_read, __ATOMIC_ACQUIRE)) return __atomic_load_n(&s_high_size, __ATOMIC_RELAXED);
     uint32_t mb = 0;
     const char* e = getenv("PS3_SYSMEM_HIGH_MB");
     if (e && *e) {
@@ -65,9 +67,9 @@ uint32_t vm_sysmem_high_size(void)
         fprintf(stderr, "[vm] sys_memory window, second range: %u MB at 0x%08X (PS3_SYSMEM_HIGH_MB)\n", mb,
                 VM_SYSMEM_HIGH_BASE);
     /* (The first call is the main thread's, before any other thread: a later one only reads.) */
-    s_high_size = mb << 20;
-    s_high_read = 1;
-    return s_high_size;
+    __atomic_store_n(&s_high_size, mb << 20, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_high_read, 1, __ATOMIC_RELEASE);
+    return mb << 20;
 }
 
 int vm_in_sysmem(uint32_t addr)
@@ -78,7 +80,9 @@ int vm_in_sysmem(uint32_t addr)
 
 uint32_t vm_sysmem_take(uint32_t* low, uint32_t* high, uint32_t size, uint32_t align)
 {
-    if (!size || !align || (align & (align - 1))) return 0;
+    /* The answers the bump allocator gave before the second range: a block of no size is the next aligned
+     * address (nothing is taken), and an alignment is rounded to as VM_ALIGN_UP does, a power of two or not. */
+    if (!align) return 0;
     /* (64-bit sums: a size near 4 GB must not wrap past the end) */
     if (!*low) *low = vm_sysmem_base();
     uint64_t at = ((uint64_t)*low + align - 1) & ~(uint64_t)(align - 1);
@@ -87,7 +91,11 @@ uint32_t vm_sysmem_take(uint32_t* low, uint32_t* high, uint32_t size, uint32_t a
         return (uint32_t)at;
     }
     const uint32_t hsize = vm_sysmem_high_size();
-    if (!hsize) return 0;
+    if (!hsize) {
+        /* (As the bump allocator always did: a block that doesn't fit still moves it to the aligned address.) */
+        if (at <= 0xFFFFFFFFu) *low = (uint32_t)at;
+        return 0;
+    }
     if (!*high) *high = VM_SYSMEM_HIGH_BASE;
     at = ((uint64_t)*high + align - 1) & ~(uint64_t)(align - 1);
     if (at + size <= (uint64_t)VM_SYSMEM_HIGH_BASE + hsize) {

@@ -2093,8 +2093,12 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
                 if (s_fx.end != s_vf_off) {
                     /* Into the room its copy keeps (VF_GROW). The copy maps
                      * guest bytes to ring bytes one to one, so bytes another
-                     * descriptor grew the copy by are the same bytes again. */
-                    if ((u64)s_fx.end + add <= s_fx.re) {
+                     * descriptor grew the copy by are the same bytes again.
+                     * Only while the copy and its room lie in this frame's
+                     * chunk [s_vf_lo, s_vf_end), the one s_vf_wp writes;
+                     * otherwise a new descriptor copies the range. */
+                    if (s_fx.r0[j] - s_vf_lo < s_vf_cap && s_fx.end - s_vf_lo < s_vf_cap &&
+                        (u64)(s_fx.end - s_vf_lo) + add <= s_vf_cap && (u64)s_fx.end + add <= s_fx.re) {
                         const u32 gm = s_fx.g1[j];
                         vf_copy(s_vf_wp + (s_fx.end - s_vf_lo), gm, add);
                         s_fx.end += add; s_fx.g1[j] = g1;
