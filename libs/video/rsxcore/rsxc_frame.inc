@@ -174,6 +174,8 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
+            /* RSX_MBLUR: the draw its blur replaces (rsxc_mblur.inc), or ~0u. */
+            const u32 mb_at = mb_pick(draws, j->n, j->present);
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
              * for only while a pass or RSX_SCENE_LOG asks. */
             if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
@@ -205,8 +207,19 @@ static void rf_vp_pass(RfJob* const j)
                  * goes back: its root signature, which drops every root
                  * argument (vf_buf's is set again here, the rest per draw
                  * below), its topology, and the targets bound now. */
+                int rebind = 0, mb_done = 0;
                 if (aa_t >= 0 && d >= aa_before) {
-                    if (aa_run_rt(aa_t)) {
+                    rebind = aa_run_rt(aa_t);
+                    aa_t = -1;
+                }
+                /* RSX_MBLUR: its passes in place of the title's blur (when they
+                 * cannot run, the title's draw goes ahead as before) */
+                if (d == mb_at) {
+                    mb_done = mb_run(dr, j->par, j->mv_m, j->mv_far, mv_clr);
+                    rebind |= mb_done;
+                }
+                {
+                    if (rebind) {
                         gpu_cmd_set_layout(rc, s_d3d.vp_layout);
                         if (s_vf_cap) {   /* the chunk bound before */
                             gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
@@ -226,8 +239,8 @@ static void rf_vp_pass(RfJob* const j)
                               : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
                         gpu_cmd_pass_begin(rc, &ap);
                     }
-                    aa_t = -1;
                 }
+                if (mb_done) continue;
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
                  * into a region of the same target) finish here -- snapshot

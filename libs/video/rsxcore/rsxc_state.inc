@@ -231,6 +231,12 @@ static u32 s_draw_srv_sets = 2;
 #define POST_SRV_SMAA (VP_TEX_SRV_BASE + VP_TEX_SLOTS)
 #define POST_SRV_AA   (POST_SRV_SMAA + 12)
 #define SRV_HEAP_SIZE (POST_SRV_AA + 2)
+/* RSX_MBLUR's tables (rsxc_mblur.inc), three 4-wide ones a half, past the
+ * heap's end: the pool grows by them only when RSX_MBLUR_FP is set at the
+ * start (s_mb_slots), so without it the pool is made as before. */
+#define POST_SRV_MB   SRV_HEAP_SIZE
+#define MB_SRV_SLOTS  24
+static int s_mb_slots;
 /* RSX_MV_VIEW's velocity target, a slot per half, in the spare slots between
  * the offscreen targets' and the windows (21-31). Its table region is made
  * only when RSX_MV_VIEW is set at the start (s_mv_view_slots), so without it
