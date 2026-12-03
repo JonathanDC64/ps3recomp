@@ -34,8 +34,10 @@
  *
  * Where FSR cannot run (no DLLs, a version that is not there, Vulkan, Linux,
  * the context or a dispatch failing) RSX_AA=4 runs TAA instead (mode 3), with
- * one line saying why, once per reason. A context that cannot be made is not
- * tried again until T's size, the HDR flag or the infinite-far flag changes,
+ * one line saying why, once per reason. DLLs that were not there are looked
+ * for again after the next setenv (ps3_env_gen), so files fetched while the
+ * game runs are taken once the menu sets RSX_FFX_DIR. A context that cannot be
+ * made is not tried again until T's size, the HDR flag or the infinite-far flag changes,
  * and a failed dispatch stops FSR until T's size changes. The history is
  * FSR's own: it starts again (FSR's reset) when the last presented scene did
  * not run FSR, T's size or format changed, or RSX_MV has no far-point matrix
@@ -78,6 +80,7 @@
 
 static struct {
     int                  load;                /* 0 not tried, 1 loaded, -1 no files */
+    unsigned             lgen;                /* ps3_env_gen when the files were not there */
     PfnFfxCreateContext  create;
     PfnFfxDestroyContext destroy;
     PfnFfxQuery          query;
@@ -167,8 +170,10 @@ static void ffx_msg(uint32_t type, const wchar_t* m)
 /* The DLLs, once: 1 when the four calls are there. */
 static int ffx_load(void)
 {
+    if (s_ffx.load < 0 && s_ffx.lgen != ps3_env_gen) s_ffx.load = 0;   /* a setenv since: look again */
     if (s_ffx.load) return s_ffx.load > 0;
     s_ffx.load = -1;
+    s_ffx.lgen = ps3_env_gen;
     wchar_t dir[FFX_PATH_MAX];
     dir[0] = 0;
     const char* e = getenv("RSX_FFX_DIR");
