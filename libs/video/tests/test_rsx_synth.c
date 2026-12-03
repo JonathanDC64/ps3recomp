@@ -144,14 +144,14 @@ void cellGcm_replay_method(uint32_t mfull, uint32_t data);
  * -------------------------------------------------------------------------*/
 typedef struct { const char* scene; uint64_t pass1, pass2; } Golden;
 static const Golden k_golden[] = {
-    { "clears",    0x44b4fe1f61ca9ba1ull, 0x25fa36f3fd289a22ull },
-    { "draws",     0x345d817891f3bc22ull, 0x57c7e88d6fffc4d5ull },
-    { "states",    0x77ddc3bf5190112bull, 0x184ca93eee019e7dull },
-    { "textures",  0x4a8053e80baff949ull, 0x73252a36f94db97full },
-    { "offscreen", 0x6e3390cbabf6f0f8ull, 0xe07cb5fc1b82912eull },
-    { "zpass",     0x23f1c554045967eaull, 0xf6ab9774efee5dc0ull },
-    { "frames",    0x0d8a478b6b49d158ull, 0x5f6dc9322159a363ull },
-    { "mainmem",   0xfb8d93f81b95ee06ull, 0x357c7e9dc2e38e8eull },
+    { "clears",    0xc92143b7007d357eull, 0xad6027bcc378eb4dull },
+    { "draws",     0x5883d76194f3cbb1ull, 0x0bc987329e08484aull },
+    { "states",    0x8230898b8495f7faull, 0xb6b1c35804c7333cull },
+    { "textures",  0x0e754fc7981164feull, 0x386c9cf51ea66f26ull },
+    { "offscreen", 0x1f5ececd4cee63f3ull, 0x5447cf8510bf351dull },
+    { "zpass",     0x30743ec24fc04235ull, 0xd2a00752c3db5277ull },
+    { "frames",    0x5aca7006f04d5e31ull, 0xfd2dcdd106c816b2ull },
+    { "mainmem",   0x58230f228b18d773ull, 0x5ce7cddd89fd7bdfull },
 };
 
 /* ---------------------------------------------------------------------------
