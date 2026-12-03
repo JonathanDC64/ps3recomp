@@ -89,6 +89,8 @@ static int ao_wants_mv(void) { return knob_ao() > 0 && knob_ao_temporal() != 0; 
  * T's copy]. */
 static u32 ao_srv(u32 par) { return POST_SRV_AO + 12u * (par & 1u); }
 
+static int cs_slot(u32 i);   /* (rsxc_cs.inc) */
+
 static const char k_ao_no_point[] = "no draw samples the scene target after the scene";
 
 static struct {
@@ -606,7 +608,9 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
      * table, the AO target in the others: what is a shader resource then), so
      * no table holds a stale or empty descriptor */
     for (u32 i = 0; i < 12; i++)
-        if (i < 4u || i % 4u == 0)
+        if (cs_slot(i))
+            continue;   /* (contact shadows' this batch: rsxc_cs.inc) */
+        else if (i < 4u || i % 4u == 0)
             srv_write(at + i, s_zeta[sc->z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
         else
             srv_write(at + i, s_ao.ao_tex, GPU_FORMAT_R16G16_FLOAT, GPU_SWIZZLE_IDENTITY);

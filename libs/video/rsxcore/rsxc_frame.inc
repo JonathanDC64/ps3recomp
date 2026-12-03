@@ -200,14 +200,21 @@ static void rf_vp_pass(RfJob* const j)
                 s_ao.log_valid = 0;
                 s_ao.hist_ok = 0;
             }
-            if ((knob_scene_log() > 0 || knob_ao()) && j->present && j->n >= AA_MIN_SCENE) {
+            if (!knob_cs()) s_cs.log_valid = 0;
+            s_cs.go = 0;
+            if ((knob_scene_log() > 0 || knob_ao() || knob_cs()) && j->present && j->n >= AA_MIN_SCENE) {
                 int why = SC_RUN;
                 const int ok = scene_pick(draws, j->n, j->par, &scam, &why);
                 if (knob_scene_log() > 0) scene_log(&scam, ok, why, j->n);
+                if (ok && (knob_ao() || knob_cs())) ao_before = ao_point(draws, j->n, &scam);
                 if (knob_ao()) {
-                    if (ok) ao_before = ao_point(draws, j->n, &scam);
                     ao_log(draws, j->n, &scam, ao_before, !ok ? s_sc_why[why] : ao_before < 0 ? k_ao_no_point : NULL);
                     if (ao_before < 0) s_ao.hist_ok = 0;   /* (the next AO'd scene is not the last's) */
+                }
+                /* RSX_CS: contact shadows at the same point (rsxc_cs.inc) */
+                if (knob_cs()) {
+                    if (ao_before >= 0) cs_begin(draws, j->n, &scam, ao_before, j->par);
+                    else cs_log(!ok ? s_sc_why[why] : k_ao_no_point);
                 }
             }
             /* Read once for the loop (step C7): the device, the texture pool and
@@ -235,7 +242,10 @@ static void rf_vp_pass(RfJob* const j)
                  * below), its topology, and the targets bound now. */
                 int rebind = 0, mb_done = 0;
                 if (ao_before >= 0 && d >= (u32)ao_before) {   /* (before AA's: AA smooths its result) */
-                    rebind = ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
+                    const int ao_ran = knob_ao() &&
+                        ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
+                    rebind = ao_ran;
+                    if (cs_run(&scam, j->jit, ao_ran)) rebind = 1;
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
