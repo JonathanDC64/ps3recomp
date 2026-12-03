@@ -189,6 +189,9 @@ static struct {
     int cut;                         /* mv_pick: the camera cut since the last batch */
     u32 gap;                         /* batches with no scene since the last scene */
     float m[16]; int m_ok;           /* mv_pick: a far point's last place from this one's (mv_far) */
+    u32 bn;                          /* batches ended while RSX_MV was on (this batch is bn + 1) */
+    u32 sn;                          /* the number of the last batch that became a scene (0: none):
+                                      * the scene this batch's twins measure velocity from */
     double same_s, within_s, mag_s; u32 scenes, cuts, gaps;   /* RSX_MV_LOG */
 } s_mv_cm;
 
@@ -205,6 +208,7 @@ static void mv_cm_forget(void)   /* RSX_MV turned on or off: no scene before cou
     memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
     s_mv_cm.gap = 0;
     s_mv_cm.cut = s_mv_cm.m_ok = 0;   /* (no far-point matrix from before: RfJob's mv_far) */
+    s_mv_cm.sn = 0; s_mv_cm.bn++;     /* (no batch before follows on from this one) */
     mv_cm_reset();
 }
 
@@ -425,9 +429,11 @@ static void mv_batch_end(void)
     s_vcb_kept = s_vcb_mvprev = MV_NONE;
     if (!mv_on()) return;
     MvTable* b = &s_mv_tab[s_mv_cur];
+    const u32 me = ++s_mv_cm.bn;
     s_mv_cm.lok = s_mv_cm.have[s_mv_cur];   /* this batch's camera is the next one's last */
     if (s_mv_cm.lok) memcpy(s_mv_cm.lcam, s_mv_cm.cam[s_mv_cur], sizeof s_mv_cm.lcam);
     if (b->n >= MV_SCENE_MIN) {
+        s_mv_cm.sn = me;
         mv_cm_scene();
         qsort(b->d, b->n, sizeof *b->d, mv_cmp);
         s_mv_cur ^= 1u;

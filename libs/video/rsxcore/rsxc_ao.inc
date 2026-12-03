@@ -34,6 +34,13 @@
  *     frames' jitter). A history texel counts only at the view depth it
  *     should have there (RSX_AO_TOL, 0.08 of it, + 0.05): no history across
  *     edges, nor after a camera cut, a size change or a batch without AO.
+ *     mv_m is RSX_MV's: the camera of its batch's first candidate draw and
+ *     of the batch before. So the history is used only when that camera is
+ *     the scene's (scene_pick's c0-c3, byte for byte) this batch and at AO's
+ *     last run, and AO's last run was the batch before; velocity only when
+ *     the scene it was measured from (RfJob mv_sn) is AO's last run's.
+ *     Otherwise that frame starts the history again. RSX_AO_LOG counts how
+ *     often (a line every AO_ST_RUNS runs).
  *  3. Apply into T, RGB only, at T's size: a 4x4 depth-aware box over pass 1
  *     or 2 (it sees each of the 16 tile places once), then
  *     T.rgb * lerp(1, max(ao, RSX_AO_FLOOR), strength * fade * guard): fade
@@ -51,10 +58,16 @@
  * the looks), RSX_AO_LOG (1, the default: a line when the choice changes,
  * up to AO_LOG_MAX; 2: every batch; 0: none).
  *
+ * RSX_MV on (which AO's temporal pass turns on) draws a draw whose fragment
+ * program has no pipeline at all not at all, where without it the fallback
+ * draws it (rf_pso_retry has dropped the velocity half before that); a
+ * stderr line says so (up to 8).
+ *
  * The replay's (rf_vp_pass's thread), as aa_pick and scene_pick.
  */
 
 #define AO_LOG_MAX 60
+#define AO_ST_RUNS 600   /* RSX_AO_LOG: the history counts every this many runs (up to 20 lines at 1) */
 
 static int knob_ao(void)
 {
@@ -92,6 +105,9 @@ static struct {
     int          hist_cur;     /* hist[hist_cur] holds the last AO'd scene's */
     int          hist_ok;      /* ... and it is the last presented scene's */
     float        jprev[2];     /* that scene's jitter (T host pixels) */
+    u32          last_bn;      /* that scene's RSX_MV batch number (RfJob mv_bn) ... */
+    int          last_cam;     /* ... and whether RSX_MV's camera was the scene's there */
+    u32          st_run, st_hist, st_vel, st_nofar, st_cam, st_lcam, st_gap, st_velsc, st_lines;   /* RSX_AO_LOG's counts */
     u32          frame;        /* the noise's frame */
     u32          fp[AA_FP_MAX];
     int          fp_n;
@@ -514,20 +530,47 @@ static void ao_log(const D3D12DrawRecord* draws, u32 ndraws, const SceneCam* sc,
         printf("[AO] no pass: %s\n", no);
 }
 
+/* RSX_AO_LOG: how often the temporal pass followed the last frame (and why
+ * not), a line every AO_ST_RUNS runs with it. */
+static void ao_count(int follow, int vel_h, int mv_far, int cam, u32 mv_bn, int vel)
+{
+    s_ao.st_run++;
+    if (follow) { s_ao.st_hist++; if (vel_h) s_ao.st_vel++; else if (vel) s_ao.st_velsc++; }
+    else if (s_ao.hist_ok) {   /* (the first cause only) */
+        if (!mv_far) s_ao.st_nofar++;
+        else if (!cam) s_ao.st_cam++;
+        else if (!s_ao.last_cam) s_ao.st_lcam++;
+        else if (mv_bn != s_ao.last_bn + 1u) s_ao.st_gap++;
+    }
+    if (s_ao.st_run < AO_ST_RUNS) return;
+    const int lv = knob_ao_log();
+    if (lv >= 2 || (lv == 1 && s_ao.st_lines < 20)) {
+        s_ao.st_lines++;
+        printf("[AO] %u runs: history followed in %u (with velocity %u, velocity of another scene %u);"
+               " dropped: %u no far-point matrix, %u MV camera not the scene's, %u not at the last run,"
+               " %u not the batch after it\n", s_ao.st_run, s_ao.st_hist, s_ao.st_vel, s_ao.st_velsc,
+               s_ao.st_nofar, s_ao.st_cam, s_ao.st_lcam, s_ao.st_gap);
+    }
+    s_ao.st_run = s_ao.st_hist = s_ao.st_vel = s_ao.st_velsc = 0;
+    s_ao.st_nofar = s_ao.st_cam = s_ao.st_lcam = s_ao.st_gap = 0;
+}
+
 /* The passes on T (sc->t), before op `before`: par the batch's frame half;
  * jit its RSX_JITTER offset (T host pixels); mv_m and mv_far RfJob's
- * far-point matrix; vel 1 when the velocity target holds this batch's
- * velocity at T's size. Leaves T in RENDER_TARGET and its depth and the
+ * far-point matrix, mv_cam and mv_cam_ok the camera it is from, mv_bn and
+ * mv_sn the batch's and its velocity's scene's RSX_MV batch numbers; vel 1
+ * when the velocity target holds this batch's velocity at T's size. Leaves T in RENDER_TARGET and its depth and the
  * velocity target as they were; the caller binds the batch's state again.
  * 1 when it ran. */
-static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel)
+static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far,
+                  const float* mv_cam, int mv_cam_ok, u32 mv_bn, u32 mv_sn, int vel)
 {
     OffRT* r = &s_d3d.off_rt[sc->t];
     ao_knobs();
     const u32 sh = s_ao.half ? 1u : 0u;
     const u32 aw = (r->hw + sh) >> sh, ah = (r->hh + sh) >> sh;
     if (!GPU_VALID(r->tex) || r->hw != sc->w || r->hh != sc->h || sc->z < 0 || !GPU_VALID(s_zeta[sc->z].tex) ||
-        !ao_ready() || !ao_targets(aw, ah) || !GPU_VALID(off_rt_snapshot(sc->t))) {
+        s_zeta[sc->z].hw != r->hw || s_zeta[sc->z].hh != r->hh || !ao_ready() || !ao_targets(aw, ah) || !GPU_VALID(off_rt_snapshot(sc->t))) {
         s_ao.hist_ok = 0;
         return 0;
     }
@@ -537,6 +580,10 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
     const int tmp = s_ao.temporal;
     const int prev = s_ao.hist_cur, cur = prev ^ 1;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == r->hw && s_mvt.h == r->hh;
+    /* mv_m and the velocity are RSX_MV's: whether they are this scene's (the header) */
+    const int cam = mv_cam_ok && !memcmp(mv_cam, sc->c, sizeof sc->c);
+    const int follow = s_ao.hist_ok && mv_far && cam && s_ao.last_cam && mv_bn == s_ao.last_bn + 1u;
+    const int vel_h = follow && vel && mv_sn == s_ao.last_bn;
     const gpu_state vst = s_mvt.st;
     zeta_transition(sc->z, GPU_STATE_PIXEL_SHADER_RESOURCE);
     /* every slot written (one a pass does not read gets the depth in pass 1's
@@ -579,7 +626,7 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
     if (tmp) {
         u32 fl = 0;
         memset(k, 0, sizeof k);
-        if (s_ao.hist_ok && mv_far) {
+        if (follow) {
             /* (NDC x, NDC y, stored depth, 1) to the last frame's clip place:
              * mv_m x (m x mi'), then the last frame's jitter */
             double m[16], mvm[16], a[16], b[16];
@@ -589,8 +636,9 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
             const double px = 2.0 * s_ao.jprev[0] / r->hw, py = -2.0 * s_ao.jprev[1] / r->hh;
             for (int j = 0; j < 4; j++) { b[0 * 4 + j] += px * b[3 * 4 + j]; b[1 * 4 + j] += py * b[3 * 4 + j]; }
             for (int i = 0; i < 16; i++) k[i] = (float)b[i];
-            fl = 1u | (vel ? 2u : 0u);
+            fl = 1u | (vel_h ? 2u : 0u);
         }
+        ao_count(follow, vel_h, mv_far, cam, mv_bn, vel);
         k[18] = (float)(1u << sh); k[19] = (float)fl;
         k[20] = (float)r->hw; k[21] = (float)r->hh; k[22] = (float)aw; k[23] = (float)ah;
         k[24] = (s_ao.jprev[0] - jit[0]) / (float)r->hw; k[25] = (s_ao.jprev[1] - jit[1]) / (float)r->hh;
@@ -613,6 +661,8 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
     s_ao.hist_cur = tmp ? cur : prev;
     s_ao.hist_ok = tmp;
     s_ao.jprev[0] = jit[0]; s_ao.jprev[1] = jit[1];
+    s_ao.last_bn = mv_bn;
+    s_ao.last_cam = cam;
     s_ao.frame++;
     return 1;
 }

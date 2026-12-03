@@ -28,6 +28,9 @@ typedef struct RfJob {
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
     float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
     int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
+    float mv_cam[16];           /* RSX_MV: this batch's camera (its first candidate's c0-c3), the one mv_m is from ... */
+    int mv_cam_ok;              /* ... when it had a candidate */
+    u32 mv_bn, mv_sn;           /* RSX_MV: this batch's number, and the last scene's (its velocity's), s_mv_cm bn + 1, sn */
     float jit[2];               /* RSX_JITTER: the scene's offset this batch, T host pixels (0 0: none) */
 } RfJob;
 static RfJob s_rf_job;
@@ -218,7 +221,7 @@ static void rf_vp_pass(RfJob* const j)
                  * below), its topology, and the targets bound now. */
                 int rebind = 0;
                 if (ao_before >= 0 && d >= (u32)ao_before) {   /* (before AA's: AA smooths its result) */
-                    rebind = ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, mv_clr);
+                    rebind = ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
@@ -486,7 +489,14 @@ static void rf_vp_pass(RfJob* const j)
                         dpso = look;
                     }
                 }
-                if (cur_mv && !dpso.v) continue;   /* RSX_MV: the fallback has no velocity half */
+                if (cur_mv && !dpso.v) {   /* RSX_MV: the fallback has no velocity half */
+                    static int said = 0;
+                    if (said < 8 && ++said)
+                        fprintf(stderr, "[MV] draw %u skipped: its fragment program has no pipeline with or"
+                                        " without the velocity half (frame %llu)%c",
+                                d, (unsigned long long)s_d3d.frame_count, 10);
+                    continue;
+                }
                 gpu_cmd_set_pipeline(rc, dpso.v ? dpso : vpso);
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
@@ -2178,6 +2188,10 @@ rtt_dump_done:;
     j->ev = s_zq_ev;
     j->mv_far = s_mv_cm.m_ok;
     memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
+    j->mv_cam_ok = s_mv_cm.have[s_mv_cur];   /* (before this batch's mv_batch_end, in rf_after1) */
+    memcpy(j->mv_cam, s_mv_cm.cam[s_mv_cur], sizeof j->mv_cam);
+    j->mv_bn = s_mv_cm.bn + 1u;
+    j->mv_sn = s_mv_cm.sn;
     j->jit[0] = s_jit.px[0]; j->jit[1] = s_jit.px[1];
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */
