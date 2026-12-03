@@ -261,10 +261,13 @@ static int rc_be_pso_unrecord(const rc_be_pso_desc* rec, u32 nel, gpu_pipeline_d
     return 1;
 }
 
-/* No frames in flight by default (RSX_FRAMES_IN_FLIGHT, rsxc_sync.inc): the
- * GPU wait measured 0.2% of the render thread here (docs/67), and this route
- * has not been run with them. */
-static int rc_be_frames_in_flight(void) { return 0; }
+/* Frames in flight by default (RSX_FRAMES_IN_FLIGHT, rsxc_sync.inc), as on
+ * the Vulkan route: the GPU runs one batch while the next records. Without
+ * them each batch drained the GPU first, so recording and GPU time added up:
+ * on a slower GPU (an RX 560X laptop at 720p, 30 fps) about 11 ms of
+ * recording plus 22 ms of GPU work missed the 33.3 ms frame in heavy views,
+ * 28-29 fps. RSX_FRAMES_IN_FLIGHT=0 drains at each batch as before. */
+static int rc_be_frames_in_flight(void) { return 1; }
 
 #include "rsxc_core.inc"
 
