@@ -931,10 +931,18 @@ static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
     u32 mb = (u32)(step + 0.999);
     if (mb < 1) mb = 1;
     if (mb > 4) mb = 4;
-    char helper[1800];
+    /* A tap away from the centre compares the receiver's own depth at that spot, not the centre's: the depth's
+     * slope across the shadow map, from the screen derivatives (the receiver plane), clamped so a silhouette
+     * can't throw it far. Without it a sloped surface shaded itself under the wider kernel (measured: the
+     * gradient in lit areas rose with the radius, the look of acne). */
+    char helper[2400];
     const int hn = snprintf(helper, sizeof helper,
         "float rsx_pcf(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z)\n"
         "{\n"
+        "    const float3 rdx = ddx(float3(uv, z)), rdy = ddy(float3(uv, z));\n"
+        "    const float rdet = rdx.x * rdy.y - rdx.y * rdy.x;\n"
+        "    const float2 zb = abs(rdet) > 1e-20 ?\n"
+        "        float2(rdy.y * rdx.z - rdx.y * rdy.z, rdx.x * rdy.z - rdy.x * rdx.z) / rdet : (float2)0;\n"
         "    if (any(uv != saturate(uv))) return t.SampleCmpLevelZero(s, uv, z);\n"
         "    float w, h;\n"
         "    t.GetDimensions(w, h);\n"
@@ -947,7 +955,8 @@ static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
         "    [unroll] for (int i = 0; i < 9; i++)\n"
         "        [unroll] for (int j = 0; j < %u; j++) {\n"
         "            const float2 q = uv + k[i].xy * d + (float2(j %% %u, j / %u) + 0.5 - 0.5 * %u.0) * (d / %u.0);\n"
-        "            sum += k[i].z * t.SampleCmpLevelZero(s, clamp(q, lo, hi), z);\n"
+        "            const float2 qc = clamp(q, lo, hi);\n"
+        "            sum += k[i].z * t.SampleCmpLevelZero(s, qc, z + clamp(dot(qc - uv, zb), -0.01, 0.01));\n"
         "        }\n"
         "    return sum / %u.0;\n"
         "}\n", cells, cells - 1, cells, cells, step, taps, mb * mb, mb, mb, mb, mb, mb * mb);
