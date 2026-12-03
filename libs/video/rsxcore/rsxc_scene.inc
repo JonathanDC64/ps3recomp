@@ -85,9 +85,10 @@ typedef struct {
 static int knob_scene_log(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_SCENE_LOG", 0)); return v; }
 
 static int knob_jitter(void);
+static int taa_wants(void);   /* (rsxc_taa.inc: TAA needs the cameras) */
 
 /* Whether draws note their cameras: some pass or the log wants the scene. */
-static int sc_on(void) { return knob_scene_log() > 0 || knob_jitter() > 0; }
+static int sc_on(void) { return knob_scene_log() > 0 || knob_jitter() > 0 || taa_wants(); }
 
 /* vp_record_cb, for a new bank: its camera's place in this batch's list (+1),
  * or 0 when c0-c3 are plainly no perspective camera (row 3's xyz not a unit

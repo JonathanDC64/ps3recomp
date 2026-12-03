@@ -183,7 +183,9 @@ static void rf_vp_pass(RfJob* const j)
                 int why = SC_RUN;
                 taa = scene_pick(draws, j->n, j->par, &taa_sc, &why) && taa_sc.t == aa_t;
             }
-            if (!taa && j->present && j->n >= AA_MIN_SCENE) taa_forget();
+            int taa_hok = 0;
+            if (taa) taa_hok = taa_take();
+            else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
              * for only while a pass or RSX_SCENE_LOG asks. */
             if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
@@ -216,7 +218,7 @@ static void rf_vp_pass(RfJob* const j)
                  * argument (vf_buf's is set again here, the rest per draw
                  * below), its topology, and the targets bound now. */
                 if (aa_t >= 0 && d >= aa_before) {
-                    if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr)) || aa_run_rt(aa_t)) {
+                    if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) || aa_run_rt(aa_t)) {
                         gpu_cmd_set_layout(rc, s_d3d.vp_layout);
                         if (s_vf_cap) {   /* the chunk bound before */
                             gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));

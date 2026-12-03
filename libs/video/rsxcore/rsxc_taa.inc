@@ -51,7 +51,7 @@
 #define TAA_FMT     GPU_FORMAT_R16G16B16A16_FLOAT
 #define TAA_ST_RUNS 600u
 
-static int taa_wants(void) { return aa_mode() == 3; }
+static int taa_wants(void) { return aa_mode() == 3 && !knob_aa_at_present(); }
 
 static struct {
     gpu_layout   lay3, lay1;
@@ -101,25 +101,25 @@ static const char rsx_taa_src[] =
     "        }\n"
     "    const float vq = view_z(dq);\n"
     "    const uint fl = (uint)sz.z;\n"
-    "    if (!(fl & 1u)) return float4(-1.0, -1.0, 0.0, vq);\n"
+    "    if (!(fl & 1u)) return float4(4096.0, 0.0, 0.0, vq);\n"
     "    const float2 uv = (float2(p) + 0.5) / sz.xy;\n"
     "    const float4 c = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dq, 1.0);\n"
     "    const float4 l = float4(dot(b0, c), dot(b1, c), dot(b2, c), dot(b3, c));\n"
-    "    if (l.w <= 1e-6) return float4(-1.0, -1.0, 0.0, vq);\n"
+    "    if (l.w <= 1e-6) return float4(4096.0, 0.0, 0.0, vq);\n"
     "    float2 puv = float2(l.x / l.w * 0.5 + 0.5, 0.5 - l.y / l.w * 0.5);\n"
     "    if (fl & 2u) {\n"
     "        const float2 v = t1.Load(int3(q, 0)).xy;\n"
     "        if (v.x < 1000.0 && !any(isnan(v)) && !any(isinf(v))) puv = uv - v;\n"
     "    }\n"
     "    const float ez = dq >= 1.0 ? 60000.0 : min(l.w, 60000.0);\n"
-    "    return float4(puv, ez, vq);\n"
+    "    return float4(puv - uv, ez, vq);\n"
     "}\n"
     "float3 to_ycocg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }\n"
     "float3 to_rgb(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }\n"
     "float3 cur_at(int2 p)\n"   /* FP16 T: a reversible squeeze, so a bright spot does not outweigh its neighbours */
     "{\n"
     "    float3 c = t0.Load(int3(p, 0)).rgb;\n"
-    "    if (sz.w > 0.5) c = max(c, 0.0) / (1.0 + max(max(c.r, c.g), c.b));\n"
+    "    if (sz.w > 0.5) { c = any(isnan(c)) ? 0.0 : clamp(c, 0.0, 65000.0); c /= 1.0 + max(max(c.r, c.g), c.b); }\n"
     "    return to_ycocg(c);\n"
     "}\n"
     "float3 hist_cr(float2 uv)\n"   /* Catmull-Rom, the 5 bilinear taps form (corners left out) */
@@ -150,9 +150,11 @@ static const char rsx_taa_src[] =
     "    const int2 hi = int2(sz.xy) - 1;\n"
     "    const float4 mo = t1.Load(int3(p, 0));\n"
     "    const float3 cx = cur_at(p);\n"
-    "    if (mo.x < 0.0 || mo.y < 0.0 || mo.x > 1.0 || mo.y > 1.0) return float4(cx, mo.w);\n"
+    "    if (mo.x > 1000.0) return float4(cx, mo.w);\n"
+    "    const float2 hu = (float2(p) + 0.5) / sz.xy + mo.xy;\n"
+    "    if (hu.x < 0.0 || hu.y < 0.0 || hu.x > 1.0 || hu.y > 1.0) return float4(cx, mo.w);\n"
     /* the depth tag: the 2 x 2 history texels around, bilinear weights, those at the depth it had */
-    "    const float2 g = mo.xy * sz.xy - 0.5;\n"
+    "    const float2 g = hu * sz.xy - 0.5;\n"
     "    const float2 gf = floor(g);\n"
     "    const float2 f = g - gf;\n"
     "    float ws = 0.0;\n"
@@ -174,7 +176,7 @@ static const char rsx_taa_src[] =
     "    m1 /= 9.0;\n"
     "    const float3 sd = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));\n"
     "    const float3 lo = max(m1 - o0.w * sd, mn), hi3 = min(m1 + o0.w * sd, mx);\n"
-    "    float3 h = hist_cr(mo.xy);\n"
+    "    float3 h = hist_cr(hu);\n"
     /* clip toward the box's centre (not a clamp per channel: the colour keeps its hue) */
     "    const float3 ce = 0.5 * (hi3 + lo), ex = max(0.5 * (hi3 - lo), 1e-5);\n"
     "    const float3 dv = h - ce;\n"
@@ -317,7 +319,7 @@ static float taa_knob_f(const char* name, float def, float lo, float hi)
 {
     const char* e = getenv(name);
     if (!e || !*e) return def;
-    if (!strcmp(e, "off")) return lo - 1.0f;
+    if (!strcmp(e, "off") && lo == 0.0f) return -1.0f;   /* (RSX_TAA_SHARP=off) */
     const float v = (float)atof(e);
     return (v >= lo && v <= hi) ? v : def;
 }
@@ -325,6 +327,10 @@ static float taa_knob_f(const char* name, float def, float lo, float hi)
 /* The batch's scene picked, but TAA did not run on it: the next one starts
  * the history again. */
 static void taa_forget(void) { s_taa.hok = 0; }
+
+/* A batch that picked TAA takes the history's state; taa_run gives it back,
+ * so a pick whose split is never reached also starts the history again. */
+static int taa_take(void) { const int h = s_taa.hok; s_taa.hok = 0; return h; }
 
 static void taa_count(int follow, int vel, int mv_far)
 {
@@ -356,11 +362,12 @@ static void taa_mul4(const double* a, const double* b, double* o)
 
 /* The passes on T (sc->t, aa_pick's target), at the split: par the batch's
  * frame half; mv_m and mv_far RfJob's far-point matrix; vel 1 when the
- * velocity target was cleared and drawn this batch. Leaves T in
+ * velocity target was cleared and drawn this batch; hok taa_take's. Leaves T in
  * RENDER_TARGET, its depth and the velocity target as they were; the caller
  * binds the batch's state again. 1 when it ran (0: the caller runs FXAA). */
-static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, int vel)
+static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, int vel, int hok)
 {
+    s_taa.hok = hok;
     OffRT* r = &s_d3d.off_rt[sc->t];
     const int fp16 = r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT;
     if (!GPU_VALID(r->tex) || (r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && !fp16) || r->hw != sc->w || r->hh != sc->h ||
