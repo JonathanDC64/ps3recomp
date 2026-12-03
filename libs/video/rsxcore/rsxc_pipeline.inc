@@ -526,12 +526,13 @@ static void pso_builds_finish(void)
 static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                 gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
                                 u32 depth, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
-                                u32 hdrv, u32 fxv)
+                                u32 hdrv, u32 fxv, u32 mv)
 {
     s_psj_last = -1;
     s_fp_vs4 = 0;
     vp_pso_knobs_check();
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;
+    if (uvclamp || nrt != 1) mv = 0;   /* RSX_MV twins: one colour target, no clamp form */
     if (rtfmt == 0) rtfmt = GPU_FORMAT_R8G8B8A8_UNORM;
     extern uint8_t* vm_base;
     extern u32 cellGcmResolveOffset(u32);
@@ -578,6 +579,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.rtfmt = (u32)rtfmt; key.exp32 = exp32; key.ucode_hash = uhash;
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
     key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv; key.fxv = fxv;
+    key.mv = mv != 0;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
       if (hit) {
@@ -828,6 +830,17 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         if (said < 16 && ++said) printf("[D3D12] FX: fp 0x%X's variant, %d %s\n", fp_addr, k,
                                         k == 1 ? "sample changed" : "samples changed");
     }
+    if (key.mv) {   /* RSX_MV: the motion-vector twin (rsxc_mv.inc); none if either half fails */
+        const gpu_shader vm = mv_vs(vs_idx);
+        if (!GPU_VALID(vm) || !rsxc_fp_inject_mv(hlsl, sizeof hlsl)) {
+            static int said;
+            if (said < 4 && ++said)
+                printf("[D3D12] RSX_MV: fp 0x%X has no motion-vector form (%s)%c", fp_addr,
+                       GPU_VALID(vm) ? "its text" : "the vertex program's", 10);
+            return vp_fp_insert(&key);
+        }
+        vsb = vm;
+    }
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
     if (!GPU_VALID(pb)) {
         static int _e2=0; if (_e2 < 16 && ++_e2)
@@ -838,7 +851,12 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     gpu_pipeline_desc pd;
     vp_fp_desc(&pd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
                pb, gsb, blend, nrt, rtfmt, cmask, cull, depth);
-    if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
+    if (key.mv) {   /* RSX_MV: the velocity target after the colour one (blend off, mask with RG) */
+        pd.rt_format[pd.nrt] = GPU_FORMAT_R16G16_FLOAT;
+        pd.nrt++;
+    }
+    /* (Not the twins: the index and the manifest name today's pipelines.) */
+    if (!key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask,
                        GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv, fxv);
     s_fp_vs4 = (int)key.vs4;
@@ -847,7 +865,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * none). */
     gm_rec rec;
     memset(&rec, 0, sizeof rec);
-    if (s_gm_on && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+    if (s_gm_on && !key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
         const VPVSEntry* const ve = &s_d3d.vp_vs[vs_idx];
         rec.vs_key = key.vs4 ? ve->vs4_key : ve->vs_key;
         rec.ps_key = rsxc_shader_key(1, hlsl);

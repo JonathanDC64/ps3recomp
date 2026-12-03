@@ -95,6 +95,12 @@ int rsxc_fp_baked(void);
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap);
 const char* rsxc_uvclamp_gs_hlsl(size_t* len);
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch);
+/* RSX_MV (rsxc_mv.inc): a vertex text that also outputs the clip position
+ * from a second bank in b0, bank_f4 float4s on (MVCUR, MVPREV), and a
+ * single-target fragment text that writes the motion between them to
+ * target 1. 0 leaves the text as it was. */
+int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4);
+int rsxc_fp_inject_mv(char* hlsl, size_t cap);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);

@@ -156,6 +156,10 @@ typedef struct {
      * stays good. */
     gpu_pipeline pso;
     u32   pso_serial;
+    /* RSX_MV (rsxc_mv.inc): mv 1 when bank vcb_slot + 1 holds the vertex
+     * constants of this draw's match in the last scene (mv_prev, its kept
+     * bank there); mv_key its mesh (0: not a candidate), mv_first its first. */
+    u32   mv, mv_key, mv_first, mv_prev;
 } D3D12DrawRecord;
 
 /* Offscreen render target (render-to-texture). Persistent across frames --
@@ -221,6 +225,13 @@ static u32 s_draw_srv_sets = 2;
 #define POST_SRV_SMAA (VP_TEX_SRV_BASE + VP_TEX_SLOTS)
 #define POST_SRV_AA   (POST_SRV_SMAA + 12)
 #define SRV_HEAP_SIZE (POST_SRV_AA + 2)
+/* RSX_MV_VIEW's velocity target, a slot per half, in the spare slots between
+ * the offscreen targets' and the windows (21-31). Its table region is made
+ * only when RSX_MV_VIEW is set at the start (s_mv_view_slots), so without it
+ * the pool is made as before. */
+#define POST_SRV_MV   (RT_SRV_BASE + MAX_OFF_RTS)
+typedef char rc_mv_slots_fit[(POST_SRV_MV + 2 <= DRAW_SRV_BASE) ? 1 : -1];
+static int s_mv_view_slots;
 
 /* Counts render_frame calls. What one call's pre-pass leaves for its later
  * passes carries this stamp (D3D12DrawRecord.pso, the TEX_CSUM_THREADS sums),
@@ -284,6 +295,9 @@ typedef struct {
     u64 code64;             /* the pipeline index's fingerprint: FNV-1a 64 of the words up to END */
     u32 start;              /* the transform program start it was decompiled at */
     u64 vs_key, vs4_key;    /* step P3S: K of vs's and vs4's texts, for the neutral manifest (0: none) */
+    gpu_shader vsm;         /* RSX_MV: its motion-vector twin (mv_vs), made at its first twin draw */
+    u8* vsm_code;           /* RSX_MV: a copy of the program's bytes for that; freed once made */
+    u32 vsm_len;
 } VPVSEntry;
 /* The per-draw VS cache grows and never evicts. Draws record a slot index
  * (vs_idx) and PSO keys carry it, so a slot must keep meaning the same
@@ -320,6 +334,7 @@ typedef struct {
     u32 vs4;                /* step V5: built in the clamp's vertex-shader form (kind 4) */
     u32 hdrv;               /* HDR: a scene program's clamp limit (dr_hdrv), float bits, or 0 (PSO key) */
     u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
+    u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
     int pending;            /* psj: in this frame's batch, pso not built yet */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */

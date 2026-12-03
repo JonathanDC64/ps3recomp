@@ -190,7 +190,8 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->ucode_hash == k->ucode_hash && q->cmask == k->cmask &&
             q->cull == k->cull && q->depth == k->depth &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
-            q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv)
+            q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv &&
+            q->mv == k->mv)
             return q;
     }
     return NULL;
@@ -508,6 +509,33 @@ static gpu_shader uvc_vs4(int i)
     free(e->vs4_code);
     e->vs4_code = NULL;
     return e->vs4;
+}
+
+/* RSX_MV: VS cache slot i's program in its motion-vector form
+ * (rsxc_vs_inject_mv: b0 is the draw's bank and the next, its match's
+ * constants), made from the copy of its bytes at its first twin draw and
+ * never freed; none if it does not build, and the draw then has no twin. */
+static gpu_shader mv_vs(int i)
+{
+    if (i < 0 || i >= s_d3d.vp_vs_n) return (gpu_shader){0};
+    VPVSEntry* e = &s_d3d.vp_vs[i];
+    if (GPU_VALID(e->vsm) || !e->vsm_code) return e->vsm;
+    static char hlsl[262144];
+    rsxc_vs_program vp;
+    memset(&vp, 0, sizeof vp);
+    vp.code = e->vsm_code; vp.vlen = e->vsm_len; vp.vstart = e->start * 16u; vp.hash = e->hash;
+    if (rsxc_vs_text(&vp, e->fetch, hlsl, sizeof hlsl, NULL) > 0 &&
+        rsxc_vs_inject_mv(hlsl, sizeof hlsl, VP_CB_STRIDE / 16u))
+        e->vsm = sc_shader(GPU_SC_VS, hlsl, strlen(hlsl), "guest_vpmv", NULL, 0);
+    if (!GPU_VALID(e->vsm)) {
+        static int said;
+        if (said < 4 && ++said)
+            printf("[VP] RSX_MV: slot %d's motion-vector form did not build%s%s%c", i,
+                   t_sc_msg[0] ? ": " : "", t_sc_msg, 10);
+    }
+    free(e->vsm_code);
+    e->vsm_code = NULL;
+    return e->vsm;
 }
 
 /* Step V5: a kind-4 draw's corners (the table rsxc_vs_inject_uvclamp reads),

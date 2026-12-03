@@ -271,7 +271,7 @@ static inline void uvclamp_margin(const RcTexUnit* t, float s, float* m)
 
 /* Returns the vp_cb bank the draw binds (its vcb_slot): always in a chunk
  * that is there, so the draw loop binds it unchecked. `slot` is the draw. */
-static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
     late_note(slot, dr);
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -390,10 +390,19 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
       PS3_KNOB(reuse, ps3_env_int("VP_CB_REUSE", 1));
       PS3_KNOB(dbgk, (getenv("DBG_ZOOM") || getenv("VP_GUESSPROJ") || getenv("VP_FIXPROJ") ||
                       getenv("VP_MVP") || getenv("RSX_DBG_CB")) ? 1 : 0);
+      /* RSX_MV: a draw matched in the last scene (dr->mv_prev) binds a bank
+       * that has its match's constants in the next number (rsxc_mv.inc). */
+      const u32 want = dr ? dr->mv_prev : MV_NONE;
       if (reuse && !dbgk && s_vcb_last < MAX_DRAWS && s_vcb_st == st &&
           s_vcb_gen == st->vertex_constants_gen &&
-          s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2])
+          s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2] &&
+          (want == MV_NONE || want == s_vcb_mvprev)) {
+          if (want != MV_NONE) dr->mv = 1;
+          if (dr) mv_add(dr, st);
           return s_vcb_last;
+      }
+      /* Both of a twin bank's numbers in one chunk: not its last. */
+      if (want != MV_NONE && (s_vcb_n & VP_CB_CHUNK_MASK) == VP_CB_CHUNK_MASK) s_vcb_n++;
       /* A new bank takes the frame's next number; the first in a chunk makes
        * or marks it (rc_arena_fit). One that cannot be made binds the last
        * bank written (the number is tried again by the next draw). */
@@ -401,7 +410,10 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
           rc_arena_fit(&s_rc_vpcb, (u64)s_vcb_n * VP_CB_STRIDE, VP_CB_STRIDE) == ~0ull)
           return s_vcb_last < MAX_DRAWS ? s_vcb_last : 0;
       s_vcb_last = s_vcb_n++; s_vcb_st = st; s_vcb_gen = st->vertex_constants_gen;
-      s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2]; }
+      s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2];
+      s_vcb_kept = MV_NONE; s_vcb_mvprev = MV_NONE;
+      if (want != MV_NONE) { s_vcb_n++; s_vcb_mvprev = want; dr->mv = 1; s_mv_st.twin++; }
+      if (dr) mv_add(dr, st); }
     const u32 bank = s_vcb_last;
     char* dst = (char*)vpcb_ptr(bank, (u32)s_d3d.vp_parity);
     memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
@@ -506,6 +518,10 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
         vpx[2] = 1.0f; vpx[6] = 0.0f;
     }
+    /* RSX_MV: the twin's half, the last scene's constants (or its own), in
+     * the next number. */
+    if (dr && dr->mv)
+        mv_write_prev((float*)vpcb_ptr(bank + 1u, (u32)s_d3d.vp_parity), s_vcb_mvprev, st);
     return bank;
 }
 
