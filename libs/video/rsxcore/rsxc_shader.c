@@ -892,6 +892,107 @@ static const char k_fx_line[] =
     "    return rsx_fx_line(t, s, uv, d);\n"
     "}\n";
 
+/* The soft shadow edge variant (FXV_PCF; RSX_SHADOW_SOFT, dr_pcfv in
+ * rsxc_fp.inc): every depth-compare tap the decompiler wrote,
+ * "rsx_texN.SampleCmpLevelZero(rsx_sampN, ", becomes "rsx_pcf(rsx_texN,
+ * rsx_sampN, " (a shadow unit's sampler is declared on its own): nine
+ * compare taps on a 3x3 grid turned by atan(1/2), so the steps of an edge
+ * don't line up with the texel rows, weighted 1-2-1 a side.
+ * The grid's step is FXV_PCF_RADIUS tenths of a game texel, so the kernel
+ * covers the same piece of the world at every atlas size; at the game's size
+ * it is that many texels. Each of the nine reads its step as a box of compare
+ * taps (m a side, m the step in host texels rounded up, at most 4), so the
+ * taps meet at every atlas size. Each tap is clamped inside the atlas cell (of
+ * FXV_PCF_CELLS a side) the centre falls in, half a texel from its edge, so a
+ * cascade never reads its neighbour. A coordinate outside the texture keeps
+ * the one tap, so the sampler's own address mode answers as before. Text
+ * without such a tap is left as it was; so is text that would not fit. */
+static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
+{
+    static const char k_tap[] = ".SampleCmpLevelZero(rsx_samp";   /* rsx_sampN for a shadow unit */
+    if (!strstr(hlsl, k_tap)) return 0;
+    const u32 pct = FXV_PCF_PCT(fxv), cells = FXV_PCF_CELLS(fxv), rad = FXV_PCF_RADIUS(fxv);
+    if (pct < 25 || pct > 800 || cells < 1 || rad < 1) return 0;
+    /* the 3x3 grid turned by atan(1/2): (x, y) -> (x c - y s, x s + y c), weights 1-2-1 a side */
+    const double c = 0.894427191, sn = 0.447213595;
+    char taps[640];
+    int tn = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            const int wt = (2 - (x < 0 ? -x : x)) * (2 - (y < 0 ? -y : y));
+            tn += snprintf(taps + tn, sizeof taps - (size_t)tn, "%s float3(%.6f, %.6f, %.4f)",
+                           tn ? "," : "", x * c - y * sn, x * sn + y * c, wt / 16.0);
+        }
+    /* Each of the nine reads its whole step: an m x m box of compare taps at most one host texel apart, so the
+     * bilinear compares meet and the edge is one ramp, not nine copies of it with flat bands between (a step
+     * above a texel left gaps: measured, the edge's luma gradient rose instead of falling). m stops at 4 (144
+     * taps at a 4x atlas with the default step); integrated GPUs keep their atlas at 2x, so m <= 2 there. */
+    const double step = rad / 10.0 * pct / 100.0;   /* host texels */
+    u32 mb = (u32)(step + 0.999);
+    if (mb < 1) mb = 1;
+    if (mb > 4) mb = 4;
+    /* A tap away from the centre compares the receiver's own depth at that spot, not the centre's: the depth's
+     * slope across the shadow map, from the screen derivatives (the receiver plane), clamped so a silhouette
+     * can't throw it far. Without it a sloped surface shaded itself under the wider kernel (measured: the
+     * gradient in lit areas rose with the radius, the look of acne). */
+    char helper[2400];
+    const int hn = snprintf(helper, sizeof helper,
+        "float rsx_pcf(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z)\n"
+        "{\n"
+        "    const float3 rdx = ddx(float3(uv, z)), rdy = ddy(float3(uv, z));\n"
+        "    const float rdet = rdx.x * rdy.y - rdx.y * rdy.x;\n"
+        "    const float2 zb = abs(rdet) > 1e-20 ?\n"
+        "        float2(rdy.y * rdx.z - rdx.y * rdy.z, rdx.x * rdy.z - rdy.x * rdx.z) / rdet : (float2)0;\n"
+        "    if (any(uv != saturate(uv))) return t.SampleCmpLevelZero(s, uv, z);\n"
+        "    float w, h;\n"
+        "    t.GetDimensions(w, h);\n"
+        "    const float2 ts = 1.0 / float2(w, h);\n"
+        "    const float2 c0 = min(floor(uv * %u.0), %u.0) / %u.0;\n"
+        "    const float2 lo = c0 + ts * 0.5, hi = c0 + 1.0 / %u.0 - ts * 0.5;\n"
+        "    const float2 d = ts * %.6f;\n"
+        "    static const float3 k[9] = {%s };\n"
+        "    float sum = 0.0;\n"
+        "    [unroll] for (int i = 0; i < 9; i++)\n"
+        "        [unroll] for (int j = 0; j < %u; j++) {\n"
+        "            const float2 q = uv + k[i].xy * d + (float2(j %% %u, j / %u) + 0.5 - 0.5 * %u.0) * (d / %u.0);\n"
+        "            const float2 qc = clamp(q, lo, hi);\n"
+        "            sum += k[i].z * t.SampleCmpLevelZero(s, qc, z + clamp(dot(qc - uv, zb), -0.01, 0.01));\n"
+        "        }\n"
+        "    return sum / %u.0;\n"
+        "}\n", cells, cells - 1, cells, cells, step, taps, mb * mb, mb, mb, mb, mb, mb * mb);
+    if (hn <= 0 || hn >= (int)sizeof helper) return 0;
+    const char* m = strstr(hlsl, " main(");
+    if (!m) return 0;
+    const char* ls = m;
+    while (ls > hlsl && ls[-1] != '\n') ls--;
+    if (strstr(hlsl, k_tap) < m) return 0;   /* a tap before main: not the decompiler's shape */
+    char* buf = (char*)malloc(cap);
+    if (!buf) return 0;
+    FxOut o = { buf, 0, cap, 0 };
+    fx_put(&o, hlsl, (size_t)(ls - hlsl));
+    fx_puts(&o, helper);
+    const char* at = ls;
+    int k = 0;
+    for (const char* p = strstr(ls, k_tap); p; p = strstr(p + 1, k_tap)) {
+        const char* tex = p;   /* back over the texture's name, rsx_texN */
+        while (tex > at && (tex[-1] == '_' || (tex[-1] >= 'a' && tex[-1] <= 'z') || (tex[-1] >= '0' && tex[-1] <= '9')))
+            tex--;
+        if (p - tex < 8 || memcmp(tex, "rsx_tex", 7)) { o.bad = 1; break; }
+        fx_put(&o, at, (size_t)(tex - at));
+        fx_puts(&o, "rsx_pcf(");
+        fx_put(&o, tex, (size_t)(p - tex));
+        fx_puts(&o, ", ");
+        at = p + strlen(".SampleCmpLevelZero(");   /* the sampler and the rest as they were */
+        k++;
+    }
+    fx_puts(&o, at);
+    if (o.bad || o.n >= cap || !k) { free(buf); return 0; }
+    memcpy(hlsl, buf, o.n);
+    hlsl[o.n] = 0;
+    free(buf);
+    return k;
+}
+
 /* A fragment program's text in effects-quality variant fxv (dr_fxv), as
  * vp_get_fp_pso makes it; the pipeline index's build makes its rows' texts
  * with it too. A program that is not the shape the variant expects (BOX: one
@@ -900,6 +1001,7 @@ static const char k_fx_line[] =
  * samples it changed. */
 int rsxc_shader_fx(char* hlsl, u32 cap, u32 fxv)
 {
+    if (hlsl && cap && (fxv & FXV_PCF)) return fx_pcf(hlsl, cap, fxv);
     if (!hlsl || !cap || !(fxv & (FXV_BOX | FXV_LINE))) return 0;
     FxHit h[FX_HITS];
     const int nh = fx_find(hlsl, h);

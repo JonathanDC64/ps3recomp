@@ -1050,6 +1050,14 @@ static ZetaRT s_zeta[MAX_ZETA];
 /* The surface's DSV, as zeta_get made it (a view: step C5a; the view itself
  * for the frame's inline commands, step C7). */
 static gpu_view zeta_dsv(int slot) { return s_zeta[slot].dsv; }
+/* A depth surface's host size over its guest size, in percent (100 when
+ * unknown); dr_pcfv sizes its kernel by it. */
+static u32 zeta_scale_pct(int slot)
+{
+    if (slot < 0 || slot >= MAX_ZETA) return 100;
+    const ZetaRT* z = &s_zeta[slot];
+    return z->w && z->hw ? (u32)(((u64)z->hw * 100 + z->w / 2) / z->w) : 100;
+}
 
 /* The same surface as a read-only depth-stencil view: depth-tested and
  * sampled by one draw. The resource is then in ZETA_READ_STATE. */
