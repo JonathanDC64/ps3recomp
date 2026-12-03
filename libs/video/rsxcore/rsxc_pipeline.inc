@@ -583,7 +583,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
       if (hit) {
-          if (hit->pending) s_psj_last = (int)(hit - s_d3d.vp_fp);
+          if (hit->pending == 1) s_psj_last = (int)(hit - s_d3d.vp_fp);   /* (2: a twin built in the background, mvb_add) */
           s_fp_vs4 = (int)hit->vs4;
           return hit->pso;
       } }
@@ -878,6 +878,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
 
     /* In the draw pre-pass: built with the frame's other missing pipelines
      * (psj_finish), which has pb from here. */
+    if (key.mv && mvb_add(&pd, pb, &rec, &key)) return k_rc_no_pipe;
     if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);
