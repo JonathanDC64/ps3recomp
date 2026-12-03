@@ -179,9 +179,10 @@ static void rf_vp_pass(RfJob* const j)
              * this batch moved to T' (the draws after it keep it there). */
             int ui_t = -1, ui_done = -1;
             u32 ui_before = 0;
-            if (ui_on() && j->present && j->n >= AA_MIN_SCENE) {
+            if (ui_on() && j->present) {   /* (2D frames too: ui_pick_2d) */
                 ui_t = ui_pick(draws, j->n, aa_t, aa_before, &ui_before);
-                ui_log(ui_t, ui_before, j->n);
+                if (ui_t >= 0 || j->n >= AA_MIN_SCENE)   /* (not the one-op batches) */
+                    ui_log(ui_t, ui_before, j->n);
             }
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
              * for only while a pass or RSX_SCENE_LOG asks. */
@@ -248,7 +249,8 @@ static void rf_vp_pass(RfJob* const j)
                         vf_lo = 0; vf_in = s_vf_cap;
                         ui_done = ui_t;
                         cur_rt = -2;
-                    }
+                    } else if (s_d3d.off_rt[ui_t].ui_in)
+                        ui_done = ui_t;   /* already at T': a 2D frame after another */
                     ui_t = -1;
                 }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;

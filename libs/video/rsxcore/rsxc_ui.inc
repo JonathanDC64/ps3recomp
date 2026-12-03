@@ -25,8 +25,11 @@
  * RSX_UI_LOG=1 (default) prints a line when the split's target or the size
  * changes (or the split comes and goes), 2 every batch.
  *
- * Not done yet (docs/194 item 13): 2D frames (loading screens of T's kind,
- * the title) keep the render scale; the sprite-edge clamp and the mip bias
+ * A 2D frame (fewer depth-tested draws into T than a 3D frame: a loading
+ * screen of T's kind, the title) splits at op 0, so all of it draws at the
+ * UI's size; a run of them keeps T at T' with no split pass (ui_pick_2d).
+ *
+ * Not done yet (docs/194 item 13): the sprite-edge clamp and the mip bias
  * take the frame's scale, not the draw's target's; the Sharp filter's area /
  * bicubic for the split pass; RSX_UI_BEFORE_FP. */
 
@@ -151,13 +154,53 @@ static void ui_res_apply(void)
 /* Where this batch's split goes: T's slot and *before (the op it runs before),
  * or -1. aa_t / aa_before: the AA pass's, when it runs (the split comes at or
  * after it). */
+/* A 2D frame (a loading screen of T's kind, the title): T and its display
+ * copy as aa_pick finds them, but fewer depth-tested draws into T than a 3D
+ * frame. The whole batch draws T at the UI's size: the split is at op 0.
+ * Not when a draw binds T with other targets (MRT, whose sizes must match)
+ * or depth-tests into it (the shared depth buffer is not T's), and not when
+ * nothing but clears and the display copy draw (the one-op batches that
+ * copy the last T out again: T stays where it is). */
+static int ui_pick_2d(const D3D12DrawRecord* draws, u32 n, u32* before)
+{
+    int t = -1;
+    u32 dc = 0;
+    for (u32 d = n; d-- > 0; ) {
+        const D3D12DrawRecord* dr = &draws[d];
+        if (!dr->is_vp || dr->is_clear || dr->rt_off || !(dr->cmask & 7u)) continue;
+        u64 best = 0;
+        for (int u = 0; u < RSX_FP_UNITS; u++) {
+            const int s = dr->tex_rt[u];
+            if (s < 0) continue;
+            const u64 a = (u64)s_d3d.off_rt[s].w * s_d3d.off_rt[s].h;
+            if (a > best) { best = a; t = s; }
+        }
+        if (t >= 0) { dc = d; break; }
+    }
+    if (t < 0) return -1;
+    const OffRT* T = &s_d3d.off_rt[t];
+    int into = 0;
+    for (u32 d = 0; d < dc; d++) {
+        const D3D12DrawRecord* dr = &draws[d];
+        if (!dr->is_vp) continue;
+        const int it = dr->rt_off == T->off;
+        for (int m = 0; m < 3; m++) if (dr->rt_mrt[m] == T->off || (it && dr->rt_mrt[m])) return -1;
+        if (!it || dr->is_clear) continue;
+        if (dr->depth & 1u) return -1;
+        into = 1;
+    }
+    if (!into) return -1;
+    *before = 0;
+    return t;
+}
+
 static int ui_pick(const D3D12DrawRecord* draws, u32 ndraws, int aa_t, u32 aa_before, u32* before)
 {
     const u32 n = ndraws < MAX_DRAWS ? ndraws : MAX_DRAWS;
     int why = 0;
     u32 b = 0;
     const int t = aa_pick(draws, n, &b, &why);
-    if (t < 0) return -1;
+    if (t < 0) return why == AA_NO_SCENE ? ui_pick_2d(draws, n, before) : -1;
     const OffRT* T = &s_d3d.off_rt[t];
     if (aa_t == t && aa_before > b) b = aa_before;
     /* the display copy: the last draw into a display buffer that samples T */
