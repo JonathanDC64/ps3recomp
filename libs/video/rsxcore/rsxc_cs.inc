@@ -18,7 +18,9 @@
  * view) is no directional light: no contact shadows that batch.
  *
  * Passes (pixel shaders, a full-screen triangle each, at T's size):
- *  1. The atlas test into an R8 target: cleared to 0 (lit), then for each
+ *  1. The atlas test into an R8 target (RSX_CS_HALF=1: at half size, each
+ *     pixel for every second one on each axis; unset: half on an integrated
+ *     GPU, full otherwise): cleared to 0 (lit), then for each
  *     cell, far to near (the nearest cell holding a pixel wins): the pixel's
  *     place (from T's depth through the scene camera's inverse) through the
  *     cell's camera and viewport, a 3x3 compare against the atlas: the share
@@ -86,7 +88,7 @@ static struct {
     unsigned     kgen;
     int          kloaded;
     float        len, thick, strength, fade0, fade1, bias;
-    int          steps, view;
+    int          steps, view, half;
 } s_cs;
 
 static void cs_knobs(void)
@@ -101,6 +103,17 @@ static void cs_knobs(void)
     ao_envf2("RSX_CS_FADE", &s_cs.fade0, &s_cs.fade1, 12.0f, 30.0f);
     s_cs.steps    = ps3_env_int("RSX_CS_STEPS", 12);
     s_cs.view     = ps3_env_int("RSX_CS_VIEW", 0);
+    {   /* (as RSX_AO_HALF: unset, half on an integrated GPU) */
+        static int igpu = -1;
+        if (igpu < 0) {
+            gpu_adapter_info ai;
+            memset(&ai, 0, sizeof ai);
+            if (s_rc_dev) gpu_adapter(s_rc_dev, &ai);
+            igpu = ai.integrated ? 1 : 0;
+        }
+        const char* e = getenv("RSX_CS_HALF");
+        s_cs.half = e && *e ? atoi(e) != 0 : igpu == 1;
+    }
     if (s_cs.len < 0.01f) s_cs.len = 0.01f;
     if (s_cs.steps < 1) s_cs.steps = 1;
     if (s_cs.steps > 32) s_cs.steps = 32;
@@ -118,10 +131,12 @@ static int cs_slot(u32 i) { return s_cs.go && (i == 1u || i == 11u); }
  * of T (the jitter taken out) to the cell's (atlas x, atlas y, stored depth,
  * 1), host pixels, homogeneous; a4 the cell's rect (x0, y0, x1, y1, host
  * pixels); a5 the bias, the mode (0 clear, 1 test), T's size; a6.x +1 when
- * a larger stored depth is farther from the light, else -1.
+ * a larger stored depth is farther from the light, else -1; a6.y 1 at half
+ * size.
  * Pass 2's: a0-a3 the scene's inverse (as AO's pass 1: (NDC x, NDC y, stored
  * depth, 1) to a place, homogeneous, w = 1 / view depth); a4 the clip
- * transform of the direction toward the light (the jitter in); a5 that
+ * transform of the direction toward the light (the jitter in; z, unused
+ * there, is 1 when pass 1 is at half size); a5 that
  * direction, the march's length; a6 T's size, thickness, steps; a7 strength,
  * fade near, far, view. */
 static const char rsx_cs_src[] =
@@ -139,7 +154,7 @@ static const char rsx_cs_src[] =
     "float4 ps_sm(float4 fpos : SV_Position) : SV_Target\n"
     "{\n"
     "    if (a5.y < 0.5) return float4(0.0, 0.0, 0.0, 0.0);\n"
-    "    const int2 px = int2(fpos.xy);\n"
+    "    const int2 px = int2(fpos.xy) << (a6.y > 0.5 ? 1 : 0);\n"
     "    const float d = dep.Load(int3(px, 0));\n"
     "    if (d >= 1.0) discard;\n"
     "    const float2 uv = (float2(px) + 0.5) / a5.zw;\n"
@@ -212,7 +227,8 @@ static const char rsx_cs_src[] =
     "            if (dz > zb && dz < a6.z) { hit = 1.0 - 0.5 * (j + jit) / NS; break; }\n"
     "        }\n"
     "    }\n"
-    "    const float atl = tx3.Load(int3(px, 0)).x;\n"
+    "    const int sh = a4.z > 0.5 ? 1 : 0;\n"
+    "    const float atl = tx3.Load(int3(min(px >> sh, ((int2(a6.xy) + sh) >> sh) - 1), 0)).x;\n"
     "    if (view == 2) return float4(col.rgb * (1.0 - atl), col.a);\n"
     "    if (view == 3) return float4(col.rgb * (1.0 - hit * facing), col.a);\n"
     "    const float fade = 1.0 - saturate((vz - a7.y) / (a7.z - a7.y));\n"
@@ -379,7 +395,7 @@ static void cs_begin(const D3D12DrawRecord* draws, u32 ndraws, const SceneCam* s
     }
     if (s_cs.spread > 2.0f) { cs_log("the shadow cells disagree on the light"); return; }
     const OffRT* r = &s_d3d.off_rt[sc->t];
-    if (!cs_ready() || !cs_targets(r->hw, r->hh) || !GPU_VALID(s_zeta[s_cs.z].tex)) { cs_log("no passes or targets"); return; }
+    if (!cs_ready() || !cs_targets((r->hw + (u32)s_cs.half) >> s_cs.half, (r->hh + (u32)s_cs.half) >> s_cs.half) || !GPU_VALID(s_zeta[s_cs.z].tex)) { cs_log("no passes or targets"); return; }
     cs_log(NULL);
     s_cs.par = par;
     s_cs.go = 1;
@@ -419,7 +435,7 @@ static int cs_run(const SceneCam* sc, const float* jit, int ao)
     ao_state(c, s_cs.sm_tex, &s_cs.sm_st, GPU_STATE_RENDER_TARGET);
     memset(k, 0, sizeof k);
     k[22] = (float)r->hw; k[23] = (float)r->hh;
-    cs_draw(c, s_cs.sm_rtv, r->hw, r->hh, s_cs.sm, at + 0, k);
+    cs_draw(c, s_cs.sm_rtv, s_cs.sw, s_cs.sh, s_cs.sm, at + 0, k);
     const ZetaRT* A = &s_zeta[s_cs.z];
     const double sx = A->w ? (double)A->hw / A->w : 1.0, sy = A->h ? (double)A->hh / A->h : 1.0;
     for (int i = s_cs.ncell; i-- > 0; ) {
@@ -440,8 +456,8 @@ static int cs_run(const SceneCam* sc, const float* jit, int ao)
         k[16] = (float)(e->vx * sx); k[17] = (float)(e->vy * sy);
         k[18] = (float)((e->vx + e->vw) * sx); k[19] = (float)((e->vy + e->vh) * sy);
         k[20] = s_cs.bias; k[21] = 1.0f; k[22] = (float)r->hw; k[23] = (float)r->hh;
-        k[24] = e->zs < 0.0f ? -1.0f : 1.0f;
-        cs_draw(c, s_cs.sm_rtv, r->hw, r->hh, s_cs.sm, at + 0, k);
+        k[24] = e->zs < 0.0f ? -1.0f : 1.0f; k[25] = (float)s_cs.half;
+        cs_draw(c, s_cs.sm_rtv, s_cs.sw, s_cs.sh, s_cs.sm, at + 0, k);
     }
     ao_state(c, s_cs.sm_tex, &s_cs.sm_st, GPU_STATE_PIXEL_SHADER_RESOURCE);
     /* 2. the march and the apply */
@@ -452,7 +468,7 @@ static int cs_run(const SceneCam* sc, const float* jit, int ao)
         double cl[4];
         for (int rr = 0; rr < 4; rr++)
             cl[rr] = sc->m[rr * 4 + 0] * L[0] + sc->m[rr * 4 + 1] * L[1] + sc->m[rr * 4 + 2] * L[2];
-        k[16] = (float)(cl[0] + jx * cl[3]); k[17] = (float)(cl[1] + jy * cl[3]); k[18] = (float)cl[2]; k[19] = (float)cl[3];
+        k[16] = (float)(cl[0] + jx * cl[3]); k[17] = (float)(cl[1] + jy * cl[3]); k[18] = (float)s_cs.half; k[19] = (float)cl[3];
         k[20] = (float)L[0]; k[21] = (float)L[1]; k[22] = (float)L[2]; k[23] = s_cs.len;
     }
     k[24] = (float)r->hw; k[25] = (float)r->hh; k[26] = s_cs.thick; k[27] = (float)s_cs.steps;
