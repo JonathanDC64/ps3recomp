@@ -17,7 +17,8 @@
  *     inverse and on through RSX_MV's far-point matrix (RfJob mv_m: this
  *     batch's clip place to the last one's), so the ground, the walls and the
  *     sky follow the camera. It writes where that point was in the last frame
- *     (UV), the view depth it had then, and its view depth now (the tag);
+ *     (UV), the view depth it had then (the matrix's w is that over the view
+ *     depth now), and its view depth now (the tag);
  *  2. resolve (RGBA16F, two by turns: the history): the last frame's history
  *     read there with a Catmull-Rom filter (five bilinear taps), in YCoCg,
  *     clipped toward the mean of the pixel's 3 x 3 neighbourhood by its
@@ -111,7 +112,9 @@ static const char rsx_taa_src[] =
     "        const float2 v = t1.Load(int3(q, 0)).xy;\n"
     "        if (v.x < 1000.0 && !any(isnan(v)) && !any(isinf(v))) puv = uv - v;\n"
     "    }\n"
-    "    const float ez = dq >= 1.0 ? 60000.0 : min(l.w, 60000.0);\n"
+    /* c is NDC with w 1, so l.w is the point's clip w then over its clip w now:
+     * times the view depth now, the view depth it had then (as RSX_AO's) */
+    "    const float ez = dq >= 1.0 ? 60000.0 : min(l.w * vq, 60000.0);\n"
     "    return float4(puv - uv, ez, vq);\n"
     "}\n"
     "float3 to_ycocg(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }\n"
