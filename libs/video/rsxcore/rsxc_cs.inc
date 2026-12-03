@@ -29,13 +29,17 @@
  *     the shadow map already shadows. The place goes straight from (NDC,
  *     stored depth) to the atlas's pixels and depth: one matrix a cell.
  *  2. The march and the apply into T, RGB only: from the pixel toward the
- *     light, RSX_CS_STEPS steps (12) over RSX_CS_LENGTH units (0.4), each
+ *     light, RSX_CS_STEPS steps (12) over RSX_CS_LENGTH units (0.15), each
  *     step's depth against the scene's there: a hit is a surface in front of
  *     the step by more than a bias and less than RSX_CS_THICKNESS (0.3). The
- *     result darkens T by RSX_CS_STRENGTH (0.5) x the hit x (1 - pass 1's
+ *     result darkens T by RSX_CS_STRENGTH (0.3) x the hit x (1 - pass 1's
  *     share) x the view-depth fade (RSX_CS_FADE=near,far, 12,30) x how much
  *     the surface faces the light (normals from depth, as AO's). So where the
- *     shadow map already shadows, nothing more is darkened.
+ *     shadow map already shadows, nothing more is darkened. The length is a
+ *     contact's: a longer march reaches a character's legs from a hand's
+ *     breadth away and draws a second, darker shadow beside the shadow map's
+ *     (Boletaria 1-1 at 0.4: a blob under the feet). The strength makes it
+ *     about as dark as the game's own shadow at its edges (x0.75 there).
  *
  * The tables are RSX_AO's (ao_srv), in slots AO's passes never read: pass 1
  * reads the atlas at slot 1 (AO pass 1's table, which reads only slot 0),
@@ -100,9 +104,9 @@ static void cs_knobs(void)
     if (s_cs.kloaded && s_cs.kgen == ps3_env_gen) return;
     s_cs.kloaded = 1;
     s_cs.kgen = ps3_env_gen;
-    s_cs.len      = ao_envf("RSX_CS_LENGTH", 0.4f);
+    s_cs.len      = ao_envf("RSX_CS_LENGTH", 0.15f);
     s_cs.thick    = ao_envf("RSX_CS_THICKNESS", 0.3f);
-    s_cs.strength = ao_envf("RSX_CS_STRENGTH", 0.5f);
+    s_cs.strength = ao_envf("RSX_CS_STRENGTH", 0.3f);
     s_cs.bias     = ao_envf("RSX_CS_BIAS", 0.002f);
     ao_envf2("RSX_CS_FADE", &s_cs.fade0, &s_cs.fade1, 12.0f, 30.0f);
     s_cs.steps    = ps3_env_int("RSX_CS_STEPS", 12);
