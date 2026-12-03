@@ -1,0 +1,463 @@
+/* Motion vectors, part 1 (RSX_MV, off by default): which draw of the last
+ * scene each draw of this one is, and that draw's vertex constants.
+ *
+ * A draw is the same object as one in the last scene when it draws the same
+ * mesh: the same vertex program, fragment program, textures 0 and 1, vertex
+ * arrays (offset, stride, format), index array and targets. Not its first and
+ * count: a game can split one mesh's index list into draws differently from
+ * frame to frame. Of the last scene's draws of that mesh, the match is the one
+ * whose range [first, the next one's first) holds this draw's first; when
+ * several start there (copies of one mesh placed apart), the nearest
+ * placement, c8-c10's w. In Demon's Souls that matches 98.6% of a fight's
+ * scene draws and all of a cutscene's.
+ *
+ * The constants are kept on the CPU, from rsx_state, as the bank is written
+ * (the banks are write-combined upload memory, slow to read back). A matched
+ * draw's bank takes two numbers: its own constants, then its match's kept
+ * ones. The draw's vertex-program twin reads both through b0, so the root
+ * layout, and with it every pipeline's name, stays as it is.
+ *
+ * The last scene is the last batch with MV_SCENE_MIN or more candidate draws
+ * (depth-tested, unblended, writing colour). A batch that only copies the
+ * image to the screen keeps it. */
+
+#define MV_SCENE_MIN  16
+#define MV_NONE       0xFFFFFFFFu
+#define MV_SELF       0xFFFFFFFEu   /* no match: the next number holds the bank's own constants */
+#define MV_KEEP_F4    (RSX_MAX_VERTEX_CONSTANTS + 2)   /* constants, posscale, posoffset */
+#define MV_KEEP_BYTES (MV_KEEP_F4 * 16u)
+#define MV_KEEP_MAX   4096u                            /* banks kept a scene (34 MB at most) */
+
+typedef struct { u32 key, first, kept; float t[3]; } MvDraw;
+typedef struct {
+    MvDraw* d; u32 n, cap;   /* the candidate draws, sorted by (key, first) once it is the last scene */
+    float* k; u32 kn, kcap;  /* their banks' constants, MV_KEEP_F4 float4s each */
+} MvTable;
+static MvTable s_mv_tab[2];
+static u32 s_mv_cur;         /* the table being built; the other is the last scene's */
+static int s_mv_have;        /* the other table is a scene */
+static u32 s_vcb_kept = MV_NONE;    /* the kept copy of bank s_vcb_last's constants, this batch */
+static u32 s_vcb_mvprev = MV_NONE;  /* the last scene's kept bank in s_vcb_last + 1, or none */
+static struct { u64 cand, hit, tie, twin, kept; double t; u32 scenes; } s_mv_st;
+static int s_mv_no_target;   /* the velocity target could not be made (mvt_ready): no twins */
+
+static void mv_cm_forget(void);   /* (below) */
+
+static inline int mv_on(void)
+{
+    static int on = -1, was = 0;
+    PS3_KNOB(on, ps3_env_int("RSX_MV", 0) ? 1 : 0);
+    if (on != was) {   /* turned on or off live: nothing from before counts */
+        was = on;
+        s_mv_have = 0;
+        s_mv_tab[0].n = s_mv_tab[0].kn = s_mv_tab[1].n = s_mv_tab[1].kn = 0;
+        mv_cm_forget();
+    }
+    return on;
+}
+
+static inline u32 mv_mix(u32 h, u32 v) { h ^= v; return h * 16777619u; }
+
+/* A candidate: depth-tested, unblended, writing colour. Its key is never 0. */
+static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed)
+{
+    if (!(dr->depth & 1u) || dr->blend || !(dr->cmask & 7u)) return 0;
+    u32 h = 2166136261u;
+    h = mv_mix(h, prim);
+    h = mv_mix(h, (u32)indexed);
+    h = mv_mix(h, (u32)dr->vs_idx);
+    h = mv_mix(h, dr->fp_addr);
+    h = mv_mix(h, dr->tex[0].set ? dr->tex[0].raw : 0);
+    h = mv_mix(h, dr->tex[1].set ? dr->tex[1].raw : 0);
+    h = mv_mix(h, dr->rt_off);
+    h = mv_mix(h, dr->zeta);
+    if (indexed) { h = mv_mix(h, st->index_array_offset); h = mv_mix(h, st->index_array_dma); }
+    for (int a = 0; a < RSX_MAX_VERTEX_ATTRIBS; a++) {
+        const rsx_vertex_attrib* va = &st->vertex_attribs[a];
+        if (!va->enabled) continue;
+        h = mv_mix(h, (u32)a);
+        h = mv_mix(h, va->offset);
+        h = mv_mix(h, va->stride);
+        h = mv_mix(h, va->format);
+    }
+    return h ? h : 1u;
+}
+
+static inline int mv_less(u32 ka, u32 fa, u32 kb, u32 fb) { return ka < kb || (ka == kb && fa < fb); }
+static int mv_cmp(const void* a, const void* b)
+{
+    const MvDraw* x = (const MvDraw*)a; const MvDraw* y = (const MvDraw*)b;
+    return mv_less(x->key, x->first, y->key, y->first) ? -1
+         : mv_less(y->key, y->first, x->key, x->first) ? 1 : 0;
+}
+
+/* The last scene's match for a draw: its kept bank, or MV_NONE. */
+static u32 mv_find(u32 key, u32 first, const float t[3])
+{
+    const MvTable* p = &s_mv_tab[s_mv_cur ^ 1u];
+    u32 lo = 0, hi = p->n;   /* the first entry after (key, first) */
+    while (lo < hi) {
+        const u32 m = (lo + hi) / 2;
+        if (mv_less(key, first, p->d[m].key, p->d[m].first)) hi = m; else lo = m + 1;
+    }
+    if (!lo || p->d[lo - 1].key != key) return MV_NONE;
+    const u32 f = p->d[lo - 1].first;
+    u32 best = lo - 1, n = 0;
+    float bd = 3.0e38f;
+    for (u32 i = lo; i-- > 0 && p->d[i].key == key && p->d[i].first == f; n++) {
+        const float dx = p->d[i].t[0] - t[0], dy = p->d[i].t[1] - t[1], dz = p->d[i].t[2] - t[2];
+        const float d = dx * dx + dy * dy + dz * dz;
+        if (d < bd) { bd = d; best = i; }
+    }
+    if (n > 1) s_mv_st.tie++;
+    return p->d[best].kept;
+}
+
+/* Before the draw's bank: its key and its match (dr->mv_prev). */
+static void mv_note(D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 first, int indexed)
+{
+    dr->mv = 0; dr->mv_prev = MV_NONE; dr->mv_key = 0; dr->mv_first = first;
+    if (!st || !mv_on()) return;
+    const double t0 = perf_now();
+    dr->mv_key = mv_mesh_key(dr, st, prim, indexed);
+    if (dr->mv_key) {
+        s_mv_st.cand++;
+        if (s_mv_have) {
+            const float t[3] = { st->vertex_constants[8][3], st->vertex_constants[9][3],
+                                 st->vertex_constants[10][3] };
+            dr->mv_prev = mv_find(dr->mv_key, first, t);
+            if (dr->mv_prev != MV_NONE) s_mv_st.hit++;
+        }
+        /* Unmatched (new in view): a twin all the same, its last constants
+         * its own moved by the camera (mv_write_prev), so the scene's draws
+         * need not change pipelines between the two kinds. */
+        if (dr->mv_prev == MV_NONE) dr->mv_prev = MV_SELF;
+    }
+    s_mv_st.t += perf_now() - t0;
+}
+
+/* A bank's constants as vp_record_cb writes them (the debug rewrites aside):
+ * MV_KEEP_F4 float4s at k, written in order (k may be the upload heap). */
+static void mv_fill(float* k, const rsx_state* st)
+{
+    memcpy(k, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+    float x[8];   /* (the viewport epilogue's) */
+    x[0] = x[1] = x[3] = 1.0f;
+    x[4] = x[5] = x[7] = 0.0f;
+    if (st->viewport_scale[2] != 0.0f) { x[2] = st->viewport_scale[2]; x[6] = st->viewport_offset[2]; }
+    else                               { x[2] = 1.0f;                   x[6] = 0.0f; }
+    memcpy(k + RSX_MAX_VERTEX_CONSTANTS * 4, x, sizeof x);
+}
+
+/* A copy of the bank's constants in the table being built. MV_NONE when it
+ * is full. */
+static u32 mv_keep(const rsx_state* st)
+{
+    MvTable* b = &s_mv_tab[s_mv_cur];
+    if (b->kn >= b->kcap) {
+        if (b->kcap >= MV_KEEP_MAX) return MV_NONE;
+        const u32 nc = b->kcap ? b->kcap * 2u : 256u;
+        float* nk = (float*)realloc(b->k, (size_t)nc * MV_KEEP_BYTES);
+        if (!nk) return MV_NONE;
+        b->k = nk; b->kcap = nc;
+    }
+    mv_fill(b->k + (size_t)b->kn * MV_KEEP_F4 * 4u, st);
+    s_mv_st.kept++;
+    return b->kn++;
+}
+
+/* The scene's camera (step c). Every candidate of a Demon's Souls scene has
+ * the same c0-c3 (the camera's rotation and projection, a column each: clip =
+ * x*c0 + y*c1 + z*c2 + c3, so the w lanes of c0-c2 are the camera's forward;
+ * a 0.1 near plane and a far plane 3000 out, rsxc_scene.inc reads the lens;
+ * c8-c10 hold the object's place less the camera's),
+ * and its matches agree on one camera step,
+ * their kept c8-c10 w less their own (89-100% of them within 1 cm). So a draw
+ * with no match is drawn as if it stood still: its "last" constants are its
+ * own with the last scene's c0-c3 and its place moved by the step. */
+#define MV_STEP_N     1024u
+#define MV_CUT_COS    0.9063f   /* a camera cut: it turned more than 25 degrees in a scene ... */
+#define MV_CUT_STEP   2.0f      /* ... or moved more than 2 m */
+static struct {
+    float cam[2][16]; int have[2];   /* per table: its batch's c0-c3 (its first candidate's) */
+    float lcam[16]; int lok;         /* the last batch's c0-c3, when it had a candidate */
+    float step[3];                   /* the last scene's camera step: the median of its matches' */
+    float now[3]; int now_ok;        /* this batch's (mv_pick's) */
+    float d[3][MV_STEP_N]; u32 nd;   /* this batch's matches' steps */
+    u32 same, diff;                  /* its candidates with its c0-c3, and not */
+    int cut;                         /* mv_pick: the camera cut since the last batch */
+    u32 gap;                         /* batches with no scene since the last scene */
+    float m[16]; int m_ok;           /* mv_pick: a far point's last place from this one's (mv_far) */
+    double same_s, within_s, mag_s; u32 scenes, cuts, gaps;   /* RSX_MV_LOG */
+} s_mv_cm;
+
+static void mv_cm_reset(void)   /* the scene being built is dropped */
+{
+    s_mv_cm.have[s_mv_cur] = 0;
+    s_mv_cm.same = s_mv_cm.diff = s_mv_cm.nd = 0;
+    s_mv_cm.now_ok = 0;
+}
+
+static void mv_cm_forget(void)   /* RSX_MV turned on or off: no scene before counts */
+{
+    s_mv_cm.have[0] = s_mv_cm.have[1] = s_mv_cm.lok = 0;
+    memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
+    s_mv_cm.gap = 0;
+    s_mv_cm.cut = s_mv_cm.m_ok = 0;   /* (no far-point matrix from before: RfJob's mv_far) */
+    mv_cm_reset();
+}
+
+static void mv_cm_note(const D3D12DrawRecord* dr, const rsx_state* st)
+{
+    const float* c = &st->vertex_constants[0][0];
+    float* const cam = s_mv_cm.cam[s_mv_cur];
+    if (!s_mv_cm.have[s_mv_cur]) { memcpy(cam, c, 64); s_mv_cm.have[s_mv_cur] = 1; s_mv_cm.same++; }
+    else if (!memcmp(cam, c, 64)) s_mv_cm.same++;
+    else s_mv_cm.diff++;
+    if (dr->mv_prev == MV_SELF || dr->mv_prev == MV_NONE || s_mv_cm.nd >= MV_STEP_N) return;
+    const float* k = s_mv_tab[s_mv_cur ^ 1u].k + (size_t)dr->mv_prev * MV_KEEP_F4 * 4u;
+    for (int a = 0; a < 3; a++) s_mv_cm.d[a][s_mv_cm.nd] = k[(8 + a) * 4 + 3] - st->vertex_constants[8 + a][3];
+    s_mv_cm.nd++;
+}
+
+static int mv_fcmp(const void* a, const void* b)
+{
+    const float x = *(const float*)a, y = *(const float*)b;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* r = the inverse of the 4x4 a (rows), 0 when it has none. */
+static int mv_inv4(const float* a, double* r)
+{
+    double m[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 8; j++) m[i][j] = j < 4 ? (double)a[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+    for (int c = 0; c < 4; c++) {
+        int p = c;
+        for (int i = c + 1; i < 4; i++) if (fabs(m[i][c]) > fabs(m[p][c])) p = i;
+        if (fabs(m[p][c]) < 1e-12) return 0;
+        if (p != c) for (int j = 0; j < 8; j++) { const double t = m[c][j]; m[c][j] = m[p][j]; m[p][j] = t; }
+        const double iv = 1.0 / m[c][c];
+        for (int j = 0; j < 8; j++) m[c][j] *= iv;
+        for (int i = 0; i < 4; i++) {
+            if (i == c || m[i][c] == 0.0) continue;
+            const double f = m[i][c];
+            for (int j = 0; j < 8; j++) m[i][j] -= f * m[c][j];
+        }
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) r[i * 4 + j] = m[i][4 + j];
+    return 1;
+}
+
+/* mv_pick, before its twins: this batch's camera step, whether the camera cut
+ * since the last batch, and mv_far's matrix: the last batch's camera x (moved
+ * by the step) x the inverse of this one's, which takes a point on the far
+ * plane (so far out that the step barely moves it) to its last clip place.
+ * Any batch with a candidate has the camera, a scene or not (a vista can have
+ * fewer than MV_SCENE_MIN candidates: its pixels are all far). */
+static void mv_cm_pick(void)
+{
+    const u32 n = s_mv_cm.nd, cu = s_mv_cur;
+    s_mv_cm.now_ok = 0; s_mv_cm.cut = 0; s_mv_cm.m_ok = 0;
+    if (n) {
+        static float t[MV_STEP_N];
+        for (int a = 0; a < 3; a++) {
+            memcpy(t, s_mv_cm.d[a], n * sizeof *t);
+            qsort(t, n, sizeof *t, mv_fcmp);
+            s_mv_cm.now[a] = t[n / 2];
+        }
+        s_mv_cm.now_ok = 1;
+    }
+    if (!s_mv_cm.have[cu] || !s_mv_cm.lok) return;   /* no camera here, or none the batch before */
+    float c[16], l[16];   /* the matrices, rows (c0-c3 are their columns) */
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            c[i * 4 + j] = s_mv_cm.cam[cu][j * 4 + i];
+            l[i * 4 + j] = s_mv_cm.lcam[j * 4 + i];
+        }
+    /* clip w's row: the camera's forward */
+    const double fc = sqrt((double)c[12] * c[12] + (double)c[13] * c[13] + (double)c[14] * c[14]);
+    const double fl = sqrt((double)l[12] * l[12] + (double)l[13] * l[13] + (double)l[14] * l[14]);
+    const double co = (fc > 0.0 && fl > 0.0)
+                    ? ((double)c[12] * l[12] + (double)c[13] * l[13] + (double)c[14] * l[14]) / (fc * fl) : 1.0;
+    /* (matches with an older scene than the last batch measure more than a batch's step) */
+    const float* st = (s_mv_cm.now_ok && !s_mv_cm.gap) ? s_mv_cm.now : s_mv_cm.step;
+    const double sn = sqrt((double)st[0] * st[0] + (double)st[1] * st[1] + (double)st[2] * st[2]);
+    if (co < MV_CUT_COS || sn > MV_CUT_STEP) {
+        s_mv_cm.cut = 1; s_mv_cm.cuts++;
+        static int lg = -1, said = 0;
+        PS3_KNOB(lg, ps3_env_int("RSX_MV_LOG", 0));
+        if (lg > 0 && said < 32 && ++said)
+            fprintf(stderr, "[MV] camera cut: turned %.0f degrees, moved %.2f%c",
+                    acos(co < -1.0 ? -1.0 : co > 1.0 ? 1.0 : co) * 57.29578, sn, 10);
+        return;
+    }
+    double ci[16];
+    if (!mv_inv4(c, ci)) return;
+    double lt[16];   /* l x T(step): a point's last clip place from its place now */
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) lt[i * 4 + j] = l[i * 4 + j];
+        lt[i * 4 + 3] += (double)l[i * 4 + 0] * st[0] + (double)l[i * 4 + 1] * st[1] + (double)l[i * 4 + 2] * st[2];
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            double v = 0.0;
+            for (int k = 0; k < 4; k++) v += lt[i * 4 + k] * ci[k * 4 + j];
+            s_mv_cm.m[i * 4 + j] = (float)v;
+        }
+    s_mv_cm.m_ok = 1;
+}
+
+/* mv_batch_end, a scene: its step becomes the last scene's (and the log's). */
+static void mv_cm_scene(void)
+{
+    /* (not the cut's jump, nor several batches' step; with none measured, none, not an older scene's) */
+    if (s_mv_cm.cut || s_mv_cm.gap || !s_mv_cm.now_ok) memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
+    else memcpy(s_mv_cm.step, s_mv_cm.now, sizeof s_mv_cm.step);
+    if (s_mv_cm.gap) s_mv_cm.gaps++;
+    if (s_mv_cm.same + s_mv_cm.diff) {
+        s_mv_cm.scenes++;
+        s_mv_cm.same_s += (double)s_mv_cm.same / (double)(s_mv_cm.same + s_mv_cm.diff);
+        if (s_mv_cm.nd && s_mv_cm.now_ok) {
+            u32 w = 0;
+            for (u32 i = 0; i < s_mv_cm.nd; i++) {
+                float e = 0.0f;
+                for (int a = 0; a < 3; a++) { const float x = s_mv_cm.d[a][i] - s_mv_cm.now[a]; e += x * x; }
+                if (e < 0.01f * 0.01f) w++;
+            }
+            s_mv_cm.within_s += (double)w / (double)s_mv_cm.nd;
+            s_mv_cm.mag_s += sqrt((double)s_mv_cm.now[0] * s_mv_cm.now[0] + (double)s_mv_cm.now[1] * s_mv_cm.now[1] +
+                                  (double)s_mv_cm.now[2] * s_mv_cm.now[2]);
+        }
+    }
+    s_mv_cm.same = s_mv_cm.diff = s_mv_cm.nd = 0;
+}
+
+/* After the draw has its bank: a candidate goes in the table being built,
+ * with its bank's constants kept (once a bank). */
+static void mv_add(const D3D12DrawRecord* dr, const rsx_state* st)
+{
+    if (!dr->mv_key) return;
+    const double t0 = perf_now();
+    mv_cm_note(dr, st);
+    if (s_vcb_kept == MV_NONE) s_vcb_kept = mv_keep(st);
+    MvTable* b = &s_mv_tab[s_mv_cur];
+    if (s_vcb_kept != MV_NONE) {
+        if (b->n >= b->cap) {
+            const u32 nc = b->cap ? b->cap * 2u : 1024u;
+            MvDraw* nd = (MvDraw*)realloc(b->d, (size_t)nc * sizeof *nd);
+            if (nd) { b->d = nd; b->cap = nc; }
+        }
+        if (b->n < b->cap) {
+            MvDraw* m = &b->d[b->n++];
+            m->key = dr->mv_key; m->first = dr->mv_first; m->kept = s_vcb_kept;
+            m->t[0] = st->vertex_constants[8][3];
+            m->t[1] = st->vertex_constants[9][3];
+            m->t[2] = st->vertex_constants[10][3];
+        }
+    }
+    s_mv_st.t += perf_now() - t0;
+}
+
+/* vp_record_cb, a new twin bank's second number (at k, the upload heap): its
+ * match's kept constants, or its own (MV_SELF). */
+static void mv_write_prev(float* k, u32 prev, const rsx_state* st)
+{
+    if (prev != MV_SELF) {
+        memcpy(k, s_mv_tab[s_mv_cur ^ 1u].k + (size_t)prev * MV_KEEP_F4 * 4u, MV_KEEP_BYTES);
+        return;
+    }
+    float h[16];
+    mv_fill(k, st);
+    if (!s_mv_have || !s_mv_cm.have[s_mv_cur ^ 1u]) return;   /* no last scene: it shows no motion */
+    memcpy(h, s_mv_cm.cam[s_mv_cur ^ 1u], sizeof h);   /* (k is write-combined: written, never read) */
+    memcpy(k, h, sizeof h);
+    for (int a = 0; a < 3; a++) k[(8 + a) * 4 + 3] = st->vertex_constants[8 + a][3] + s_mv_cm.step[a];
+}
+
+/* The draw is drawn with its twin pipeline (dr->mv bit 1, mv_pick's). */
+static inline u32 dr_mvt(const D3D12DrawRecord* dr) { return (dr->mv >> 1) & 1u; }
+
+/* The draw pre-pass, before its pipelines: the target the scene goes to this
+ * batch, the one most twin-bank draws (dr->mv bit 0) are drawn into, with
+ * MV_SCENE_MIN or more. Its twin-bank draws that have it as their only
+ * colour target and write its red and green get their twin pipeline (bit 1).
+ * Returns its offset, or 0 (none: no twins, as in a camera cut). */
+static u32 mv_pick(D3D12DrawRecord* draws, u32 n)
+{
+    if (!mv_on()) return 0;
+    u32 off[8], cnt[8], k = 0, t = 0, best = 0;
+    for (u32 d = 0; d < n && d < MAX_DRAWS; d++) {
+        D3D12DrawRecord* dr = &draws[d];
+        dr->mv &= 1u;
+        if (!(dr->mv & 1u) || !dr->is_vp || dr->is_clear || !dr->rt_off) continue;
+        u32 i = 0;
+        while (i < k && off[i] != dr->rt_off) i++;
+        if (i == k) { if (k == 8) continue; off[k] = dr->rt_off; cnt[k++] = 0; }
+        if (++cnt[i] > best) { best = cnt[i]; t = off[i]; }
+    }
+    mv_cm_pick();
+    if (s_mv_cm.cut || s_mv_cm.gap) return 0;   /* a camera cut, or the last scene is older than the last batch */
+    if (s_mv_no_target) return 0;
+    if (best < MV_SCENE_MIN) return 0;
+    u32 why[6] = {0};   /* RSX_MV_LOG: the draws on t left out, by reason */
+    for (u32 d = 0; d < n && d < MAX_DRAWS; d++) {
+        D3D12DrawRecord* dr = &draws[d];
+        if (!(dr->mv & 1u) || !dr->is_vp || dr->is_clear || dr->rt_off != t) continue;
+        const int w = !dr->fp_addr ? 0 : dr_num_rts(dr) != 1 ? 1 : (dr->cmask & 3u) != 3u ? 2
+                    : dr->blend ? 3 : dr_uvclamp(dr) ? 4 : 5;
+        why[w]++;
+        if (w == 5) dr->mv |= 2u;
+    }
+    { static int lg = -1, said = 0;
+      PS3_KNOB(lg, ps3_env_int("RSX_MV_LOG", 0));
+      if (lg > 0 && said < 8 && ++said)
+          fprintf(stderr, "[MV] scene target 0x%08X: %u twin draws; left out: %u no fp, %u MRT,"
+                  " %u not writing RG, %u blended, %u clamped%c", t, why[5], why[0], why[1], why[2],
+                  why[3], why[4], 10); }
+    return t;
+}
+
+/* The end of a batch's records (rf_after1): a scene becomes the last scene. */
+static void mv_batch_end(void)
+{
+    s_vcb_kept = s_vcb_mvprev = MV_NONE;
+    if (!mv_on()) return;
+    MvTable* b = &s_mv_tab[s_mv_cur];
+    s_mv_cm.lok = s_mv_cm.have[s_mv_cur];   /* this batch's camera is the next one's last */
+    if (s_mv_cm.lok) memcpy(s_mv_cm.lcam, s_mv_cm.cam[s_mv_cur], sizeof s_mv_cm.lcam);
+    if (b->n >= MV_SCENE_MIN) {
+        mv_cm_scene();
+        qsort(b->d, b->n, sizeof *b->d, mv_cmp);
+        s_mv_cur ^= 1u;
+        s_mv_cm.have[s_mv_cur] = 0;
+        s_mv_cm.gap = 0;
+        s_mv_have = 1;
+        s_mv_st.scenes++;
+        /* RSX_MV_LOG=<n>: every n scenes, what matched and what it cost. */
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_MV_LOG", 0));
+        if (lg > 0 && s_mv_st.scenes >= (u32)lg) {
+            const double n = (double)s_mv_st.scenes;
+            fprintf(stderr, "[MV] %u scenes: %.0f candidate draws a scene, %.1f%% matched"
+                    " (%.1f%% of them by placement), %.0f twin banks and %.0f kept banks a scene,"
+                    " %.3f ms a scene%c",
+                    s_mv_st.scenes, (double)s_mv_st.cand / n,
+                    s_mv_st.cand ? 100.0 * (double)s_mv_st.hit / (double)s_mv_st.cand : 0.0,
+                    s_mv_st.hit ? 100.0 * (double)s_mv_st.tie / (double)s_mv_st.hit : 0.0,
+                    (double)s_mv_st.twin / n, (double)s_mv_st.kept / n, s_mv_st.t * 1000.0 / n, 10);
+            if (s_mv_cm.scenes)
+                fprintf(stderr, "[MV] camera: %.1f%% of a scene's candidates have its c0-c3, %.1f%% of its matches"
+                        " are within 1 cm of its step, a %.3f step a scene, %u camera cuts, %u scenes after batches with no scene%c",
+                        100.0 * s_mv_cm.same_s / s_mv_cm.scenes, 100.0 * s_mv_cm.within_s / s_mv_cm.scenes,
+                        s_mv_cm.mag_s / s_mv_cm.scenes, s_mv_cm.cuts, s_mv_cm.gaps, 10);
+            s_mv_cm.scenes = s_mv_cm.cuts = s_mv_cm.gaps = 0; s_mv_cm.same_s = s_mv_cm.within_s = s_mv_cm.mag_s = 0.0;
+            memset(&s_mv_st, 0, sizeof s_mv_st);
+        }
+    }
+    else {
+        mv_cm_reset();
+        if (s_mv_have && s_mv_cm.gap < 0xFFFFu) s_mv_cm.gap++;
+    }
+    s_mv_tab[s_mv_cur].n = s_mv_tab[s_mv_cur].kn = 0;
+}

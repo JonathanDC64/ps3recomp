@@ -26,6 +26,9 @@ typedef struct RfJob {
     const RcZqEv* ev;           /* the batch's ZPASS events, as zq_counted_in reads them */
     int zq_nev, zq_on_start;
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
+    float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
+    int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
+    float jit[2];               /* RSX_JITTER: the scene's offset this batch, T host pixels (0 0: none) */
 } RfJob;
 static RfJob s_rf_job;
 static int s_rf_at_flip;        /* render_frame is at a guest flip (d3d12_fifo_flip) */
@@ -144,6 +147,9 @@ static void rf_vp_pass(RfJob* const j)
             int cur_z = -1;                        /* zeta: -1 = shared buffer  */
             int cur_zro = 0;                       /* cur_z bound read-only     */
             int cur_nocol = 0;                     /* depth-only pass bound     */
+            int cur_mv = 0;                        /* RSX_MV: the velocity target bound after them */
+            int mv_clr = 0;                        /* ... and cleared, this batch */
+            u32 mv_sw = 0, mv_twins = 0;           /* RSX_MV_LOG */
             double _rec0 = perf_on() ? perf_now() : 0.0;
             int seen_small_vp = 0, captured = 0;
             /* DRAW_SKIP=a-b (live, diagnostic): leave out the frame's ops a..b
@@ -167,6 +173,14 @@ static void rf_vp_pass(RfJob* const j)
                 int why = AA_RUN;
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
+            }
+            /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
+             * for only while a pass or RSX_SCENE_LOG asks. */
+            if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
+                SceneCam sc;
+                int why = SC_RUN;
+                const int ok = scene_pick(draws, j->n, j->par, &sc, &why);
+                scene_log(&sc, ok, why, j->n);
             }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
@@ -206,6 +220,7 @@ static void rf_vp_pass(RfJob* const j)
                             ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
                             for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
                                 ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                            if (cur_mv) ap.rt[ap.nrt++] = s_mvt.rtv;
                         }
                         ap.ds = cur_z < 0 ? s_rc_depth_dsv
                               : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
@@ -259,9 +274,21 @@ static void rf_vp_pass(RfJob* const j)
                  * backbuffer, the 2048x2048 shadow atlas was clipped to the
                  * window and its cascade viewports fell back to full-target. */
                 const int nocol = dr->ctgt == 0;
-                if (want != cur_rt || wantm[0] != cur_m[0] ||
-                    wantm[1] != cur_m[1] || wantm[2] != cur_m[2] || wz != cur_z ||
-                    wro != cur_zro || nocol != cur_nocol) {
+                /* RSX_MV: a twin draw (rsxc_mv.inc's mv_pick) has the velocity
+                 * target after its own; a clear of the bound target keeps it, a
+                 * clear of another drops it (it is the scene target's size). A
+                 * twin with no velocity target is left out (its pipeline has
+                 * two; mvt_ready stops the twins after such a failure). */
+                int wmv = (want == cur_rt && !nocol) ? cur_mv : 0;
+                if (!dr->is_clear) {
+                    wmv = (dr->mv & 2u) && want >= 0 && !nocol &&
+                          mvt_ready(s_d3d.off_rt[want].hw, s_d3d.off_rt[want].hh);
+                    if ((dr->mv & 2u) && !wmv) continue;
+                    if (dr->mv & 2u) mv_twins++;
+                }
+                const int same_tgt = want == cur_rt && wantm[0] == cur_m[0] && wantm[1] == cur_m[1] &&
+                                     wantm[2] == cur_m[2] && wz == cur_z && wro == cur_zro && nocol == cur_nocol;
+                if (!same_tgt || wmv != cur_mv) {
                     gpu_pass tp;   /* the op's targets (views: step C5a) */
                     tp.ds = wz < 0 ? s_rc_depth_dsv : wro ? zeta_dsv_ro(wz) : zeta_dsv(wz);
                     if (wz >= 0) zeta_transition(wz, wro ? ZETA_READ_STATE
@@ -282,6 +309,11 @@ static void rf_vp_pass(RfJob* const j)
                         off_rt_transition(wantm[_m], GPU_STATE_RENDER_TARGET);
                         tp.rt[tp.nrt++] = s_d3d.off_rt[wantm[_m]].rtv;
                     }
+                    if (wmv) {
+                        mvt_state(rc, GPU_STATE_RENDER_TARGET);
+                        tp.rt[tp.nrt++] = s_mvt.rtv;
+                        mv_sw++;
+                    }
                     if (nocol) {
                         tp.nrt = 0;
                         vp.width  = wz >= 0 ? (float)s_zeta[wz].hw : (float)s_d3d.host_w;
@@ -296,13 +328,21 @@ static void rf_vp_pass(RfJob* const j)
                     gpu_cmd_set_viewport(rc, &vp);
                     gpu_cmd_set_scissor(rc, &sc);
                     /* The shared buffer stands in for "no guest depth surface",
-                     * so it starts each target fresh; a zeta keeps its content. */
-                    if (wz < 0)
+                     * so it starts each target fresh; a zeta keeps its content.
+                     * (Not when only the velocity target came or went: the
+                     * same target goes on.) */
+                    if (wz < 0 && !same_tgt)
                         gpu_cmd_clear_depth(rc, s_rc_depth_dsv, GPU_CLEAR_DEPTH | GPU_CLEAR_STENCIL, 1.0f, 0,
                                             NULL);
                     cur_z = wz;
                     cur_zro = wro;
                     cur_nocol = nocol;
+                    cur_mv = wmv;
+                    if (wmv && !mv_clr) {   /* MV_UNSET where no twin draws */
+                        gpu_cmd_clear_color(rc, s_mvt.rtv, k_mv_unset, NULL);
+                        mv_clr = 1;
+                        s_mvt.drawn = 1;
+                    }
                     /* RT_CLEARDBG=2: magenta-clear the surface the DRAWS bind,
                      * at the moment they bind it. The guest's own clears may go
                      * to a different surface entirely (they do here: clears to
@@ -390,6 +430,7 @@ static void rf_vp_pass(RfJob* const j)
                         sp.rt[sp.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
                         for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
                             sp.rt[sp.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                        if (cur_mv) sp.rt[sp.nrt++] = s_mvt.rtv;
                     }
                     sp.ds = cur_z < 0 ? s_rc_depth_dsv : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
                     gpu_cmd_pass_begin(rc, &sp);
@@ -414,7 +455,8 @@ static void rf_vp_pass(RfJob* const j)
                                                      : GPU_FORMAT_R8G8B8A8_UNORM,
                                           dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
                                           dr_cube_mask(dr), dr->d2c_mask,
-                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr));
+                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr),
+                                          dr_mvt(dr));
                         if (dpso.v && look.v != dpso.v) {
                             static int n = 0;
                             if (n < 8) {
@@ -427,6 +469,7 @@ static void rf_vp_pass(RfJob* const j)
                         dpso = look;
                     }
                 }
+                if (cur_mv && !dpso.v) continue;   /* RSX_MV: the fallback has no velocity half */
                 gpu_cmd_set_pipeline(rc, dpso.v ? dpso : vpso);
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
@@ -529,6 +572,7 @@ static void rf_vp_pass(RfJob* const j)
                       bp.rt[0] = (cur_rt >= 0) ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
                       for (int _m = 0; _m < 3; _m++)
                           if (cur_m[_m] >= 0) bp.rt[bp.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                      if (cur_mv) bp.rt[bp.nrt++] = s_mvt.rtv;
                       bp.ds = s_rc_depth_dsv;
                       gpu_cmd_pass_begin(rc, &bp);
                   } }
@@ -629,6 +673,10 @@ static void rf_vp_pass(RfJob* const j)
                 gpu_cmd_set_viewport(rc, &vp);
                 gpu_cmd_set_scissor(rc, &sc);
             }
+            /* RSX_MV_VIEW: the velocity target over the frame. */
+            if (j->present && (mv_clr || j->mv_far))   /* (no twins but the camera's matrix: all far) */
+                mv_view(rc, &disp_pass, j->par, j->mv_far ? j->mv_m : NULL, !mv_clr, s_d3d.host_w, s_d3d.host_h);
+            mv_pass_log(mv_sw, mv_twins);
         }
     }
 
@@ -776,6 +824,8 @@ static void rf_after1(RfJob* const j)
     s_d3d.vp_ib_offset = 0;
     s_vcb_last = ~0u;   /* the next frame's banks go to the other half */
     s_vcb_n = 0; s_fpcb_hi = 0;   /* numbered from 0 again, their chunks marked again */
+    sc_frame_next();
+    mv_batch_end();
     rc_arena_frame_end(&s_rc_vpcb);
     rc_arena_frame_end(&s_rc_fpcb);
     if (!GPU_VALID(s_rc_vp_ib) || s_vp_iwant > s_vp_icap) vp_ib_grow(s_vp_iwant);
@@ -1291,12 +1341,17 @@ static void rf_pso_retry(RfJob* const j)
         D3D12DrawRecord* const dr = &j->draws[d];
         if (!dr->is_vp || dr->is_clear || !dr->fp_addr) continue;
         if (dr->pso.v && dr->pso_serial == s_rf_serial) continue;
-        dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
-                                dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
-                                           : GPU_FORMAT_R8G8B8A8_UNORM,
-                                dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                dr_cube_mask(dr), dr->d2c_mask,
-                                s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr));
+        for (;;) {
+            dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                    dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                               : GPU_FORMAT_R8G8B8A8_UNORM,
+                                    dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                    dr_cube_mask(dr), dr->d2c_mask,
+                                    s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr),
+                                    dr_mvt(dr));
+            if (dr->pso.v || !(dr->mv & 2u)) break;
+            dr->mv &= 1u;   /* RSX_MV: no twin, so drawn as before */
+        }
         dr->pso_serial = s_rf_serial;
     }
 }
@@ -1741,6 +1796,8 @@ rtt_dump_done:;
               if (GPU_VALID(_t->tex) && !_t->cube) _t->tov_redo = 1;
           }
       } }
+    /* RSX_MV: which draws get their motion-vector twin (rsxc_mv.inc). */
+    mv_pick(draws, s_d3d.draw_count);
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &draws[_d];
         if (!dr->is_vp || dr->is_clear) continue;
@@ -2002,7 +2059,18 @@ rtt_dump_done:;
                                     dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
                                                : GPU_FORMAT_R8G8B8A8_UNORM,
                                     dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr));
+                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr),
+                                    dr_mvt(dr));
+            /* RSX_MV: a twin that cannot be made (and is not being built) is
+             * drawn as before. */
+            if ((dr->mv & 2u) && !dr->pso.v && s_psj_last < 0) {
+                dr->mv &= 1u;
+                dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                        dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                                   : GPU_FORMAT_R8G8B8A8_UNORM,
+                                        dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                        _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr), 0u);
+            }
             dr->pso_serial = s_rf_serial;
             /* Step V5: a clamp draw in the vertex-shader form gets its table
              * of corners; with no room it is drawn without the clamp. */
@@ -2012,7 +2080,7 @@ rtt_dump_done:;
                                              dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
                                                         : GPU_FORMAT_R8G8B8A8_UNORM,
                                              dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr), dr_fxv(dr));
+                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr), dr_fxv(dr), 0u);
             }
             if (s_psj_last >= 0) {   /* filled in by psj_finish */
                 s_psj_fix[s_psj_fix_n].draw = _d;
@@ -2025,6 +2093,19 @@ rtt_dump_done:;
     }
     s_psj_defer = 0;
     psj_finish();
+    /* RSX_MV: a twin whose pipeline failed on the build threads is drawn as
+     * before (its own looked up now, here). */
+    if (mv_on())
+        for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+            D3D12DrawRecord* dr = &draws[_d];
+            if (!(dr->mv & 2u) || dr->pso.v) continue;
+            dr->mv &= 1u;
+            dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                    dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                               : GPU_FORMAT_R8G8B8A8_UNORM,
+                                    dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                    dr_cube_mask(dr), dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr), 0u);
+        }
     drawprint_batch();
     RF_CP(4); rf_pp_snap(s_rf_pp, s_rf_ppn);
 
@@ -2060,6 +2141,9 @@ rtt_dump_done:;
      * atlas it sampled, are gone: step C8a. No capture draws through them.) */
 
 
+    /* RSX_JITTER: the scene's draws moved by this batch's offset (rsxc_jit.inc). */
+    jit_apply(draws, s_d3d.draw_count, s_rf_par);
+
     /* The hand-off: everything before this line runs on the FIFO thread. */
     RfJob* const j = &s_rf_job;
     j->fi = fi;
@@ -2075,6 +2159,9 @@ rtt_dump_done:;
     j->zq_nev = s_zq_nev;
     j->zq_on_start = s_zq_on_start;
     j->ev = s_zq_ev;
+    j->mv_far = s_mv_cm.m_ok;
+    memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
+    j->jit[0] = s_jit.px[0]; j->jit[1] = s_jit.px[1];
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */
         s_rf_inl++;

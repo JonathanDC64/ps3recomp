@@ -26,6 +26,9 @@ static int vp_vs_insert(u32 hash, gpu_shader vs, int uses_c03)
     s_d3d.vp_vs[slot].start    = 0;
     s_d3d.vp_vs[slot].vs_key   = 0;
     s_d3d.vp_vs[slot].vs4_key  = 0;
+    s_d3d.vp_vs[slot].vsm      = (gpu_shader){0};
+    s_d3d.vp_vs[slot].vsm_code = NULL;
+    s_d3d.vp_vs[slot].vsm_len  = 0;
     return GPU_VALID(vs) ? slot : -1;
 }
 
@@ -175,6 +178,12 @@ static int vp_get_vs_mode(const rsx_state* st, int fetch)
     if (s_uvc_vs && (s_d3d.vp_vs[slot].vs4_code = (u8*)malloc(vlen)) != NULL) {
         memcpy(s_d3d.vp_vs[slot].vs4_code, vuc, vlen);
         s_d3d.vp_vs[slot].vs4_len = vlen;
+    }
+    /* RSX_MV: the motion-vector twin likewise (mv_vs). Kept whether the
+     * knob is on or not, so turning it on in play finds every program's. */
+    if ((s_d3d.vp_vs[slot].vsm_code = (u8*)malloc(vlen)) != NULL) {
+        memcpy(s_d3d.vp_vs[slot].vsm_code, vuc, vlen);
+        s_d3d.vp_vs[slot].vsm_len = vlen;
     }
     { static int _n=0; if (_n < 6 && ++_n) printf("[VP] per-draw VS cached (hash=0x%08X, %d instrs, slot %d)\n", hash, ni, slot); }
     /* Build the base VP pipeline here if it does not exist yet. render_frame's

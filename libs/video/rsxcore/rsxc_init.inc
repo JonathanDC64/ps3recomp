@@ -286,6 +286,11 @@ static int init_d3d12(u32 width, u32 height)
             pd.region[0].first = DRAW_SRV_BASE; pd.region[0].tables = DRAW_SRV_SETS * MAX_DRAWS; pd.region[0].size = RSX_FP_UNITS;
             pd.region[1].first = POST_SRV_AA; pd.region[1].tables = 2; pd.region[1].size = 1;
             pd.region[2].first = POST_SRV_SMAA; pd.region[2].tables = 4; pd.region[2].size = 3;
+            if (ps3_env_int("RSX_MV_VIEW", 0)) {   /* RSX_MV_VIEW's two tables (rsxc_mvpass.inc) */
+                pd.region[3].first = POST_SRV_MV; pd.region[3].tables = 2; pd.region[3].size = 1;
+                pd.nregions = 4;
+                s_mv_view_slots = 1;
+            }
             s_rc_srv_pool = gpu_table_pool_create(s_rc_dev, &pd);
             if (!GPU_VALID(s_rc_srv_pool)) printf("[D3D12] SRV heap creation failed\n");
             else s_rc_srv_w = gpu_table_writer_get(s_rc_dev, s_rc_srv_pool);
@@ -413,15 +418,16 @@ static int init_d3d12(u32 width, u32 height)
 
         /* The per-draw constants, x2 parity, in chunks (rc_arena): vp_cb's
          * banks 1024 a chunk, vp_fpcb's draws (b1) 2048 a chunk, two chunks
-         * of each to start and more as frames need them, up to MAX_DRAWS.
+         * of each to start and more as frames need them, up to VP_CB_BANKS
+         * banks and MAX_DRAWS draws.
          * A failure here is silent and catastrophic: vp_record_cb returns early,
          * every draw loses its constants, and the whole scene transforms by
          * zeros -- indistinguishable from a broken vertex program. Say so. */
         bytes = (u64)VP_CB_STRIDE << VP_CB_CHUNK_SHIFT;   /* a parity half of a chunk */
-        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB to start, up to %llu MB (%d draws)%c",
+        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB to start, up to %llu MB (%u banks)%c",
                 (unsigned long long)(bytes * 2 * 2 >> 20),
-                (unsigned long long)((u64)VP_CB_STRIDE * MAX_DRAWS * 2 >> 20), MAX_DRAWS, 10);
-        if (!rc_arena_init(&s_rc_vpcb, "vp_cb", GPU_USE_CONSTANT, bytes, 2, MAX_DRAWS >> VP_CB_CHUNK_SHIFT))
+                (unsigned long long)((u64)VP_CB_STRIDE * VP_CB_BANKS * 2 >> 20), VP_CB_BANKS, 10);
+        if (!rc_arena_init(&s_rc_vpcb, "vp_cb", GPU_USE_CONSTANT, bytes, 2, VP_CB_BANKS >> VP_CB_CHUNK_SHIFT))
             fprintf(stderr, "[VPCB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
         rc_arena_init(&s_rc_fpcb, "vp_fpcb", GPU_USE_CONSTANT, (u64)VP_FPCB_STRIDE << VP_FPCB_CHUNK_SHIFT,
                       2, MAX_DRAWS >> VP_FPCB_CHUNK_SHIFT);

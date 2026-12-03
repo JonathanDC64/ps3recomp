@@ -581,6 +581,126 @@ static int vs_inject_uvclamp(char* hlsl, size_t cap, int fetch)
     return 1;
 }
 
+/* n bytes of s put in at `at` (in hlsl, cap bytes); NULL when they do not fit. */
+static char* txt_ins(char* hlsl, size_t cap, char* at, const char* s, size_t n)
+{
+    const size_t used = strlen(hlsl);
+    if (used + n + 1 > cap) return NULL;
+    memmove(at + n, at, used - (size_t)(at - hlsl) + 1);
+    memcpy(at, s, n);
+    return at + n;
+}
+
+/* RSX_MV (rsxc_mv.inc): a vertex text (rsxc_vs_text's, either form) that also
+ * gives where its vertex was in the last scene. Its b0 is two banks, bank_f4
+ * float4s apart: the draw's constants, then its match's, which the body runs
+ * on a second time first (the compiler keeps only what that position needs).
+ * The body has no return of its own; with flow control it is one loop.
+ * Out.mv0 and Out.mv1 are the two clip positions, after TEXCOORD9, so a
+ * pixel shader that reads fewer outputs still links. 0 leaves the text as
+ * it was. */
+static int vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4)
+{
+    static const char cbuf[] = "cbuffer VPConst : register(b0) {\n";
+    static const char cb_last[] = "    float4 vp_posoffset;\n";
+    static const char vso[] = "struct VSOutput {\n";
+    static const char vso_last[] = "    float4 t8:TEXCOORD8; float4 t9:TEXCOORD9;\n";
+    static const char entry[] = "VSOutput main(VSInput input) {\n";
+    static const char body0[] = "    float4 r[32]; float4 o[16];\n";
+    static const char body1[] = "    VSOutput Out;\n";
+    static const char ret[] = "    return Out;\n}\n";
+    static const char pre[] = "    float4 _mvp;\n    {\n";
+    static const char post[] = "    _mvp = o[0];\n    }\n";
+    static const char fin[] =
+        "    Out.mv0 = Out.pos;\n"
+        "    Out.mv1 = float4(_mvp.xyz * vp_pposscale.xyz + _mvp.w * vp_pposoffset.xyz, _mvp.w);\n";
+    static const char outs[] = "    float4 mv0:MVCUR; float4 mv1:MVPREV;\n";
+    if (bank_f4 < 514u) return 0;
+    char* c = strstr(hlsl, cbuf);
+    char* ce = c ? strstr(c, cb_last) : NULL;
+    char* v = strstr(hlsl, vso);
+    char* ve = v ? strstr(v, vso_last) : NULL;
+    char* m = strstr(hlsl, entry);
+    if (!ce || !ve || !m || strstr(m + 1, entry) || ce > m || ve > m) return 0;
+    char* b0 = strstr(m, body0);
+    char* b1 = b0 ? strstr(b0, body1) : NULL;
+    char* r = b1 ? strstr(b1, ret) : NULL;
+    if (!r || strstr(r + 1, ret)) return 0;
+    char cb[160];
+    const int cn = snprintf(cb, sizeof cb, "    float4 _mvpad[%u];\n    float4 vp_p[512];\n"
+                            "    float4 vp_pposscale;\n    float4 vp_pposoffset;\n", bank_f4 - 514u);
+    if (cn <= 0 || (size_t)cn >= sizeof cb) return 0;
+    const size_t seg = (size_t)(b1 - b0);
+    const size_t grow = sizeof pre - 1 + seg + sizeof post - 1;
+    if (strlen(hlsl) + grow + (sizeof fin - 1) + (size_t)cn + (sizeof outs - 1) + 1 > cap) return 0;
+    /* From the end back, so the places found stay where they are. */
+    txt_ins(hlsl, cap, r, fin, sizeof fin - 1);
+    memmove(b0 + grow, b0, strlen(b0) + 1);   /* the body once more, in front, on vp_p */
+    memcpy(b0, pre, sizeof pre - 1);
+    char* cp = b0 + sizeof pre - 1;
+    memcpy(cp, b0 + grow, seg);
+    memcpy(cp + seg, post, sizeof post - 1);
+    for (char* p = cp; (p = strstr(p, "vp_c[")) != NULL && p < cp + seg; p += 5) p[3] = 'p';
+    char* first = ce < ve ? ce : ve;
+    char* second = ce < ve ? ve : ce;
+    if (second == ce) txt_ins(hlsl, cap, ce + sizeof cb_last - 1, cb, (size_t)cn);
+    else              txt_ins(hlsl, cap, ve + sizeof vso_last - 1, outs, sizeof outs - 1);
+    if (first == ce)  txt_ins(hlsl, cap, ce + sizeof cb_last - 1, cb, (size_t)cn);
+    else              txt_ins(hlsl, cap, ve + sizeof vso_last - 1, outs, sizeof outs - 1);
+    return 1;
+}
+
+/* RSX_MV: a fragment text's motion-vector form. Its main becomes _mvmain; a
+ * new main writes that colour (target 0's, of a text with several) to target
+ * 0 and the pixel's motion to target 1: where it is now less where it was in
+ * the last scene, as fractions of the target, y down. (Its draw binds one
+ * target: a text's other targets went nowhere.) PSInput takes TEXCOORD8/9
+ * when it lacks them, then the vertex twin's MVCUR and MVPREV, so the two
+ * signatures match. Apply it last. 0 leaves the text as it was. */
+static int fp_inject_mv(char* hlsl, size_t cap)
+{
+    static const char psi[] = "struct PSInput {\n";
+    static const char tc89[] = "    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n";
+    static const char ins[] = "    float4 mv0:MVCUR; float4 mv1:MVPREV;\n";
+    static const char* const main0[2] = { "float4 main(PSInput input) : SV_TARGET {\n",
+                                          "PSOutput main(PSInput input) {\n" };
+    static const char* const main1[2] = { "float4 _mvmain(PSInput input) {\n",
+                                          "PSOutput _mvmain(PSInput input) {\n" };
+    static const char tail0[] =
+        "struct MVOutput { float4 t0 : SV_TARGET0; float4 mv : SV_TARGET1; };\n"
+        "MVOutput main(PSInput input) {\n"
+        "    MVOutput _r;\n";
+    static const char* const tail1[2] = { "    _r.t0 = _mvmain(input);\n",
+                                          "    _r.t0 = _mvmain(input).t0;\n" };
+    static const char tail2[] =
+        "    const float2 _v = (input.mv0.xy / input.mv0.w - input.mv1.xy / input.mv1.w) * float2(0.5, -0.5);\n"
+        "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
+        "    return _r;\n"
+        "}\n";
+    char* p = strstr(hlsl, psi);
+    char* pe = p ? strstr(p, "};\n") : NULL;
+    if (!pe || strstr(hlsl, "MVCUR")) return 0;
+    int f = 0;
+    char* m = strstr(hlsl, main0[0]);
+    if (!m) { f = 1; m = strstr(hlsl, main0[1]); }
+    const size_t l0 = strlen(main0[f]), l1 = strlen(main1[f]);
+    if (!m || m < pe || strstr(m + 1, main0[f])) return 0;
+    const char* q = strstr(p, "TEXCOORD8");
+    const int has89 = q && q < pe;
+    const size_t grow = (has89 ? 0 : sizeof tc89 - 1) + sizeof ins - 1 + (l1 > l0 ? l1 - l0 : 0) +
+                        sizeof tail0 - 1 + strlen(tail1[f]) + sizeof tail2 - 1;
+    if (strlen(hlsl) + grow + 1 > cap) return 0;
+    /* main first (after PSInput; the new name is no longer), then PSInput's end. */
+    memmove(m + l1, m + l0, strlen(m + l0) + 1);
+    memcpy(m, main1[f], l1);
+    strcat(hlsl, tail0);
+    strcat(hlsl, tail1[f]);
+    strcat(hlsl, tail2);
+    if (!has89) pe = txt_ins(hlsl, cap, pe, tc89, sizeof tc89 - 1);
+    txt_ins(hlsl, cap, pe, ins, sizeof ins - 1);
+    return 1;
+}
+
 /* The HDR variant of a draw (PSO key): a named scene program drawing into T
  * (its clamp limit's float bits), or a draw into an unpromoted target that
  * samples a promoted one (HDRV_SAT and the units). */
@@ -1069,6 +1189,8 @@ int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch) { return vs_inject_uvclamp(hlsl, cap, fetch); }
+int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4) { return vs_inject_mv(hlsl, cap, bank_f4); }
+int rsxc_fp_inject_mv(char* hlsl, size_t cap) { return fp_inject_mv(hlsl, cap); }
 const char* rsxc_uvclamp_gs_hlsl(size_t* len) { return uvclamp_gs_src(len); }
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt) { return fp_out_anchor(hlsl, end, want_stmt); }
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr) { return fp_set_out(hlsl, cap, expr); }
