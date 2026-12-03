@@ -173,6 +173,14 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
+            /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
+             * for only while a pass or RSX_SCENE_LOG asks. */
+            if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
+                SceneCam sc;
+                int why = SC_RUN;
+                const int ok = scene_pick(draws, j->n, j->par, &sc, &why);
+                scene_log(&sc, ok, why, j->n);
+            }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
              * frame, so a draw's binds look nothing up (today's took gh_base and
@@ -811,6 +819,7 @@ static void rf_after1(RfJob* const j)
     s_d3d.vp_ib_offset = 0;
     s_vcb_last = ~0u;   /* the next frame's banks go to the other half */
     s_vcb_n = 0; s_fpcb_hi = 0;   /* numbered from 0 again, their chunks marked again */
+    sc_frame_next();
     mv_batch_end();
     rc_arena_frame_end(&s_rc_vpcb);
     rc_arena_frame_end(&s_rc_fpcb);

@@ -274,6 +274,7 @@ static inline void uvclamp_margin(const RcTexUnit* t, float s, float* m)
 static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
     late_note(slot, dr);
+    if (dr) dr->cam = 0;
     const rsx_state* st = s_d3d.current_rsx_state;
     if (!s_rc_vpcb.n || !st || slot >= MAX_DRAWS) return 0;
     /* FP texcoord scale (b1): 1/size for UNnormalized textures (fmt bit
@@ -398,7 +399,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
           s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2] &&
           (want == MV_NONE || want == s_vcb_mvprev)) {
           if (want != MV_NONE) dr->mv = 1;
-          if (dr) mv_add(dr, st);
+          if (dr) { mv_add(dr, st); dr->cam = s_vcb_cam; }
           return s_vcb_last;
       }
       /* Both of a twin bank's numbers in one chunk: not its last. */
@@ -412,8 +413,9 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
       s_vcb_last = s_vcb_n++; s_vcb_st = st; s_vcb_gen = st->vertex_constants_gen;
       s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2];
       s_vcb_kept = MV_NONE; s_vcb_mvprev = MV_NONE;
+      s_vcb_cam = sc_note(st);
       if (want != MV_NONE) { s_vcb_n++; s_vcb_mvprev = want; dr->mv = 1; s_mv_st.twin++; }
-      if (dr) mv_add(dr, st); }
+      if (dr) { mv_add(dr, st); dr->cam = s_vcb_cam; } }
     const u32 bank = s_vcb_last;
     char* dst = (char*)vpcb_ptr(bank, (u32)s_d3d.vp_parity);
     memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);

@@ -167,8 +167,9 @@ static u32 mv_keep(const rsx_state* st)
 
 /* The scene's camera (step c). Every candidate of a Demon's Souls scene has
  * the same c0-c3 (the camera's rotation and projection, a column each: clip =
- * x*c0 + y*c1 + z*c2 + c3, with c3 xyz the camera's forward and a 0.1 near
- * plane, far at infinity; c8-c10 hold the object's place less the camera's),
+ * x*c0 + y*c1 + z*c2 + c3, so the w lanes of c0-c2 are the camera's forward;
+ * a 0.1 near plane and a far plane 3000 out, rsxc_scene.inc reads the lens;
+ * c8-c10 hold the object's place less the camera's),
  * and its matches agree on one camera step,
  * their kept c8-c10 w less their own (89-100% of them within 1 cm). So a draw
  * with no match is drawn as if it stood still: its "last" constants are its
@@ -249,7 +250,7 @@ static int mv_inv4(const float* a, double* r)
 /* mv_pick, before its twins: this batch's camera step, whether the camera cut
  * since the last batch, and mv_far's matrix: the last batch's camera x (moved
  * by the step) x the inverse of this one's, which takes a point on the far
- * plane (at infinity, so the step does not move it) to its last clip place.
+ * plane (so far out that the step barely moves it) to its last clip place.
  * Any batch with a candidate has the camera, a scene or not (a vista can have
  * fewer than MV_SCENE_MIN candidates: its pixels are all far). */
 static void mv_cm_pick(void)

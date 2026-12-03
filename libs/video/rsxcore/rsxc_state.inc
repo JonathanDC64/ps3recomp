@@ -160,6 +160,9 @@ typedef struct {
      * constants of this draw's match in the last scene (mv_prev, its kept
      * bank there); mv_key its mesh (0: not a candidate), mv_first its first. */
     u32   mv, mv_key, mv_first, mv_prev;
+    /* rsxc_scene.inc: this draw's perspective camera, its index + 1 in its
+     * batch's list (s_sc_rec), or 0. */
+    u32   cam;
 } D3D12DrawRecord;
 
 /* Offscreen render target (render-to-texture). Persistent across frames --
