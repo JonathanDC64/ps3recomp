@@ -23,6 +23,7 @@
 #include "rsxc_diag.inc"
 #include "rsxc_post.inc"
 #include "rsxc_mvpass.inc"
+#include "rsxc_ao.inc"
 #include "rsxc_mblur.inc"
 #include "rsxc_frame.inc"
 #include "rsxc_record.inc"

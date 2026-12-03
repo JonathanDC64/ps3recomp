@@ -275,19 +275,21 @@ static int init_d3d12(u32 width, u32 height)
         /* The GPU layer's table pool, its entries made as these R8_UNORM
          * null SRVs (step C4). The regions name its tables for Vulkan: the
          * per-draw windows, the AA source (POST_SRV_AA, a table per half),
-         * SMAA's 3-wide windows (POST_SRV_SMAA: two per half) and, with
-         * RSX_MBLUR_FP set, RSX_MBLUR's 4-wide ones (POST_SRV_MB: three per
-         * half, past the heap's usual end). */
+         * SMAA's 3-wide windows (POST_SRV_SMAA: two per half), RSX_AO's 4-wide
+         * ones (POST_SRV_AO: three per half) and, with RSX_MBLUR_FP set,
+         * RSX_MBLUR's 4-wide ones (POST_SRV_MB: three per half, past the
+         * heap's usual end). */
         {
             s_draw_srv_sets = frames_in_flight_on() ? 2u : 1u;   /* (the windows' sets: draw_srv) */
             gpu_table_pool_desc pd;
             memset(&pd, 0, sizeof pd);
             pd.kind = GPU_TABLE_TEX;
             pd.count = SRV_HEAP_SIZE;
-            pd.nregions = 3;
+            pd.nregions = 4;
             pd.region[0].first = DRAW_SRV_BASE; pd.region[0].tables = DRAW_SRV_SETS * MAX_DRAWS; pd.region[0].size = RSX_FP_UNITS;
             pd.region[1].first = POST_SRV_AA; pd.region[1].tables = 2; pd.region[1].size = 1;
             pd.region[2].first = POST_SRV_SMAA; pd.region[2].tables = 4; pd.region[2].size = 3;
+            pd.region[3].first = POST_SRV_AO; pd.region[3].tables = 6; pd.region[3].size = 4;   /* RSX_AO's (rsxc_ao.inc) */
             {
                 const char* mbfp = getenv("RSX_MBLUR_FP");
                 if (mbfp && *mbfp) {   /* RSX_MBLUR's six tables (rsxc_mblur.inc) */

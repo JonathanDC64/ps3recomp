@@ -230,7 +230,9 @@ static u32 s_draw_srv_sets = 2;
  * the AA source at POST_SRV_AA + half. (They were slots 21-27, one set.) */
 #define POST_SRV_SMAA (VP_TEX_SRV_BASE + VP_TEX_SLOTS)
 #define POST_SRV_AA   (POST_SRV_SMAA + 12)
-#define SRV_HEAP_SIZE (POST_SRV_AA + 2)
+/* RSX_AO's tables (rsxc_ao.inc), three 4-wide ones a half. */
+#define POST_SRV_AO   (POST_SRV_AA + 2)
+#define SRV_HEAP_SIZE (POST_SRV_AO + 24)
 /* RSX_MBLUR's tables (rsxc_mblur.inc), three 4-wide ones a half, past the
  * heap's end: the pool grows by them only when RSX_MBLUR_FP is set at the
  * start (s_mb_slots), so without it the pool is made as before. */

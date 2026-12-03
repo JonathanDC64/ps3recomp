@@ -24,6 +24,16 @@
  * RSX_CAP_DIR=<dir> the per-op manifest. The capture and
  * the replayer must come from the same build (raw state structs).
  *
+ * After each frame's methods the replayer presents. That present is the
+ * boot-time one, which a renderer with frame-boundary presents leaves to
+ * its display-clear rule, so a frame can split where a game run's would not
+ * (Demon's Souls: the display copy apart from the scene it copies).
+ * RSX_REPLAY_FLIP=1 ends each frame with the title's flip instead, through
+ * the hook the walker calls when it reaches a flip in the stream (the flip
+ * word is not a method, so a capture does not hold it): each frame then
+ * presents as one batch, as in the game, from the second frame on (a pass
+ * that looks for the scene behind the display copy needs that, as RSX_AO).
+ *
  * Each frame's time is printed for frames 0-2 (and every 120th when playing
  * until closed). RSX_REPLAY_TIMES=1 prints every frame instead, with the
  * replaying thread's CPU time beside the wall time, and after each capture
@@ -312,6 +322,9 @@ int main(int argc, char** argv)
     QueryPerformanceFrequency(&f);
     char tv[16] = "";
     const int times = GetEnvironmentVariableA("RSX_REPLAY_TIMES", tv, sizeof tv) < sizeof tv && atoi(tv) > 0;
+    char fpv[8] = "";
+    const int flip_end = GetEnvironmentVariableA("RSX_REPLAY_FLIP", fpv, sizeof fpv) && atoi(fpv) > 0;
+    extern void (*g_gcm_fifo_flip_hook)(void);
     static char wv[1024] = "";
     const DWORD wn = GetEnvironmentVariableA("RSX_REPLAY_WINDOW", wv, sizeof wv);
     s_win_steps = wn && wn < sizeof wv ? wv : NULL;
@@ -340,7 +353,8 @@ int main(int argc, char** argv)
             QueryPerformanceCounter(&t0);
             cellGcm_replay_reset();
             for (int i = 0; i < n; i++) cellGcm_replay_method(m[2 * i], m[2 * i + 1]);
-            rsx_d3d12_backend_present();
+            if (flip_end && g_gcm_fifo_flip_hook) g_gcm_fifo_flip_hook();
+            else rsx_d3d12_backend_present();
             QueryPerformanceCounter(&t1);
             if (times) {
                 const double wall = 1000.0 * (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart;
