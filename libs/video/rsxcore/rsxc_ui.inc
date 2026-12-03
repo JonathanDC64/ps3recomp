@@ -50,7 +50,7 @@ static int ui_mode(void)
         s_ui_mode = 0;
         const char* e = getenv("RSX_UI_RES");
         u32 w = 0, h = 0;
-        if (e && sscanf(e, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 && w <= 16384 && h <= 16384) {
+        if (e && sscanf(e, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 && (u64)w * h <= 4ull * UI_RES_CAP) {
             s_ui_mode = 2; s_ui_fw = w; s_ui_fh = h;
         } else if (e && atoi(e) == 1)
             s_ui_mode = 1;
@@ -120,7 +120,18 @@ static void ui_res_apply(void)
     if (!ui_on() && !was_on) return;
     u32 w, h;
     ui_display_dims(&w, &h);
-    if (w == s_d3d.host_w && h == s_d3d.host_h) { s_ui_pend_n = 0; was_on = ui_on(); return; }
+    if (w == s_d3d.host_w && h == s_d3d.host_h) {
+        s_ui_pend_n = 0;
+        if (!ui_on()) {   /* turned off at the same size: the slots back at T */
+            wb_store_all();
+            for (int i = 0; i < MAX_OFF_RTS; i++) {
+                OffRT* r = &s_d3d.off_rt[i];
+                if (GPU_VALID(r->ui_tex) || r->ui_in) { ui_alt_drop(r); rc_grave_tex(&r->snap_tex); }
+            }
+        }
+        was_on = ui_on();
+        return;
+    }
     if (ui_mode() == 1) {   /* a window size: only once it held */
         if (w != s_ui_pend_w || h != s_ui_pend_h) { s_ui_pend_w = w; s_ui_pend_h = h; s_ui_pend_n = 0; }
         if (++s_ui_pend_n < UI_RES_HOLD) return;
@@ -179,10 +190,16 @@ static int ui_pick_2d(const D3D12DrawRecord* draws, u32 n, u32* before)
     }
     if (t < 0) return -1;
     const OffRT* T = &s_d3d.off_rt[t];
+    /* aa_pick's tests on T: not a small target, and a format the pass has */
+    if ((u64)T->w * T->h * 4u < (u64)s_d3d.width * s_d3d.height) return -1;
+    if (T->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && T->dxgi != GPU_FORMAT_R16G16B16A16_FLOAT) return -1;
     int into = 0;
-    for (u32 d = 0; d < dc; d++) {
+    u32 depth = 0;   /* depth-tested draws anywhere: a 3D scene drawn elsewhere (deferred) is no 2D frame */
+    for (u32 d = 0; d < n; d++) {
         const D3D12DrawRecord* dr = &draws[d];
         if (!dr->is_vp) continue;
+        if (!dr->is_clear && (dr->depth & 1u) && ++depth >= AA_MIN_SCENE) return -1;
+        if (d >= dc) continue;
         const int it = dr->rt_off == T->off;
         for (int m = 0; m < 3; m++) if (dr->rt_mrt[m] == T->off || (it && dr->rt_mrt[m])) return -1;
         if (!it || dr->is_clear) continue;

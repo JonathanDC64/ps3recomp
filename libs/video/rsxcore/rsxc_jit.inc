@@ -99,7 +99,8 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
     if (!scene_pick(draws, ndraws, par, &sc, &why)) { s_jit.none++; return; }
     s_jit.batches++;
     const OffRT* T = &s_d3d.off_rt[sc.t];
-    if (!T->hw || !T->hh) return;
+    const u32 thw = off_rt_own_hw(T), thh = off_rt_own_hh(T);   /* (the scene's, not T''s) */
+    if (!thw || !thh) return;
     const u32 n = ndraws < MAX_DRAWS ? ndraws : MAX_DRAWS;
     const u32 nc = s_sc_rec.n[par & 1u], zeta = draws[sc.cam_draw].zeta;
     const float shape = sc.fy / sc.fx;
@@ -118,7 +119,7 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
           o[0] = jit_halton(k, 2u) - 0.5f;
           o[1] = jit_halton(k, 3u) - 0.5f;
       } }
-    const float jx = 2.0f * o[0] / (float)T->hw, jy = -2.0f * o[1] / (float)T->hh;
+    const float jx = 2.0f * o[0] / (float)thw, jy = -2.0f * o[1] / (float)thh;
 
     u8 camok[SC_CAMS] = {0};   /* 0 not tested yet, 1 the scene's shape, 2 another */
     for (u32 d = 0; d < n; d++) {

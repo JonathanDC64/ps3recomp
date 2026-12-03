@@ -209,6 +209,11 @@ typedef struct {
     gpu_state             ui_st;
     int                   ui_in;
 } OffRT;
+/* A slot's own host size (the render scale's), also while it points at T'
+ * (ui_in: hw/hh are T''s then). For what a batch decides before its draws
+ * swap T back: the jitter, the effects variants, the scene's size. */
+static inline u32 off_rt_own_hw(const OffRT* r) { return r->ui_in ? r->ui_hw : r->hw; }
+static inline u32 off_rt_own_hh(const OffRT* r) { return r->ui_in ? r->ui_hh : r->hh; }
 #define MAX_OFF_RTS  16  /* demosaic double-buffers its 6-surface pass chain */
 #define RT_SRV_BASE  5   /* SRV heap slots 5..20 hold offscreen-RT SRVs */
 /* Per-draw SRV windows: each VP draw gets RSX_FP_UNITS consecutive descriptors

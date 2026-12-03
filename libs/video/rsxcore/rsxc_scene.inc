@@ -223,7 +223,7 @@ static int scene_pick(const D3D12DrawRecord* draws, u32 ndraws, u32 par, SceneCa
     if (T->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && T->dxgi != GPU_FORMAT_R16G16B16A16_FLOAT) {
         *why = SC_FORMAT; return 0;
     }
-    sc->w = T->hw; sc->h = T->hh;
+    sc->w = off_rt_own_hw(T); sc->h = off_rt_own_hh(T);
     int zd = -1;
     for (u32 d = 0; d < dc; d++) {
         const D3D12DrawRecord* dr = &draws[d];
