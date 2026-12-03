@@ -357,6 +357,7 @@ enum {
     GPU_USE_SAMPLED   = 1u << 8,    /* textures */
     GPU_USE_RT        = 1u << 9,    /* a colour target */
     GPU_USE_DS        = 1u << 10,   /* a depth-stencil target */
+    GPU_USE_STORAGE   = 1u << 11,   /* written by a compute shader or an outside library (D3D12's UAV, Vulkan's storage image) */
     GPU_USE_COPY_SRC  = 1u << 16,   /* both */
     GPU_USE_COPY_DST  = 1u << 17
 };

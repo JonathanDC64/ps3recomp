@@ -177,9 +177,9 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
-            /* RSX_AA=3, TAA (rsxc_taa.inc): the scene and its camera, on aa_pick's
-             * target. A presented scene it does not run on starts its history
-             * again. */
+            /* RSX_AA=3, TAA (rsxc_taa.inc), and 4, FSR (rsxc_ffx.inc): the scene
+             * and its camera, on aa_pick's target. A presented scene it does not
+             * run on starts its history again. */
             SceneCam taa_sc;
             int taa = 0;
             if (aa_t >= 0 && taa_wants()) {
@@ -249,7 +249,8 @@ static void rf_vp_pass(RfJob* const j)
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) || aa_run_rt(aa_t)) rebind = 1;
+                    if ((taa && ((aa_mode() == 4 && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
+                                 taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
                 }
                 /* RSX_MBLUR: its passes in place of the title's blur (when they

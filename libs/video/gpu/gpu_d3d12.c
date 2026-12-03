@@ -812,8 +812,8 @@ static gpu_heap d12_heap_create(gpu_device* d, const gpu_heap_desc* desc)
     return r;
 }
 
-/* Today's texture descriptions: 2D, Alignment 0, Layout UNKNOWN, and only the
- * target flags (ALLOW_RENDER_TARGET, ALLOW_DEPTH_STENCIL). */
+/* Today's texture descriptions: 2D, Alignment 0, Layout UNKNOWN, and the target
+ * flags (ALLOW_RENDER_TARGET, ALLOW_DEPTH_STENCIL, ALLOW_UNORDERED_ACCESS). */
 static void tex_rd(const gpu_texture_desc* t, D3D12_RESOURCE_DESC* rd)
 {
     memset(rd, 0, sizeof *rd);
@@ -827,6 +827,7 @@ static void tex_rd(const gpu_texture_desc* t, D3D12_RESOURCE_DESC* rd)
     rd->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     if (t->use & GPU_USE_RT) rd->Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (t->use & GPU_USE_DS) rd->Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (t->use & GPU_USE_STORAGE) rd->Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 }
 
 /* Today's tex_res_create asks GetResourceAllocationInfo(0, 1, &desc). */
@@ -1916,6 +1917,7 @@ gpu_texture gpu_d3d12_adopt_texture_of(gpu_device* d, ID3D12Resource* res)
     if (!(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.use |= GPU_USE_SAMPLED;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) td.use |= GPU_USE_RT;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) td.use |= GPU_USE_DS;
+    if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.use |= GPU_USE_STORAGE;
     return gpu_d3d12_adopt_texture(d, res, &td);
 }
 
@@ -2040,6 +2042,7 @@ gpu_texture gpu_d3d12_texture_on(gpu_device* d, void* resource, gpu_texture_desc
     if (!(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.use |= GPU_USE_SAMPLED;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) td.use |= GPU_USE_RT;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) td.use |= GPU_USE_DS;
+    if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.use |= GPU_USE_STORAGE;
     if (out) *out = td;
     res->lpVtbl->AddRef(res);
     return gpu_d3d12_tex_add(GPU_D3D12_DEV(d), res, &td, 0);
