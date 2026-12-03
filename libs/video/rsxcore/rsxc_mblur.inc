@@ -41,6 +41,8 @@
  * Its descriptor tables are made at the start only when RSX_MBLUR_FP is set
  * then (s_mb_slots; the port's run defaults set it), so a session without it
  * makes the same commands as before; RSX_MBLUR alone then does nothing.
+ * They take the pool's fourth table region (GPU_MAX_TABLE_REGIONS), so with
+ * RSX_MBLUR_FP set the debug view RSX_MV_VIEW has none and stays off.
  *
  * RSX_MBLUR_LOG=<n>: every n replaced draws, how many were drawn and the
  * gain they had. The replay's (rf_vp_pass's thread).

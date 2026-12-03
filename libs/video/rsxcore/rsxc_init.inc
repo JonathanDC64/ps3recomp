@@ -298,7 +298,9 @@ static int init_d3d12(u32 width, u32 height)
                     s_mb_slots = 1;
                 }
             }
-            if (ps3_env_int("RSX_MV_VIEW", 0)) {   /* RSX_MV_VIEW's two tables (rsxc_mvpass.inc) */
+            if (ps3_env_int("RSX_MV_VIEW", 0) && pd.nregions >= GPU_MAX_TABLE_REGIONS)
+                printf("[D3D12] RSX_MV_VIEW: no table region left beside RSX_MBLUR_FP's: no view%c", 10);
+            else if (ps3_env_int("RSX_MV_VIEW", 0)) {   /* RSX_MV_VIEW's two tables (rsxc_mvpass.inc) */
                 pd.region[pd.nregions].first = POST_SRV_MV; pd.region[pd.nregions].tables = 2;
                 pd.region[pd.nregions].size = 1;
                 pd.nregions++;
