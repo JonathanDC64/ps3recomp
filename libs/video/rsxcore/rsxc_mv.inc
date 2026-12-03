@@ -44,11 +44,12 @@ static int s_mv_no_target;   /* the velocity target could not be made (mvt_ready
 static void mv_cm_forget(void);   /* (below) */
 static int ao_wants_mv(void);     /* (rsxc_ao.inc: RSX_AO's temporal pass turns RSX_MV on) */
 static int taa_wants(void);        /* (rsxc_taa.inc: RSX_AA=3 turns RSX_MV on) */
+static int mb_wants_mv(void);     /* (rsxc_mblur.inc: RSX_MBLUR turns RSX_MV on) */
 
 static inline int mv_on(void)
 {
     static int on = -1, was = 0;
-    PS3_KNOB(on, ps3_env_int("RSX_MV", 0) || ao_wants_mv() || taa_wants() ? 1 : 0);
+    PS3_KNOB(on, ps3_env_int("RSX_MV", 0) || ao_wants_mv() || mb_wants_mv() || taa_wants() ? 1 : 0);
     if (on != was) {   /* turned on or off live: nothing from before counts */
         was = on;
         s_mv_have = 0;

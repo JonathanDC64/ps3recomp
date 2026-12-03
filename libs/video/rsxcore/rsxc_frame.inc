@@ -189,6 +189,8 @@ static void rf_vp_pass(RfJob* const j)
             int taa_hok = 0;
             if (taa) taa_hok = taa_take();
             else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
+            /* RSX_MBLUR: the draw its blur replaces (rsxc_mblur.inc), or ~0u. */
+            const u32 mb_at = mb_pick(draws, j->n, j->present);
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
              * for only while a pass or RSX_SCENE_LOG asks. RSX_AO: its pass,
              * on the scene's target before op ao_before (rsxc_ao.inc). */
@@ -231,7 +233,7 @@ static void rf_vp_pass(RfJob* const j)
                  * goes back: its root signature, which drops every root
                  * argument (vf_buf's is set again here, the rest per draw
                  * below), its topology, and the targets bound now. */
-                int rebind = 0;
+                int rebind = 0, mb_done = 0;
                 if (ao_before >= 0 && d >= (u32)ao_before) {   /* (before AA's: AA smooths its result) */
                     rebind = ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
                     ao_before = -1;
@@ -239,6 +241,12 @@ static void rf_vp_pass(RfJob* const j)
                 if (aa_t >= 0 && d >= aa_before) {
                     if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
+                }
+                /* RSX_MBLUR: its passes in place of the title's blur (when they
+                 * cannot run, the title's draw goes ahead as before) */
+                if (d == mb_at) {
+                    mb_done = mb_run(dr, j->par, j->mv_m, j->mv_far, mv_clr);
+                    rebind |= mb_done;
                 }
                 if (rebind) {
                     gpu_cmd_set_layout(rc, s_d3d.vp_layout);
@@ -259,6 +267,11 @@ static void rf_vp_pass(RfJob* const j)
                     ap.ds = cur_z < 0 ? s_rc_depth_dsv
                           : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
                     gpu_cmd_pass_begin(rc, &ap);
+                }
+                if (mb_done) {   /* the blur drew T in place of the title's draw */
+                    s_last_drawn_slot = off_rt_find(dr->rt_off);
+                    s_last_drawn_off = dr->rt_off;
+                    continue;
                 }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
@@ -1811,6 +1824,8 @@ rtt_dump_done:;
     double _pre0 = perf_on() ? perf_now() : 0.0;
     tcj_dispatch();
     s_psj_defer = psj_threads() > 0;
+    mvb_collect();
+    s_mvb_pass = 1;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     /* The port's images changed (rsx_texture_override.h): each texture of a shape it watches, and each holding
      * one of its images, asks again at its next bind. One read a frame; the walk only when they change. */
@@ -2131,6 +2146,7 @@ rtt_dump_done:;
                          if (s_perf_pso_miss != _pm0) s_perf_pmiss += _pt; }
     }
     s_psj_defer = 0;
+    s_mvb_pass = 0;
     psj_finish();
     /* RSX_MV: a twin whose pipeline failed on the build threads is drawn as
      * before (its own looked up now, here). */
