@@ -174,6 +174,15 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
+            /* RSX_UI_RES (rsxc_ui.inc): where the scene ends and the HUD,
+             * drawn at the display buffers' size, begins. ui_done: the slot
+             * this batch moved to T' (the draws after it keep it there). */
+            int ui_t = -1, ui_done = -1;
+            u32 ui_before = 0;
+            if (ui_on() && j->present && j->n >= AA_MIN_SCENE) {
+                ui_t = ui_pick(draws, j->n, aa_t, aa_before, &ui_before);
+                ui_log(ui_t, ui_before, j->n);
+            }
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
              * for only while a pass or RSX_SCENE_LOG asks. */
             if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
@@ -228,6 +237,20 @@ static void rf_vp_pass(RfJob* const j)
                     }
                     aa_t = -1;
                 }
+                /* RSX_UI_RES: T scaled into T' here, and the slot points at
+                 * T' for the rest of the frame. The split pass bound its own
+                 * state: the VP pass's goes back as after a submit split, and
+                 * the next draw binds its targets again (cur_rt -2). */
+                if (ui_t >= 0 && d >= ui_before) {
+                    if (ui_split(rc, ui_t)) {
+                        vp_pass_binds(rc, vpso, j);
+                        vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
+                        vf_lo = 0; vf_in = s_vf_cap;
+                        ui_done = ui_t;
+                        cur_rt = -2;
+                    }
+                    ui_t = -1;
+                }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
                  * into a region of the same target) finish here -- snapshot
@@ -252,6 +275,12 @@ static void rf_vp_pass(RfJob* const j)
                  * on offset alone and slots share offsets at different sizes,
                  * so the composite cannot just look the source up by address. */
                 if (want >= 0) { s_last_drawn_slot = want; s_last_drawn_off = dr->rt_off; }
+                /* RSX_UI_RES: a target still at T' from an earlier batch, drawn
+                 * into before this batch's split (a new scene): back to its own. */
+                if (want >= 0 && s_d3d.off_rt[want].ui_in && want != ui_done) {
+                    ui_swap(&s_d3d.off_rt[want]);
+                    cur_rt = -2;
+                }
                 int wantm[3];
                 for (int _m = 0; _m < 3; _m++)
                     wantm[_m] = dr->rt_mrt[_m] ? off_rt_find(dr->rt_mrt[_m]) : -1;
@@ -269,6 +298,13 @@ static void rf_vp_pass(RfJob* const j)
                 if (wz >= 0 && !(dr->depth & 2u) && !(dr->clr_flags & 3u))
                     for (int _u = 0; _u < RSX_FP_UNITS; _u++)
                         if (dr->tex_z[_u] == wz) { wro = 1; break; }
+                /* RSX_UI_RES: a draw into T' (the HUD) whose depth surface is
+                 * the scene's, at the render scale, binds the shared buffer,
+                 * which covers the display buffers' size (depth_buffer_fit). */
+                if (want >= 0 && s_d3d.off_rt[want].ui_in && wz >= 0 &&
+                    (s_zeta[wz].hw != s_d3d.off_rt[want].hw || s_zeta[wz].hh != s_d3d.off_rt[want].hh)) {
+                    wz = -1; wro = 0;
+                }
                 /* Colour target NONE: a depth-only pass. It binds no colour
                  * target and takes the depth surface's size -- bound to the
                  * backbuffer, the 2048x2048 shadow atlas was clipped to the
@@ -523,6 +559,11 @@ static void rf_vp_pass(RfJob* const j)
                     }
                     int rt = dr->tex_rt[_u];
                     if (rt < 0) continue;
+                    /* RSX_UI_RES: the pre-pass wrote the texture the slot had
+                     * then; T or T' may have changed places since. */
+                    if (GPU_VALID(s_d3d.off_rt[rt].ui_tex))
+                        srv_write(draw_srv(d) + (u32)_u, s_d3d.off_rt[rt].tex,
+                                  (gpu_format)s_d3d.off_rt[rt].dxgi, GPU_SWIZZLE_IDENTITY);
                     if (rt != cur_rt &&
                         rt != cur_m[0] && rt != cur_m[1] && rt != cur_m[2]) {
                         off_rt_transition(rt, GPU_STATE_PIXEL_SHADER_RESOURCE);
@@ -1539,6 +1580,7 @@ static void render_frame(void)
       s_fl_wait_ms  = (double)(_w1.QuadPart - _w0.QuadPart) * 1000.0 / (double)_f.QuadPart;
       s_fl_store_ms = (double)(_w2.QuadPart - _w1.QuadPart) * 1000.0 / (double)_f.QuadPart; }
     rsx_scale_apply();
+    ui_res_apply();              /* RSX_UI_RES: the display buffers at the UI's size (rsxc_ui.inc) */
     hdr_batch_start();           /* the targets HDR promotes in this batch */
     rc_grave_release();          /* what the previous frame dropped (step C8a: the one grave) */
     rc_ring_release();           /* the rings it outgrew (step C2) */

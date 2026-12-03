@@ -542,6 +542,7 @@ static void frame_log(long long q0, long long q1)
  * rsx_scale_min_wanted), or the band above it with its cap (RSX_FX_SCALE_MAX:
  * rsx_scale_band_wanted, rsx_scale_cap_wanted), unless the scale is 100% before
  * and after, which they do not touch. */
+static void ui_display_dims(u32* w, u32* h);   /* (rsxc_ui.inc) */
 static void rsx_scale_apply(void)
 {
     const u32 want = rsx_scale_wanted(), want_min = rsx_scale_min_wanted();
@@ -578,8 +579,7 @@ static void rsx_scale_apply(void)
     gpu_buffer_destroy(s_rc_dev, s_rc_readback_buf, 0); s_rc_readback_buf.id = 0;   /* step C2 (GPU idle) */
     for (u32 i = 0; i < FRAME_COUNT; i++) rc_grave_tex(&s_rc_rt_tex[i]);   /* with their views (step C5a) */
     rc_grave_tex(&s_rc_depth_tex);
-    s_d3d.host_w = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.width);
-    s_d3d.host_h = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.height);
+    ui_display_dims(&s_d3d.host_w, &s_d3d.host_h);   /* the render scale's, or RSX_UI_RES's (rsxc_ui.inc) */
     /* (The shared depth buffer starts again at the display buffers' size: the
      * offscreen targets come back at the next pre-pass, which fits it to
      * them, depth_buffer_fit.) */

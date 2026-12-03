@@ -1016,6 +1016,8 @@ static void off_rt_drop_target(OffRT* r)
     r->tex.id = 0;
     r->up_buf.id = 0;
     r->rtv.id = 0;
+    if (GPU_VALID(r->ui_tex)) rc_grave_tex(&r->ui_tex);   /* RSX_UI_RES's T' (or, swapped, the target) */
+    r->ui_rtv.id = 0; r->ui_in = 0; r->ui_hw = r->ui_hh = 0;
     r->gen++;   /* (none of its write-backs is queued but this batch's own, recorded later) */
     r->wb_queued = 0;
 }
