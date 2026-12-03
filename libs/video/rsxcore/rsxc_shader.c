@@ -900,7 +900,9 @@ static const char k_fx_line[] =
  * don't line up with the texel rows, weighted 1-2-1 a side.
  * The grid's step is FXV_PCF_RADIUS tenths of a game texel, so the kernel
  * covers the same piece of the world at every atlas size; at the game's size
- * it is that many texels. Each tap is clamped inside the atlas cell (of
+ * it is that many texels. Each of the nine reads its step as a box of compare
+ * taps (m a side, m the step in host texels rounded up, at most 4), so the
+ * taps meet at every atlas size. Each tap is clamped inside the atlas cell (of
  * FXV_PCF_CELLS a side) the centre falls in, half a texel from its edge, so a
  * cascade never reads its neighbour. A coordinate outside the texture keeps
  * the one tap, so the sampler's own address mode answers as before. Text
@@ -921,7 +923,15 @@ static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
             tn += snprintf(taps + tn, sizeof taps - (size_t)tn, "%s float3(%.6f, %.6f, %.4f)",
                            tn ? "," : "", x * c - y * sn, x * sn + y * c, wt / 16.0);
         }
-    char helper[1600];
+    /* Each of the nine reads its whole step: an m x m box of compare taps at most one host texel apart, so the
+     * bilinear compares meet and the edge is one ramp, not nine copies of it with flat bands between (a step
+     * above a texel left gaps: measured, the edge's luma gradient rose instead of falling). m stops at 4 (144
+     * taps at a 4x atlas with the default step); integrated GPUs keep their atlas at 2x, so m <= 2 there. */
+    const double step = rad / 10.0 * pct / 100.0;   /* host texels */
+    u32 mb = (u32)(step + 0.999);
+    if (mb < 1) mb = 1;
+    if (mb > 4) mb = 4;
+    char helper[1800];
     const int hn = snprintf(helper, sizeof helper,
         "float rsx_pcf(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z)\n"
         "{\n"
@@ -935,9 +945,12 @@ static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
         "    static const float3 k[9] = {%s };\n"
         "    float sum = 0.0;\n"
         "    [unroll] for (int i = 0; i < 9; i++)\n"
-        "        sum += k[i].z * t.SampleCmpLevelZero(s, clamp(uv + k[i].xy * d, lo, hi), z);\n"
-        "    return sum;\n"
-        "}\n", cells, cells - 1, cells, cells, rad / 10.0 * pct / 100.0, taps);
+        "        [unroll] for (int j = 0; j < %u; j++) {\n"
+        "            const float2 q = uv + k[i].xy * d + (float2(j %% %u, j / %u) + 0.5 - 0.5 * %u.0) * (d / %u.0);\n"
+        "            sum += k[i].z * t.SampleCmpLevelZero(s, clamp(q, lo, hi), z);\n"
+        "        }\n"
+        "    return sum / %u.0;\n"
+        "}\n", cells, cells - 1, cells, cells, step, taps, mb * mb, mb, mb, mb, mb, mb * mb);
     if (hn <= 0 || hn >= (int)sizeof helper) return 0;
     const char* m = strstr(hlsl, " main(");
     if (!m) return 0;

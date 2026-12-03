@@ -741,7 +741,7 @@ static int fx_fp_named(int w, u32 fp)
 /* RSX_SHADOW_SOFT=1 (live, default 0; a port's "Shadow edges: Soft" row):
  * soft shadow edges. A draw that samples a shadow map (dr_shadow_mask) gets
  * the program's FXV_PCF variant (fx_pcf in rsxc_shader.c): each compare tap
- * a rotated 9-tap filter whose step is RSX_SHADOW_SOFT_RADIUS (default 15)
+ * a rotated 9-tap filter whose step is RSX_SHADOW_SOFT_RADIUS (default 10)
  * tenths of a guest texel, so the same piece of the world at every shadow
  * resolution (RSX_SHADOW_SCALE, or the render scale the map follows without
  * it); the taps stay in their cell of an atlas RSX_SHADOW_SOFT_CELLS (default
@@ -753,13 +753,13 @@ static int fx_fp_named(int w, u32 fp)
 static u32 zeta_scale_pct(int slot);   /* rsxc_targets.inc */
 static u32 dr_pcfv(const D3D12DrawRecord* dr)
 {
-    static int on = 0, cells = 1, rad = 15;
+    static int on = 0, cells = 1, rad = 10;
     PS3_KNOB(on, ps3_env_int("RSX_SHADOW_SOFT", 0) != 0);
     if (!on || !dr->fp_addr) return 0;
     const u32 m = dr_shadow_mask(dr);
     if (!m) return 0;
     PS3_KNOB(cells, ps3_env_int("RSX_SHADOW_SOFT_CELLS", 1));
-    PS3_KNOB(rad, ps3_env_int("RSX_SHADOW_SOFT_RADIUS", 15));
+    PS3_KNOB(rad, ps3_env_int("RSX_SHADOW_SOFT_RADIUS", 10));
     u32 pct = 0;   /* (tex_z: only the units the program samples, so stale state on another unit is no shadow) */
     for (int u = 0; u < RSX_FP_UNITS; u++)
         if (((m >> u) & 1u) && dr->tex_z[u] >= 0) { pct = zeta_scale_pct(dr->tex_z[u]); break; }
