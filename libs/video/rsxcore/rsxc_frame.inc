@@ -863,6 +863,7 @@ static void rf_after1(RfJob* const j)
     s_d3d.vp_vb_offset = 0;
     s_vb_cursor = 0;
     s_d3d.draw_count = 0;
+    bd_reset();   /* (RSX_BLEND_DEPTH: the batch's notes) */
     s_d3d.vp_parity ^= 1;  /* next frame's records go to the other half */
     s_vf_off = 0;
     s_vf_lo = s_vf_end = 0;   /* the next frame's first descriptor finds its chunk (rc_arena_fit) */
