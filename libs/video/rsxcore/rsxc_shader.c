@@ -687,7 +687,7 @@ static int fp_inject_mv(char* hlsl, size_t cap)
     if (!m || m < pe || strstr(m + 1, main0[f])) return 0;
     const char* q = strstr(p, "TEXCOORD8");
     const int has89 = q && q < pe;
-    const size_t grow = (has89 ? 0 : sizeof tc89 - 1) + sizeof ins - 1 +
+    const size_t grow = (has89 ? 0 : sizeof tc89 - 1) + sizeof ins - 1 + (l1 > l0 ? l1 - l0 : 0) +
                         sizeof tail0 - 1 + strlen(tail1[f]) + sizeof tail2 - 1;
     if (strlen(hlsl) + grow + 1 > cap) return 0;
     /* main first (after PSInput; the new name is no longer), then PSInput's end. */

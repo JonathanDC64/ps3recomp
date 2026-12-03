@@ -39,6 +39,7 @@ static int s_mv_have;        /* the other table is a scene */
 static u32 s_vcb_kept = MV_NONE;    /* the kept copy of bank s_vcb_last's constants, this batch */
 static u32 s_vcb_mvprev = MV_NONE;  /* the last scene's kept bank in s_vcb_last + 1, or none */
 static struct { u64 cand, hit, tie, twin, kept; double t; u32 scenes; } s_mv_st;
+static int s_mv_no_target;   /* the velocity target could not be made (mvt_ready): no twins */
 
 static void mv_cm_forget(void);   /* (below) */
 
@@ -202,6 +203,7 @@ static void mv_cm_forget(void)   /* RSX_MV turned on or off: no scene before cou
     s_mv_cm.have[0] = s_mv_cm.have[1] = s_mv_cm.lok = 0;
     memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
     s_mv_cm.gap = 0;
+    s_mv_cm.cut = s_mv_cm.m_ok = 0;   /* (no far-point matrix from before: RfJob's mv_far) */
     mv_cm_reset();
 }
 
@@ -309,9 +311,9 @@ static void mv_cm_pick(void)
 /* mv_batch_end, a scene: its step becomes the last scene's (and the log's). */
 static void mv_cm_scene(void)
 {
-    if (s_mv_cm.cut || s_mv_cm.gap)   /* (not the cut's jump, nor several batches' step) */
-        memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
-    else if (s_mv_cm.now_ok) memcpy(s_mv_cm.step, s_mv_cm.now, sizeof s_mv_cm.step);
+    /* (not the cut's jump, nor several batches' step; with none measured, none, not an older scene's) */
+    if (s_mv_cm.cut || s_mv_cm.gap || !s_mv_cm.now_ok) memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
+    else memcpy(s_mv_cm.step, s_mv_cm.now, sizeof s_mv_cm.step);
     if (s_mv_cm.gap) s_mv_cm.gaps++;
     if (s_mv_cm.same + s_mv_cm.diff) {
         s_mv_cm.scenes++;
@@ -396,6 +398,7 @@ static u32 mv_pick(D3D12DrawRecord* draws, u32 n)
     }
     mv_cm_pick();
     if (s_mv_cm.cut || s_mv_cm.gap) return 0;   /* a camera cut, or the last scene is older than the last batch */
+    if (s_mv_no_target) return 0;
     if (best < MV_SCENE_MIN) return 0;
     u32 why[6] = {0};   /* RSX_MV_LOG: the draws on t left out, by reason */
     for (u32 d = 0; d < n && d < MAX_DRAWS; d++) {

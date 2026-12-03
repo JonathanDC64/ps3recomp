@@ -275,18 +275,20 @@ static void rf_vp_pass(RfJob* const j)
                  * window and its cascade viewports fell back to full-target. */
                 const int nocol = dr->ctgt == 0;
                 /* RSX_MV: a twin draw (rsxc_mv.inc's mv_pick) has the velocity
-                 * target after its own; a clear keeps what is bound. A twin
-                 * with no velocity target is left out (its pipeline has two). */
-                int wmv = cur_mv;
+                 * target after its own; a clear of the bound target keeps it, a
+                 * clear of another drops it (it is the scene target's size). A
+                 * twin with no velocity target is left out (its pipeline has
+                 * two; mvt_ready stops the twins after such a failure). */
+                int wmv = (want == cur_rt && !nocol) ? cur_mv : 0;
                 if (!dr->is_clear) {
                     wmv = (dr->mv & 2u) && want >= 0 && !nocol &&
                           mvt_ready(s_d3d.off_rt[want].hw, s_d3d.off_rt[want].hh);
                     if ((dr->mv & 2u) && !wmv) continue;
                     if (dr->mv & 2u) mv_twins++;
                 }
-                if (want != cur_rt || wantm[0] != cur_m[0] ||
-                    wantm[1] != cur_m[1] || wantm[2] != cur_m[2] || wz != cur_z ||
-                    wro != cur_zro || nocol != cur_nocol || wmv != cur_mv) {
+                const int same_tgt = want == cur_rt && wantm[0] == cur_m[0] && wantm[1] == cur_m[1] &&
+                                     wantm[2] == cur_m[2] && wz == cur_z && wro == cur_zro && nocol == cur_nocol;
+                if (!same_tgt || wmv != cur_mv) {
                     gpu_pass tp;   /* the op's targets (views: step C5a) */
                     tp.ds = wz < 0 ? s_rc_depth_dsv : wro ? zeta_dsv_ro(wz) : zeta_dsv(wz);
                     if (wz >= 0) zeta_transition(wz, wro ? ZETA_READ_STATE
@@ -326,8 +328,10 @@ static void rf_vp_pass(RfJob* const j)
                     gpu_cmd_set_viewport(rc, &vp);
                     gpu_cmd_set_scissor(rc, &sc);
                     /* The shared buffer stands in for "no guest depth surface",
-                     * so it starts each target fresh; a zeta keeps its content. */
-                    if (wz < 0)
+                     * so it starts each target fresh; a zeta keeps its content.
+                     * (Not when only the velocity target came or went: the
+                     * same target goes on.) */
+                    if (wz < 0 && !same_tgt)
                         gpu_cmd_clear_depth(rc, s_rc_depth_dsv, GPU_CLEAR_DEPTH | GPU_CLEAR_STENCIL, 1.0f, 0,
                                             NULL);
                     cur_z = wz;

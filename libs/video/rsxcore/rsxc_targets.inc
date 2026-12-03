@@ -395,7 +395,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
        * that has its match's constants in the next number (rsxc_mv.inc). */
       const u32 want = dr ? dr->mv_prev : MV_NONE;
       const u64 jk = jit_bank_key(dr);   /* (RSX_JITTER: rsxc_jit.inc) */
-      if (reuse && !dbgk && s_vcb_last < MAX_DRAWS && s_vcb_st == st && s_vcb_jk == jk &&
+      if (reuse && !dbgk && s_vcb_last < VP_CB_BANKS && s_vcb_st == st && s_vcb_jk == jk &&
           s_vcb_gen == st->vertex_constants_gen &&
           s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2] &&
           (want == MV_NONE || want == s_vcb_mvprev)) {
@@ -410,7 +410,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
        * bank written (the number is tried again by the next draw). */
       if (!(s_vcb_n & VP_CB_CHUNK_MASK) &&
           rc_arena_fit(&s_rc_vpcb, (u64)s_vcb_n * VP_CB_STRIDE, VP_CB_STRIDE) == ~0ull)
-          return s_vcb_last < MAX_DRAWS ? s_vcb_last : 0;
+          return s_vcb_last < VP_CB_BANKS ? s_vcb_last : 0;
       s_vcb_last = s_vcb_n++; s_vcb_st = st; s_vcb_gen = st->vertex_constants_gen;
       s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2];
       s_vcb_kept = MV_NONE; s_vcb_mvprev = MV_NONE;

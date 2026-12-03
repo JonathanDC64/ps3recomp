@@ -214,7 +214,7 @@ static void drawprint_write(const char* path, const char* hdr)
         }
         /* The bank and block the draw binds: the bytes are today's wherever
          * the chunks put them, so the hashes are too. */
-        u32 cb = (vpcb_has(dr->vcb_slot) && dr->vcb_slot < MAX_DRAWS)
+        u32 cb = (vpcb_has(dr->vcb_slot) && dr->vcb_slot < VP_CB_BANKS)
                      ? dp_hash(vpcb_ptr(dr->vcb_slot, par), VP_CB_STRIDE) : 0;
         u32 fcb = (fpcb_has(dr->cb_slot) && dr->cb_slot < MAX_DRAWS) ? dp_hash(fpcb_ptr(dr->cb_slot, par),
                      (size_t)(FPCB_K + s_fpk_n[dr->cb_slot]) * 16u) : 0;

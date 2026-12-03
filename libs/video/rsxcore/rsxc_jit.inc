@@ -44,7 +44,7 @@ static struct {
 
 /* This batch's banks: 1 a scene draw's, 2 another draw's, 4 moved, 8 its twin moved,
  * 16 counted as shared. */
-static u8 s_jit_bank[MAX_DRAWS];
+static u8 s_jit_bank[VP_CB_BANKS];
 
 /* The radical inverse of i in base b. */
 static float jit_halton(u32 i, u32 b)
@@ -123,7 +123,7 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
     u8 camok[SC_CAMS] = {0};   /* 0 not tested yet, 1 the scene's shape, 2 another */
     for (u32 d = 0; d < n; d++) {
         const D3D12DrawRecord* dr = &draws[d];
-        if (!dr->is_vp || dr->is_clear || dr->vcb_slot >= MAX_DRAWS) continue;
+        if (!dr->is_vp || dr->is_clear || dr->vcb_slot >= VP_CB_BANKS) continue;
         u8 want = 2;
         if (dr->cam && dr->cam <= nc && jit_reads_c03(dr) &&
             (dr->rt_off == T->off || (!(dr->cmask & 0xFu) && dr->zeta == zeta))) {
@@ -141,7 +141,7 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
     }
     for (u32 d = 0; d < n; d++) {
         const D3D12DrawRecord* dr = &draws[d];
-        if (!dr->is_vp || dr->is_clear || dr->vcb_slot >= MAX_DRAWS) continue;
+        if (!dr->is_vp || dr->is_clear || dr->vcb_slot >= VP_CB_BANKS) continue;
         u8* f = &s_jit_bank[dr->vcb_slot];
         if ((*f & 3u) == 3u) {
             s_jit.mixed_d++;
@@ -166,7 +166,7 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
             *f |= 4u;
             s_jit.banks++;
         }
-        if ((dr->mv & 1u) && !(*f & 8u) && dr->vcb_slot + 1u < MAX_DRAWS) {
+        if ((dr->mv & 1u) && !(*f & 8u) && dr->vcb_slot + 1u < VP_CB_BANKS) {
             float* x = (float*)(vpcb_ptr(dr->vcb_slot + 1u, par) + RSX_MAX_VERTEX_CONSTANTS * 16);
             x[4] = jx; x[5] = jy;
             *f |= 8u;
@@ -175,7 +175,7 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
         s_jit.draws++;
     }
     for (u32 d = 0; d < n; d++)
-        if (draws[d].vcb_slot < MAX_DRAWS) s_jit_bank[draws[d].vcb_slot] = 0;
+        if (draws[d].vcb_slot < VP_CB_BANKS) s_jit_bank[draws[d].vcb_slot] = 0;
     s_jit.px[0] = o[0]; s_jit.px[1] = o[1];
     jit_log(&sc);
 }

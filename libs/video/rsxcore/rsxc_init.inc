@@ -418,15 +418,16 @@ static int init_d3d12(u32 width, u32 height)
 
         /* The per-draw constants, x2 parity, in chunks (rc_arena): vp_cb's
          * banks 1024 a chunk, vp_fpcb's draws (b1) 2048 a chunk, two chunks
-         * of each to start and more as frames need them, up to MAX_DRAWS.
+         * of each to start and more as frames need them, up to VP_CB_BANKS
+         * banks and MAX_DRAWS draws.
          * A failure here is silent and catastrophic: vp_record_cb returns early,
          * every draw loses its constants, and the whole scene transforms by
          * zeros -- indistinguishable from a broken vertex program. Say so. */
         bytes = (u64)VP_CB_STRIDE << VP_CB_CHUNK_SHIFT;   /* a parity half of a chunk */
-        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB to start, up to %llu MB (%d draws)%c",
+        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB to start, up to %llu MB (%u banks)%c",
                 (unsigned long long)(bytes * 2 * 2 >> 20),
-                (unsigned long long)((u64)VP_CB_STRIDE * MAX_DRAWS * 2 >> 20), MAX_DRAWS, 10);
-        if (!rc_arena_init(&s_rc_vpcb, "vp_cb", GPU_USE_CONSTANT, bytes, 2, MAX_DRAWS >> VP_CB_CHUNK_SHIFT))
+                (unsigned long long)((u64)VP_CB_STRIDE * VP_CB_BANKS * 2 >> 20), VP_CB_BANKS, 10);
+        if (!rc_arena_init(&s_rc_vpcb, "vp_cb", GPU_USE_CONSTANT, bytes, 2, VP_CB_BANKS >> VP_CB_CHUNK_SHIFT))
             fprintf(stderr, "[VPCB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
         rc_arena_init(&s_rc_fpcb, "vp_fpcb", GPU_USE_CONSTANT, (u64)VP_FPCB_STRIDE << VP_FPCB_CHUNK_SHIFT,
                       2, MAX_DRAWS >> VP_FPCB_CHUNK_SHIFT);

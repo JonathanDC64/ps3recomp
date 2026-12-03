@@ -55,7 +55,7 @@ static void mvt_state(gpu_cmd* c, gpu_state to)
 static int mvt_ready(u32 w, u32 h)
 {
     if (GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h) return 1;
-    if (!w || !h || !s_rc_dev) return 0;
+    if (!w || !h || !s_rc_dev || s_mvt.failed) return 0;   /* (after a failure: not again for each draw) */
     rc_grave_tex(&s_mvt.tex);   /* the open list may still use it (its view goes with it) */
     s_mvt.rtv.id = 0;
     s_mvt.drawn = 0;
@@ -77,8 +77,9 @@ static int mvt_ready(u32 w, u32 h)
         s_mvt.rtv = gpu_view_get(s_rc_dev, &rv);
     }
     if (!GPU_VALID(s_mvt.tex) || !s_mvt.rtv.id) {
-        if (!s_mvt.failed) printf("[D3D12] RSX_MV: no %ux%u velocity target: twin draws are left out\n", w, h);
+        printf("[D3D12] RSX_MV: no %ux%u velocity target: no twin draws from here on\n", w, h);
         s_mvt.failed = 1;
+        s_mv_no_target = 1;   /* (mv_pick: no more twins) */
         rc_grave_tex(&s_mvt.tex);
         s_mvt.rtv.id = 0;
         return 0;

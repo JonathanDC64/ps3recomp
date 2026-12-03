@@ -34,6 +34,9 @@
  * of two, so a draw finds its chunk with a shift, not a divide. */
 #define VP_CB_CHUNK_SHIFT 10
 #define VP_CB_CHUNK_MASK  ((1u << VP_CB_CHUNK_SHIFT) - 1u)
+/* Banks a frame may number: one a draw, and with RSX_MV a twin's second
+ * (rsxc_mv.inc). The chunks are made as frames need them. */
+#define VP_CB_BANKS       (2u * MAX_DRAWS)
 /* b1 per-draw FP slot, in float4s: rsx_texscale[16], rsx_alphatest, then the
  * program's inline constants fp_constants[FPCB_KMAX]. (17 + 128) * 16 = 2320 B,
  * rounded up to D3D12's 256-byte CBV alignment. */
