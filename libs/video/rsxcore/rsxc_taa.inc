@@ -42,8 +42,10 @@
  *
  * No table region of its own: TAA runs in place of SMAA and FXAA, so passes
  * 1 and 2 use SMAA's two 3-wide tables of the batch's half and pass 3 the AA
- * table. With RSX_AA other than 3 nothing here runs, so the commands are the
- * same as before.
+ * table. With RSX_AA other than 3 and 4 nothing here runs, so the commands are
+ * the same as before. RSX_AA=4 (rsxc_ffx.inc) shares pass 1 (motion, with its
+ * own flag), the scene's inputs and this file's pipelines, and runs the whole
+ * of TAA where FSR cannot run; s_taa.by says which of them made the history.
  *
  * RSX_TAA_LOG=1: every 600 runs (=n: every n), how often the history was followed and why
  * it was not. On rf_vp_pass's thread.
@@ -52,7 +54,8 @@
 #define TAA_FMT     GPU_FORMAT_R16G16B16A16_FLOAT
 #define TAA_ST_RUNS 600u
 
-static int taa_wants(void) { return aa_mode() == 3 && !knob_aa_at_present(); }
+/* RSX_AA=4 (FSR, rsxc_ffx.inc) needs the same jitter, velocity and cameras, and runs TAA where it cannot run. */
+static int taa_wants(void) { return (aa_mode() == 3 || aa_mode() == 4) && !knob_aa_at_present(); }
 
 static struct {
     gpu_layout   lay3, lay1;
@@ -63,7 +66,8 @@ static struct {
     gpu_state    st[4];
     u32          w, h, made;
     int          hcur;                      /* tex[1 + hcur] holds the last run's history */
-    int          hok;                       /* ... and the last presented scene ran TAA */
+    int          hok;                       /* ... and the last presented scene ran TAA (or FSR) */
+    int          by;                        /* who made that history last: 3 TAA, 4 FSR (rsxc_ffx.inc; it keeps its own) */
     u32          fmt;                       /* T's format at the last run */
     u32          runs, follow, vel, nofar, nolast, skipped, lines;
 } s_taa;
@@ -71,7 +75,8 @@ static struct {
 static const char rsx_taa_src[] =
     "cbuffer K : register(b0) { float4 b0, b1, b2, b3; float4 sz; float4 zk; float4 o0; float4 o1; };\n"
     /* b0-b3: (NDC x, NDC y, stored depth, 1) to the last frame's clip place, rows;
-     * sz: T's w, h, flags (1 history, 2 velocity), FP16 T; zk: zk0, zk1 (view depth = zk0 / (zk1 - d));
+     * sz: T's w, h, flags (1 history, 2 velocity, 4 FSR's motion: no 3 x 3 search, 0 where none), FP16 T;
+     * zk: zk0, zk1 (view depth = zk0 / (zk1 - d));
      * o0: blend, tolerance, sharpness (linear; 0 none), gamma */
     "Texture2D<float4> t0 : register(t0);\n"
     "Texture2D<float4> t1 : register(t1);\n"
@@ -92,21 +97,25 @@ static const char rsx_taa_src[] =
     "{\n"
     "    const int2 p = int2(pos.xy);\n"
     "    const int2 hi = int2(sz.xy) - 1;\n"
+    "    const uint fl = (uint)sz.z;\n"
     "    int2 q = p;\n"
     "    float dq = t0.Load(int3(p, 0)).x;\n"
-    "    [unroll] for (int y = -1; y <= 1; y++)\n"
-    "        [unroll] for (int x = -1; x <= 1; x++) {\n"
-    "            const int2 s = clamp(p + int2(x, y), int2(0, 0), hi);\n"
-    "            const float d = t0.Load(int3(s, 0)).x;\n"
-    "            if (d < dq) { dq = d; q = s; }\n"
-    "        }\n"
+    /* FSR (flag 4) dilates the depth on its own, so its motion is the pixel's */
+    "    if (!(fl & 4u)) {\n"
+    "        [unroll] for (int y = -1; y <= 1; y++)\n"
+    "            [unroll] for (int x = -1; x <= 1; x++) {\n"
+    "                const int2 s = clamp(p + int2(x, y), int2(0, 0), hi);\n"
+    "                const float d = t0.Load(int3(s, 0)).x;\n"
+    "                if (d < dq) { dq = d; q = s; }\n"
+    "            }\n"
+    "    }\n"
     "    const float vq = view_z(dq);\n"
-    "    const uint fl = (uint)sz.z;\n"
-    "    if (!(fl & 1u)) return float4(4096.0, 0.0, 0.0, vq);\n"
+    "    const float none = (fl & 4u) ? 0.0 : 4096.0;\n"   /* where there is no motion: TAA's marker, FSR's zero */
+    "    if (!(fl & 1u)) return float4(none, 0.0, 0.0, vq);\n"
     "    const float2 uv = (float2(p) + 0.5) / sz.xy;\n"
     "    const float4 c = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, dq, 1.0);\n"
     "    const float4 l = float4(dot(b0, c), dot(b1, c), dot(b2, c), dot(b3, c));\n"
-    "    if (l.w <= 1e-6) return float4(4096.0, 0.0, 0.0, vq);\n"
+    "    if (l.w <= 1e-6) return float4(none, 0.0, 0.0, vq);\n"
     "    float2 puv = float2(l.x / l.w * 0.5 + 0.5, 0.5 - l.y / l.w * 0.5);\n"
     "    if (fl & 2u) {\n"
     "        const float2 v = t1.Load(int3(q, 0)).xy;\n"
@@ -218,20 +227,26 @@ static const char rsx_taa_src[] =
     "    return float4(max(e, 0.0), 1.0);\n"
     "}\n";
 
+/* The passes' two layouts' descriptions (FSR's, rsxc_ffx.inc, are the same). */
+static void taa_lay_descs(gpu_layout_desc* l3, gpu_layout_desc* l1)
+{
+    memset(l3, 0, sizeof *l3);
+    l3->nslots = 2;
+    l3->slot[0] = lay_slot(GPU_SLOT_TABLE_TEX, 0, 3, GPU_VIS_PIXEL);   /* SMAA's 3-wide tables */
+    l3->slot[1] = lay_slot(GPU_SLOT_CONST32, 0, 32, GPU_VIS_PIXEL);
+    l3->nstatic = 1;
+    l3->statics[0] = pass_sampler(GPU_FILTER(1, 1, 1, 0), 0);
+    *l1 = *l3;
+    l1->slot[0] = lay_slot(GPU_SLOT_TABLE_TEX, 0, 1, GPU_VIS_PIXEL);   /* the AA table */
+}
+
 static int taa_ready(void)
 {
     if (s_taa.motion.v && s_taa.resolve.v && s_taa.out[0].v && s_taa.out[1].v) return 1;
     if (s_taa.failed || !s_rc_dev || !GPU_VALID(s_rc_srv_pool)) return 0;
     s_taa.failed = 1;   /* until it is made */
     gpu_layout_desc l3, l1;
-    memset(&l3, 0, sizeof l3);
-    l3.nslots = 2;
-    l3.slot[0] = lay_slot(GPU_SLOT_TABLE_TEX, 0, 3, GPU_VIS_PIXEL);   /* SMAA's 3-wide tables */
-    l3.slot[1] = lay_slot(GPU_SLOT_CONST32, 0, 32, GPU_VIS_PIXEL);
-    l3.nstatic = 1;
-    l3.statics[0] = pass_sampler(GPU_FILTER(1, 1, 1, 0), 0);
-    l1 = l3;
-    l1.slot[0] = lay_slot(GPU_SLOT_TABLE_TEX, 0, 1, GPU_VIS_PIXEL);   /* the AA table */
+    taa_lay_descs(&l3, &l1);
     const size_t n = sizeof rsx_taa_src - 1;
     const u32 fl = GPU_SC_NO_CACHE | GPU_SC_OPTIMIZE;
     gpu_shader vs3 = sc_shader_for(&l3, GPU_SC_VS, rsx_taa_src, n, "rsx_taa", "vs_main", fl);
@@ -343,7 +358,7 @@ static void taa_count(int follow, int vel, int mv_far)
 {
     s_taa.runs++;
     if (follow) { s_taa.follow++; if (vel) s_taa.vel++; }
-    else if (!s_taa.hok) s_taa.nolast++;
+    else if (!s_taa.hok || s_taa.by != 3) s_taa.nolast++;
     else if (!mv_far) s_taa.nofar++;
     static int lg = -1;
     PS3_KNOB(lg, ps3_env_int("RSX_TAA_LOG", 0));
@@ -365,6 +380,43 @@ static void taa_mul4(const double* a, const double* b, double* o)
             for (int k = 0; k < 4; k++) v += a[i * 4 + k] * b[k * 4 + j];
             o[i * 4 + j] = v;
         }
+}
+
+/* Pass 1's inputs in the AA table's first three slots (at3 + 0 depth, + 1 the
+ * twin velocity or the 1 x 1, + 2 the 1 x 1): shared with FSR (rsxc_ffx.inc).
+ * The depth and the velocity target are already shader resources. */
+static void taa_motion_in(const SceneCam* sc, int vel, u32 at3)
+{
+    srv_write(at3 + 0, s_zeta[sc->z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
+    srv_write(at3 + 1, vel ? s_mvt.tex : s_taa.tex[3], vel ? MVT_FORMAT : TAA_FMT, GPU_SWIZZLE_IDENTITY);
+    srv_write(at3 + 2, s_taa.tex[3], TAA_FMT, GPU_SWIZZLE_IDENTITY);
+}
+
+/* Pass 1, motion, into s_taa.tex[0]: fills k[0..21] (the caller zeroed k and
+ * set k[24..27]) and draws. follow: the camera's matrix is used (the history
+ * is followed), vel: the twin velocity too; extra: more flag bits (4: FSR's).
+ * Leaves tex[0] a shader resource. */
+static void taa_motion_pass(const SceneCam* sc, const OffRT* r, int follow, int vel, u32 extra, const float* mv_m,
+                            u32 at3, float* k)
+{
+    if (follow) {
+        /* (NDC x, NDC y, stored depth, 1) to the last frame's clip place:
+         * mv_m x (m x mi). The scene camera's own c0-c3 (sc->m, sc->mi) are
+         * the unjittered ones, and the history is the unjittered picture. */
+        double m[16], mi[16], mvm[16], a[16], b[16];
+        for (int i = 0; i < 16; i++) { m[i] = sc->m[i]; mi[i] = sc->mi[i]; mvm[i] = mv_m[i]; }
+        taa_mul4(m, mi, a);
+        taa_mul4(mvm, a, b);
+        for (int i = 0; i < 16; i++) k[i] = (float)b[i];
+    }
+    k[16] = (float)r->hw; k[17] = (float)r->hh;
+    k[18] = (float)((follow ? 1u : 0u) | (follow && vel ? 2u : 0u) | extra);
+    k[19] = r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT ? 1.0f : 0.0f;
+    k[20] = sc->zk[0]; k[21] = sc->zk[1];
+    gpu_cmd* const c = s_rc_cmd;
+    taa_state(c, 0, GPU_STATE_RENDER_TARGET);
+    taa_draw(c, s_taa.rtv[0], r->hw, r->hh, s_taa.lay3, s_taa.motion, at3 + 0, k);
+    taa_state(c, 0, GPU_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 /* The passes on T (sc->t, aa_pick's target), at the split: par the batch's
@@ -395,7 +447,7 @@ static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, i
     }
     gpu_cmd* const c = s_rc_cmd;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == r->hw && s_mvt.h == r->hh;
-    const int follow = s_taa.hok && mv_far && s_taa.fmt == r->dxgi;
+    const int follow = s_taa.hok && s_taa.by == 3 && mv_far && s_taa.fmt == r->dxgi;
     taa_count(follow, follow && vel, mv_far);
     const int prev = 1 + s_taa.hcur, cur = 1 + (s_taa.hcur ^ 1);
     const u32 at3 = smaa_srv(), at1 = aa_srv();   /* (s_rf_par's: this batch's half) */
@@ -409,9 +461,7 @@ static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, i
      * one SMAA never writes (its windows' unused third): it gets the 1 x 1
      * texture that is never dropped, so SMAA after TAA binds no dropped one.
      * The others SMAA and FXAA write again before each of their draws. */
-    srv_write(at3 + 0, s_zeta[sc->z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
-    srv_write(at3 + 1, vel ? s_mvt.tex : s_taa.tex[3], vel ? MVT_FORMAT : TAA_FMT, GPU_SWIZZLE_IDENTITY);
-    srv_write(at3 + 2, s_taa.tex[3], TAA_FMT, GPU_SWIZZLE_IDENTITY);
+    taa_motion_in(sc, vel, at3);
     srv_write(at3 + 3, r->snap_tex, (gpu_format)r->dxgi, GPU_SWIZZLE_IDENTITY);
     srv_write(at3 + 4, s_taa.tex[0], TAA_FMT, GPU_SWIZZLE_IDENTITY);
     srv_write(at3 + 5, s_taa.tex[prev], TAA_FMT, GPU_SWIZZLE_IDENTITY);
@@ -419,25 +469,9 @@ static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, i
 
     float k[32];
     memset(k, 0, sizeof k);
-    if (follow) {
-        /* (NDC x, NDC y, stored depth, 1) to the last frame's clip place:
-         * mv_m x (m x mi). The scene camera's own c0-c3 (sc->m, sc->mi) are
-         * the unjittered ones, and the history is the unjittered picture. */
-        double m[16], mi[16], mvm[16], a[16], b[16];
-        for (int i = 0; i < 16; i++) { m[i] = sc->m[i]; mi[i] = sc->mi[i]; mvm[i] = mv_m[i]; }
-        taa_mul4(m, mi, a);
-        taa_mul4(mvm, a, b);
-        for (int i = 0; i < 16; i++) k[i] = (float)b[i];
-    }
-    k[16] = (float)r->hw; k[17] = (float)r->hh;
-    k[18] = (float)((follow ? 1u : 0u) | (follow && vel ? 2u : 0u));
-    k[19] = fp16 ? 1.0f : 0.0f;
-    k[20] = sc->zk[0]; k[21] = sc->zk[1];
     k[24] = blend; k[25] = tol; k[26] = sharp > 0.0f ? exp2f(-sharp) : 0.0f; k[27] = gamma;
     /* 1. motion */
-    taa_state(c, 0, GPU_STATE_RENDER_TARGET);
-    taa_draw(c, s_taa.rtv[0], r->hw, r->hh, s_taa.lay3, s_taa.motion, at3 + 0, k);
-    taa_state(c, 0, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    taa_motion_pass(sc, r, follow, vel, 0u, mv_m, at3, k);
     /* 2. resolve, into the other history */
     /* (the copy is a shader resource since off_rt_snapshot) */
     taa_state(c, cur, GPU_STATE_RENDER_TARGET);
@@ -450,6 +484,7 @@ static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, i
     if (vel) mvt_state(c, vst);
     s_taa.hcur ^= 1;
     s_taa.hok = 1;
+    s_taa.by = 3;
     s_taa.fmt = r->dxgi;
     return 1;
 }
