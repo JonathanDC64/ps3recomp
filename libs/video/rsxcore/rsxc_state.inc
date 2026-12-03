@@ -161,8 +161,12 @@ typedef struct {
     u32   pso_serial;
     /* RSX_MV (rsxc_mv.inc): mv 1 when bank vcb_slot + 1 holds the vertex
      * constants of this draw's match in the last scene (mv_prev, its kept
-     * bank there); mv_key its mesh (0: not a candidate), mv_first its first. */
+     * bank there); mv_key its mesh (0: not a candidate), mv_first its first,
+     * mv_res how far (m) the match was from where this one stood then;
+     * mv bit 1 its twin pipeline (mv_pick), bit 2 its match taken by a nearer
+     * draw (mv_claims). */
     u32   mv, mv_key, mv_first, mv_prev;
+    float mv_res;
     /* rsxc_scene.inc: this draw's perspective camera, its index + 1 in its
      * batch's list (s_sc_rec), or 0. */
     u32   cam;
