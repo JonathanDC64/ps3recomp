@@ -31,7 +31,7 @@ struct rsx_state;
  *                     (rsxc_shader_key(0, ...)).
  *  rsxc_shader_hdr    rsx_d3d12_shader_hdr: the HDR variant hdrv, in place.
  *  rsxc_shader_fx     (no export has it) the effects-quality variant fxv, in
- *                     place; see FXV_BOX and FXV_LINE.
+ *                     place; see FXV_BOX, FXV_LINE and FXV_PCF.
  *  rsxc_shader_key    rsx_d3d12_shader_key: the .dxbc cache key of a text.
  *  rsxc_program_hash64  rsx_d3d12_program_hash64: the pipeline index's
  *                     fingerprint of a program.
@@ -62,6 +62,17 @@ int rsxc_shader_hdr(char* hlsl, u32 cap, u32 hdrv);
 #define FXV_BOX  0x01000000u
 #define FXV_LINE 0x02000000u
 #define FXV_ALL  0x04000000u
+/* FXV_PCF (RSX_SHADOW_SOFT, dr_pcfv in rsxc_fp.inc; a port's "Shadow edges:
+ * Soft" row), apart from the three above: every depth-compare tap of the
+ * program becomes a rotated 9-tap filter (fx_pcf in rsxc_shader.c). Its low
+ * 12 bits are the shadow map's host size over its guest size in percent
+ * (25-800), bits 12-15 the atlas cells a side (1-15), bits 16-23 the kernel's
+ * step in tenths of a guest texel (1-255). */
+#define FXV_PCF  0x08000000u
+#define FXV_PCF_MAKE(pct, cells, rad) (FXV_PCF | ((u32)(pct) & 0xFFFu) | (((u32)(cells) & 0xFu) << 12) |                                        (((u32)(rad) & 0xFFu) << 16))
+#define FXV_PCF_PCT(v)    ((v) & 0xFFFu)
+#define FXV_PCF_CELLS(v)  (((v) >> 12) & 0xFu)
+#define FXV_PCF_RADIUS(v) (((v) >> 16) & 0xFFu)
 int rsxc_shader_fx(char* hlsl, u32 cap, u32 fxv);
 u64 rsxc_shader_key(int fragment, const char* hlsl);
 u64 rsxc_program_hash64(int fragment, const u8* ucode, u32 ucode_len);
