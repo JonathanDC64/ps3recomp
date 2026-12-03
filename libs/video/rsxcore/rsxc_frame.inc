@@ -177,6 +177,18 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
+            /* RSX_AA=3, TAA (rsxc_taa.inc): the scene and its camera, on aa_pick's
+             * target. A presented scene it does not run on starts its history
+             * again. */
+            SceneCam taa_sc;
+            int taa = 0;
+            if (aa_t >= 0 && taa_wants()) {
+                int why = SC_RUN;
+                taa = scene_pick(draws, j->n, j->par, &taa_sc, &why) && taa_sc.t == aa_t;
+            }
+            int taa_hok = 0;
+            if (taa) taa_hok = taa_take();
+            else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
             /* RSX_MBLUR: the draw its blur replaces (rsxc_mblur.inc), or ~0u. */
             const u32 mb_at = mb_pick(draws, j->n, j->present);
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
@@ -227,7 +239,7 @@ static void rf_vp_pass(RfJob* const j)
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if (aa_run_rt(aa_t)) rebind = 1;
+                    if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
                 }
                 /* RSX_MBLUR: its passes in place of the title's blur (when they
