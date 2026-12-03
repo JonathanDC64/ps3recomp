@@ -26,6 +26,8 @@ typedef struct RfJob {
     const RcZqEv* ev;           /* the batch's ZPASS events, as zq_counted_in reads them */
     int zq_nev, zq_on_start;
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
+    float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
+    int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
 } RfJob;
 static RfJob s_rf_job;
 static int s_rf_at_flip;        /* render_frame is at a guest flip (d3d12_fifo_flip) */
@@ -323,9 +325,8 @@ static void rf_vp_pass(RfJob* const j)
                     cur_zro = wro;
                     cur_nocol = nocol;
                     cur_mv = wmv;
-                    if (wmv && !mv_clr) {   /* no motion where no twin draws */
-                        static const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        gpu_cmd_clear_color(rc, s_mvt.rtv, zero, NULL);
+                    if (wmv && !mv_clr) {   /* MV_UNSET where no twin draws */
+                        gpu_cmd_clear_color(rc, s_mvt.rtv, k_mv_unset, NULL);
                         mv_clr = 1;
                         s_mvt.drawn = 1;
                     }
@@ -660,7 +661,8 @@ static void rf_vp_pass(RfJob* const j)
                 gpu_cmd_set_scissor(rc, &sc);
             }
             /* RSX_MV_VIEW: the velocity target over the frame. */
-            if (j->present) mv_view(rc, &disp_pass, j->par, s_d3d.host_w, s_d3d.host_h);
+            if (j->present && (mv_clr || j->mv_far))   /* (no twins but the camera's matrix: all far) */
+                mv_view(rc, &disp_pass, j->par, j->mv_far ? j->mv_m : NULL, !mv_clr, s_d3d.host_w, s_d3d.host_h);
             mv_pass_log(mv_sw, mv_twins);
         }
     }
@@ -2140,6 +2142,8 @@ rtt_dump_done:;
     j->zq_nev = s_zq_nev;
     j->zq_on_start = s_zq_on_start;
     j->ev = s_zq_ev;
+    j->mv_far = s_mv_cm.m_ok;
+    memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */
         s_rf_inl++;
