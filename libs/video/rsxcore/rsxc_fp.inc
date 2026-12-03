@@ -746,7 +746,8 @@ static int fx_fp_named(int w, u32 fp)
  * resolution (RSX_SHADOW_SCALE, or the render scale the map follows without
  * it); the taps stay in their cell of an atlas RSX_SHADOW_SOFT_CELLS (default
  * 1, the whole map; the port names Demon's Souls's 2x2 of cascades) a side.
- * The scale is the first shadow unit's surface's (tex_z, from the pre-pass).
+ * The scale is the first shadow unit's surface's (tex_z, from the pre-pass);
+ * a draw with no depth surface bound on a shadow unit gets no variant.
  * 0 with the knob off, so no variant and no text change. Integrated GPUs keep
  * their atlas cap (RSX_SHADOW_MAX, zeta_shadow_pct), which bounds the step. */
 static u32 zeta_scale_pct(int slot);   /* rsxc_targets.inc */
@@ -759,9 +760,10 @@ static u32 dr_pcfv(const D3D12DrawRecord* dr)
     if (!m) return 0;
     PS3_KNOB(cells, ps3_env_int("RSX_SHADOW_SOFT_CELLS", 1));
     PS3_KNOB(rad, ps3_env_int("RSX_SHADOW_SOFT_RADIUS", 15));
-    u32 pct = 100;
+    u32 pct = 0;   /* (tex_z: only the units the program samples, so stale state on another unit is no shadow) */
     for (int u = 0; u < RSX_FP_UNITS; u++)
         if (((m >> u) & 1u) && dr->tex_z[u] >= 0) { pct = zeta_scale_pct(dr->tex_z[u]); break; }
+    if (!pct) return 0;
     if (pct < 25) pct = 25;
     if (pct > 800) pct = 800;
     return FXV_PCF_MAKE(pct, cells < 1 ? 1 : cells > 15 ? 15 : cells, rad < 1 ? 1 : rad > 255 ? 255 : rad);
