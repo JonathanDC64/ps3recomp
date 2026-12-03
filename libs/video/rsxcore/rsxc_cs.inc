@@ -9,13 +9,15 @@
  * The light. The batch's shadow pass is its depth-only draws into a depth
  * surface that is not the scene's, before the point; each viewport rect in
  * it is a cell of the atlas (Demon's Souls: four, near to far, each a
- * perspective-warped light view). A cell's camera is its first draw's
- * c0-c3 and viewport z lane, read back from that draw's constant bank
+ * perspective-warped light view). A cell's camera is the c0-c3 and
+ * viewport z lane most of its draws use, read back from their constant bank
  * (vpcb_ptr; a few banks a batch). A light view's rows 0, 1 and 3 do not
  * change along the light's direction, so the direction is cross(row 0,
  * row 1), its sign the one that brings stored depth down (toward the light).
  * A cell whose row 3 is not at right angles to it (a spot light, a point of
- * view) is no directional light: no contact shadows that batch.
+ * view) is no directional light, and one whose light is not the most
+ * draws' is another's: both are left out (cs_begin), the batch without
+ * contact shadows only when no cell is left.
  *
  * Passes (pixel shaders, a full-screen triangle each, at T's size):
  *  1. The atlas test into an R8 target (RSX_CS_HALF=1: at half size, each
@@ -51,6 +53,8 @@
  */
 
 #define CS_CELLS   4
+#define CS_SEEN    8    /* viewports looked at in the atlas */
+#define CS_MATS    8    /* distinct matrices tallied in each */
 #define CS_LOG_MAX 40
 
 static int knob_cs(void)     { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_CS", 0)); return v == 1 ? 1 : 0; }
@@ -60,7 +64,7 @@ typedef struct {
     double m[16];          /* the cell's clip transform, rows */
     float  zs, zo;         /* its viewport z lane */
     u32    vx, vy, vw, vh; /* its viewport rect (the atlas's guest pixels) */
-    u32    draw;           /* its first draw (op) */
+    u32    draw;           /* its first draw with them (op) */
 } CsCell;
 
 static struct {
@@ -80,7 +84,7 @@ static struct {
     int          ncell;
     CsCell       cell[CS_CELLS];
     double       L[3];        /* toward the light, unit */
-    float        spread;      /* the cells' directions' largest angle from cell 0's (degrees) */
+    float        spread;      /* the kept cells' largest angle from L (degrees) */
     /* the log */
     u32          log_key[4];
     int          log_valid, log_n;
@@ -305,9 +309,9 @@ static void cs_cross(const double* a, const double* b, double* o)
     o[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-/* A cell's direction toward the light (unit), seen from place pos; 0 when
+/* A cell's direction toward the light (unit); 0 when
  * the cell is no directional light. */
-static int cs_dir(const CsCell* e, const float* pos, double* L)
+static int cs_dir(const CsCell* e, double* L)
 {
     const double* M = e->m;
     double d[3];
@@ -315,8 +319,11 @@ static int cs_dir(const CsCell* e, const float* pos, double* L)
     const double ld = sqrt(sc_dot3(d, d)), l3 = sqrt(sc_dot3(&M[12], &M[12]));
     if (!(ld > 1e-12) || !(l3 > 1e-12)) return 0;
     if (fabs(sc_dot3(&M[12], d)) > 0.05 * l3 * ld) return 0;
-    const double wc = M[12] * pos[0] + M[13] * pos[1] + M[14] * pos[2] + M[15];
-    const double g = e->zs * sc_dot3(&M[8], d) * (wc < 0.0 ? -1.0 : 1.0);   /* stored depth's change along d */
+    /* Stored depth's change along d: z / w with w unchanged along d, and w
+     * above 0 wherever the cell draws (not w at the camera, which a warped
+     * light view can put behind its eye, the sign then flipping as the
+     * camera turned). */
+    const double g = e->zs * sc_dot3(&M[8], d);
     if (g == 0.0) return 0;
     for (int k = 0; k < 3; k++) L[k] = (g > 0.0 ? -d[k] : d[k]) / ld;
     return 1;
@@ -357,7 +364,14 @@ static void cs_begin(const D3D12DrawRecord* draws, u32 ndraws, const SceneCam* s
     const u32 sz = sc->z >= 0 ? s_zeta[sc->z].off : 0u;
     s_cs.ncell = 0;
     s_cs.z = -1;
-    for (u32 d = 0; d < n && s_cs.ncell < CS_CELLS; d++) {
+    /* Every atlas draw before the point, by viewport, each viewport's
+     * matrices tallied: a cell's transform is the one most of its draws use
+     * (the first draw alone can be one that is not the light's, and that
+     * frame's cells then disagreed, the pass off, the shadow under the
+     * player coming and going with the camera). */
+    static struct { CsCell e; u32 n; } cand[CS_SEEN][CS_MATS];
+    int nm[CS_SEEN], nv = 0;
+    for (u32 d = 0; d < n; d++) {
         const D3D12DrawRecord* dr = &draws[d];
         if (!dr->is_vp || dr->is_clear || !dr->zfmt || dr->zeta == sz || (dr->depth & 3u) != 3u) continue;
         if (dr->rt_off == s_d3d.off_rt[sc->t].off) continue;
@@ -366,34 +380,82 @@ static void cs_begin(const D3D12DrawRecord* draws, u32 ndraws, const SceneCam* s
         const ZetaRT* Z = &s_zeta[z];
         if (Z->w < 256 || Z->w != Z->h) continue;   /* (a shadow atlas is square) */
         if (dr->vp_w < 2 || dr->vp_h < 2 || dr->vp_x + dr->vp_w > Z->w || dr->vp_y + dr->vp_h > Z->h) continue;
-        int seen = 0;
-        for (int i = 0; i < s_cs.ncell && !seen; i++)
-            seen = s_cs.cell[i].vx == dr->vp_x && s_cs.cell[i].vy == dr->vp_y &&
-                   s_cs.cell[i].vw == dr->vp_w && s_cs.cell[i].vh == dr->vp_h;
-        if (seen || !vpcb_has(dr->vcb_slot)) continue;
+        if (!vpcb_has(dr->vcb_slot)) continue;
+        int v = 0;
+        while (v < nv && !(cand[v][0].e.vx == dr->vp_x && cand[v][0].e.vy == dr->vp_y &&
+                           cand[v][0].e.vw == dr->vp_w && cand[v][0].e.vh == dr->vp_h)) v++;
+        if (v == nv) {
+            if (nv == CS_SEEN) continue;
+            nm[nv++] = 0;
+        }
         const u8* b = vpcb_ptr(dr->vcb_slot, par);
         float c[16], vz[8];
         memcpy(c, b, sizeof c);
         memcpy(vz, b + RSX_MAX_VERTEX_CONSTANTS * 16, sizeof vz);
-        CsCell* e = &s_cs.cell[s_cs.ncell];
+        CsCell t;
         for (int r = 0; r < 4; r++)
-            for (int j = 0; j < 4; j++) e->m[r * 4 + j] = c[j * 4 + r];
-        e->zs = vz[2]; e->zo = vz[6];
-        e->vx = dr->vp_x; e->vy = dr->vp_y; e->vw = dr->vp_w; e->vh = dr->vp_h;
-        e->draw = d;
+            for (int j = 0; j < 4; j++) t.m[r * 4 + j] = c[j * 4 + r];
+        t.zs = vz[2]; t.zo = vz[6];
+        t.vx = dr->vp_x; t.vy = dr->vp_y; t.vw = dr->vp_w; t.vh = dr->vp_h;
+        t.draw = d;
+        int k = 0;
+        while (k < nm[v] && !(cand[v][k].e.zs == t.zs && cand[v][k].e.zo == t.zo &&
+                              !memcmp(cand[v][k].e.m, t.m, sizeof t.m))) k++;
+        if (k < nm[v]) { cand[v][k].n++; continue; }
+        if (k == CS_MATS) continue;
+        cand[v][k].e = t;
+        cand[v][k].n = 1;
+        nm[v]++;
         s_cs.z = z;
-        s_cs.ncell++;
     }
-    if (!s_cs.ncell) { cs_log("no shadow pass before the point"); return; }
-    if (!cs_dir(&s_cs.cell[0], sc->pos, s_cs.L)) { cs_log("the shadow light is not directional"); return; }
+    if (!nv) { cs_log("no shadow pass before the point"); return; }
+    /* Each viewport's commonest matrix and its light; then the largest set
+     * of viewports agreeing within 2 degrees (by draws) is the light's, the
+     * others (another light's, or none) are left out. */
+    CsCell pick[CS_SEEN];
+    u32 w[CS_SEEN];
+    double Lv[CS_SEEN][3];
+    int ok[CS_SEEN], nok = 0;
+    for (int v = 0; v < nv; v++) {
+        int best = 0;
+        for (int k = 1; k < nm[v]; k++)
+            if (cand[v][k].n > cand[v][best].n) best = k;
+        pick[v] = cand[v][best].e;
+        w[v] = cand[v][best].n;
+        ok[v] = cs_dir(&pick[v], Lv[v]);
+        nok += ok[v];
+    }
+    if (!nok) { cs_log("the shadow light is not directional"); return; }
+    int seed = -1;
+    u32 top = 0;
+    for (int i = 0; i < nv; i++) {
+        if (!ok[i]) continue;
+        u32 sum = 0;
+        for (int j = 0; j < nv; j++)
+            if (ok[j] && sc_dot3(Lv[i], Lv[j]) >= 0.99939082701909573) sum += w[j];   /* (cos 2 degrees) */
+        if (sum > top) { top = sum; seed = i; }
+    }
+    for (int k = 0; k < 3; k++) s_cs.L[k] = Lv[seed][k];
     s_cs.spread = 0.0f;
-    for (int i = 1; i < s_cs.ncell; i++) {
-        double Li[3];
-        if (!cs_dir(&s_cs.cell[i], sc->pos, Li)) { cs_log("a shadow cell is not directional"); return; }
-        const double a = acos(fmax(-1.0, fmin(1.0, sc_dot3(Li, s_cs.L)))) * 57.29577951308232;
+    int left = 0;
+    for (int v = 0; v < nv; v++) {
+        const double a = ok[v] ? acos(fmax(-1.0, fmin(1.0, sc_dot3(Lv[v], s_cs.L)))) * 57.29577951308232 : 180.0;
+        if (a > 2.0 || s_cs.ncell == CS_CELLS) { left++; continue; }
         if (a > s_cs.spread) s_cs.spread = (float)a;
+        s_cs.cell[s_cs.ncell++] = pick[v];
     }
-    if (s_cs.spread > 2.0f) { cs_log("the shadow cells disagree on the light"); return; }
+    if (left && knob_cs_log() > 0) {   /* (the cells left out: why, for a report) */
+        static int said;
+        if (knob_cs_log() > 1 || said < CS_LOG_MAX) {
+            said++;
+            printf("[CS] %d of %d cells left out:", left, nv);
+            for (int v = 0; v < nv; v++)
+                printf(" %u@%u,%u %ux%u x%u %s(%.3f %.3f %.3f)", pick[v].draw, pick[v].vx, pick[v].vy, pick[v].vw,
+                       pick[v].vh, w[v], ok[v] ? "" : "not directional ", ok[v] ? Lv[v][0] : 0.0,
+                       ok[v] ? Lv[v][1] : 0.0, ok[v] ? Lv[v][2] : 0.0);
+            printf("%c", 10);
+        }
+    }
     const OffRT* r = &s_d3d.off_rt[sc->t];
     if (!cs_ready() || !cs_targets((r->hw + (u32)s_cs.half) >> s_cs.half, (r->hh + (u32)s_cs.half) >> s_cs.half) || !GPU_VALID(s_zeta[s_cs.z].tex)) { cs_log("no passes or targets"); return; }
     cs_log(NULL);

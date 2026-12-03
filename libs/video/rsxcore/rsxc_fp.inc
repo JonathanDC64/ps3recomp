@@ -372,12 +372,20 @@ static void psj_finish(void)
  * vectors on, or reaching a new area with them on, brought tens of twins in
  * one frame at 20-47 ms each, and the frame waited for all of them. The
  * twins' vertex shaders are never freed (the VS cache only grows), and each
- * job owns its pixel shader, freed on the render thread (mvb_collect). */
+ * job owns its pixel shader, freed on the render thread (mvb_collect).
+ * RSX_SHADOW_SOFT's variants (FXV_PCF, dr_pcfv) take the same road, their
+ * text compiled there too (hlsl): with the knob turned on, every program that
+ * samples a shadow map wants its variant at once (about 200 in Boletaria, up
+ * to 185 ms each, the load and the first turns of the camera stalling for
+ * seconds). Until one is built its draws keep the original program
+ * (vp_get_fp_pso), the edges hard for those frames. */
 #define MVB_MAX 512
 typedef struct {
     gpu_pipeline_desc pd;
     gpu_shader ps;
     gm_rec rec;
+    char* hlsl;                         /* RSX_SHADOW_SOFT: the text to compile first (pd.ps then), else NULL */
+    size_t hlsl_n;
     int entry;                          /* its VPFPEntry, pending 2 until taken */
     gpu_pipeline pso;
     volatile LONG state;                /* 0 free, 1 queued, 2 building, 3 built */
@@ -402,7 +410,14 @@ static DWORD WINAPI mvb_worker(LPVOID arg)
         for (int i = 0; i < MVB_MAX; i++) {
             MvbJob* j = &s_mvb[i];
             if (j->state != 1 || InterlockedCompareExchange(&j->state, 2, 1) != 1) continue;
-            j->pso = pso_create_cached(&j->pd, &j->rec);
+            if (j->hlsl) {   /* (a soft-edge variant: its text first; none if it fails) */
+                j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
+                free(j->hlsl);
+                j->hlsl = NULL;
+                j->pd.ps = j->ps;
+                j->pso = GPU_VALID(j->ps) ? pso_create_cached(&j->pd, &j->rec) : k_rc_no_pipe;
+            } else
+                j->pso = pso_create_cached(&j->pd, &j->rec);
             InterlockedExchange(&j->state, 3);
             break;
         }
@@ -412,8 +427,11 @@ static DWORD WINAPI mvb_worker(LPVOID arg)
 /* vp_get_fp_pso in the pre-pass, on a twin's miss: the key goes into the
  * cache as pending in the background (2) and the pipeline to the builders.
  * 1 if queued (the caller returns none and the draw keeps its plain
- * pipeline), 0 if not (the frame's batch builds it, as before). */
-static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key)
+ * pipeline), 0 if not (the frame's batch builds it, as before). hlsl: a
+ * soft-edge variant's text, compiled by the builder (copied; pd.ps none and
+ * ps none), else NULL. */
+static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key,
+                   const char* hlsl)
 {
     if (!s_mvb_pass || s_mvb_threads < 0 || !mvb_on()) return 0;
     if (!s_mvb_threads) {
@@ -432,23 +450,36 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
     for (int i = 0; i < MVB_MAX; i++)
         if (s_mvb[i].state == 0) { slot = i; break; }
     if (slot < 0) return 0;
+    char* text = NULL;
+    const size_t tn = hlsl ? strlen(hlsl) : 0;
+    if (hlsl && !(text = (char*)malloc(tn + 1))) return 0;
+    if (text) memcpy(text, hlsl, tn + 1);
     const int at = s_d3d.vp_fp_n;
     VPFPEntry e = *key;
     e.pso = k_rc_no_pipe; e.pending = 2;
     vp_fp_insert(&e);
-    if (s_d3d.vp_fp_n != at + 1) return 0;   /* the cache could not grow */
+    if (s_d3d.vp_fp_n != at + 1) { free(text); return 0; }   /* the cache could not grow */
     MvbJob* j = &s_mvb[slot];
     j->pd = *pd;
     j->ps = ps;
     j->rec = *rec;
+    j->hlsl = text;
+    j->hlsl_n = tn;
     j->entry = at;
     j->pso = k_rc_no_pipe;
     InterlockedIncrement(&s_mvb_live);
     InterlockedExchange(&j->state, 1);
     ReleaseSemaphore(s_mvb_sem, 1, NULL);
-    { static int said;
-      if (said < 1 && ++said)
-          printf("[D3D12] RSX_MV: twins build in the background; their draws keep the plain pipeline until then (RSX_MV_BG)%c", 10); }
+    if (text) {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_SHADOW_SOFT: the soft-edge variants build in the background; their draws keep "
+                   "the original shadow until then (RSX_MV_BG)%c", 10);
+    } else {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_MV: twins build in the background; their draws keep the plain pipeline until then (RSX_MV_BG)%c", 10);
+    }
     return 1;
 }
 
@@ -466,7 +497,9 @@ static void mvb_collect(void)
         e->pending = 0;
         if (!j->pso.v) {
             static int said;
-            if (said < 16 && ++said) printf("[FP] PSO FAIL (fp=0x%08X, motion-vector twin)%c", e->fp_addr, 10);
+            if (said < 16 && ++said)
+                printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
+                       (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original" : "motion-vector twin", 10);
         }
         sc_shader_drop(&j->ps);
         InterlockedExchange(&j->state, 0);
@@ -474,7 +507,7 @@ static void mvb_collect(void)
         took++;
     }
     { static int said;
-      if (took && said < 3 && ++said) printf("[D3D12] RSX_MV: %d twins built in the background%c", took, 10); }
+      if (took && said < 3 && ++said) printf("[D3D12] %d pipelines built in the background (RSX_MV_BG)%c", took, 10); }
 }
 
 /* The fragment programs' texts are rsxc_shader.c's (step C3a): the b1
