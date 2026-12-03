@@ -56,7 +56,7 @@ static int knob_mblur(void)
     PS3_KNOB(on, ps3_env_int("RSX_MBLUR", 0) ? 1 : 0);
     return on;
 }
-static int mb_wants_mv(void) { return knob_mblur(); }
+static int mb_wants_mv(void) { return s_mb_slots && knob_mblur(); }
 
 /* RSX_MBLUR_FP's programs (live). 1 if fp is one. */
 static int mb_fp_named(u32 fp)
@@ -124,6 +124,7 @@ static const char rsx_mblur_src[] =
     "        const float4 l = float4(dot(m0, c), dot(m1, c), dot(m2, c), dot(m3, c));\n"
     "        v = l.w > 1e-6 ? (c.xy - l.xy / l.w) * float2(0.5, -0.5) : float2(0.0, 0.0);\n"
     "    }\n"
+    "    if (any(isnan(v)) || any(isinf(v))) return float2(0.0, 0.0);\n"
     "    const float2 b = v * sz.xy * sz.w;\n"
     "    const float n = length(b);\n"
     "    return (n > sz.z && n > 0.0) ? b * (sz.z / n) : b;\n"
@@ -163,7 +164,7 @@ static const char rsx_mblur_src[] =
     "    return 1.0 / max(1.0 - t1.Load(int3(p, 0)).x, 1e-5);\n"
     "}\n"
     "float cone(float d, float l) { return saturate(1.0 - d / max(l, 0.5)); }\n"
-    "float cyl(float d, float l) { return 1.0 - smoothstep(0.95 * l, 1.05 * l, d); }\n"
+    "float cyl(float d, float l) { const float m = max(l, 0.5); return 1.0 - smoothstep(0.95 * m, 1.05 * m, d); }\n"
     "float4 ps_gather(float4 pos : SV_Position) : SV_Target\n"
     "{\n"
     "    const int2 p = int2(pos.xy);\n"
@@ -343,22 +344,24 @@ static int mb_run(const D3D12DrawRecord* dr, u32 par, const float* mv_m, int mv_
     const OffRT* r = ok ? &s_d3d.off_rt[t] : NULL;
     const OffRT* s = ok ? &s_d3d.off_rt[src] : NULL;
     ok = ok && GPU_VALID(r->tex) && GPU_VALID(s->tex) && r->rtv.id && r->hw && r->hh &&
-         s->hw == r->hw && s->hh == r->hh;
+         s->hw == r->hw && s->hh == r->hh &&
+         (r->dxgi == GPU_FORMAT_R8G8B8A8_UNORM || r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT);
     vel = vel && GPU_VALID(s_mvt.tex) && r && s_mvt.w == r->hw && s_mvt.h == r->hh;
     ok = ok && (vel || mv_far) && GPU_VALID(s_mvt.tex) && s_mvt.w == r->hw && s_mvt.h == r->hh;
     const int z = dr->tex_z[1];
     const int dep = ok && z >= 0 && GPU_VALID(s_zeta[z].tex) && s_zeta[z].hw == r->hw && s_zeta[z].hh == r->hh;
+    u32 k_px = 4;
     if (ok) {
         u32 k = (u32)(r->hh * maxpct / 100.0f + 0.5f);
         if (k < 4) k = 4;
         if (k > 128) k = 128;
         if (!mb_ready() || !mb_targets((r->hw + k - 1) / k, (r->hh + k - 1) / k)) ok = 0;
+        k_px = k;
     }
     if (!ok) {
         s_mb.skipped++;
         return 0;
     }
-    const u32 k_px = s_mb.tw ? (r->hw + s_mb.tw - 1) / s_mb.tw : 1;   /* (the K mb_targets was given) */
     /* the title's strength: float x of its inline constant kidx */
     float strength = 1.0f;
     if (kidx >= 0 && dr->cb_slot < MAX_DRAWS && fpcb_has(dr->cb_slot) && kidx < (int)s_fpk_n[dr->cb_slot]) {
@@ -371,6 +374,7 @@ static int mb_run(const D3D12DrawRecord* dr, u32 par, const float* mv_m, int mv_
     const u32 at = mb_srv(par);
     const gpu_state vst = s_mvt.st;
     const gpu_state zst = dep ? s_zeta[z].st : GPU_STATE_PIXEL_SHADER_RESOURCE;
+    const gpu_state sst = s->st;   /* the copy's (still a render target when the title just drew it) */
     if (!vel) {   /* no twins this batch: every pixel is far (the target is not read as velocity) */
         mvt_state(c, GPU_STATE_RENDER_TARGET);
         aa_target(s_mvt.rtv);
@@ -402,6 +406,7 @@ static int mb_run(const D3D12DrawRecord* dr, u32 par, const float* mv_m, int mv_
     off_rt_transition(t, GPU_STATE_RENDER_TARGET);
     mb_draw(c, r->rtv, r->hw, r->hh, s_mb.gather[r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT], at + 8, k);
     if (dep) zeta_transition(z, zst);
+    off_rt_transition(src, sst);
     mvt_state(c, vst);
     s_mb.frame++;
     s_mb.drawn++;

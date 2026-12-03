@@ -240,7 +240,11 @@ static void rf_vp_pass(RfJob* const j)
                         gpu_cmd_pass_begin(rc, &ap);
                     }
                 }
-                if (mb_done) continue;
+                if (mb_done) {   /* the blur drew T in place of the title's draw */
+                    s_last_drawn_slot = off_rt_find(dr->rt_off);
+                    s_last_drawn_off = dr->rt_off;
+                    continue;
+                }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
                  * into a region of the same target) finish here -- snapshot
