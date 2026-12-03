@@ -394,7 +394,8 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
       /* RSX_MV: a draw matched in the last scene (dr->mv_prev) binds a bank
        * that has its match's constants in the next number (rsxc_mv.inc). */
       const u32 want = dr ? dr->mv_prev : MV_NONE;
-      if (reuse && !dbgk && s_vcb_last < MAX_DRAWS && s_vcb_st == st &&
+      const u64 jk = jit_bank_key(dr);   /* (RSX_JITTER: rsxc_jit.inc) */
+      if (reuse && !dbgk && s_vcb_last < MAX_DRAWS && s_vcb_st == st && s_vcb_jk == jk &&
           s_vcb_gen == st->vertex_constants_gen &&
           s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2] &&
           (want == MV_NONE || want == s_vcb_mvprev)) {
@@ -414,6 +415,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
       s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2];
       s_vcb_kept = MV_NONE; s_vcb_mvprev = MV_NONE;
       s_vcb_cam = sc_note(st);
+      s_vcb_jk = jk;
       if (want != MV_NONE) { s_vcb_n++; s_vcb_mvprev = want; dr->mv = 1; s_mv_st.twin++; }
       if (dr) { mv_add(dr, st); dr->cam = s_vcb_cam; } }
     const u32 bank = s_vcb_last;

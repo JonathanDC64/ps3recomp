@@ -28,6 +28,7 @@ typedef struct RfJob {
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
     float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
     int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
+    float jit[2];               /* RSX_JITTER: the scene's offset this batch, T host pixels (0 0: none) */
 } RfJob;
 static RfJob s_rf_job;
 static int s_rf_at_flip;        /* render_frame is at a guest flip (d3d12_fifo_flip) */
@@ -2136,6 +2137,9 @@ rtt_dump_done:;
      * atlas it sampled, are gone: step C8a. No capture draws through them.) */
 
 
+    /* RSX_JITTER: the scene's draws moved by this batch's offset (rsxc_jit.inc). */
+    jit_apply(draws, s_d3d.draw_count, s_rf_par);
+
     /* The hand-off: everything before this line runs on the FIFO thread. */
     RfJob* const j = &s_rf_job;
     j->fi = fi;
@@ -2153,6 +2157,7 @@ rtt_dump_done:;
     j->ev = s_zq_ev;
     j->mv_far = s_mv_cm.m_ok;
     memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
+    j->jit[0] = s_jit.px[0]; j->jit[1] = s_jit.px[1];
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */
         s_rf_inl++;

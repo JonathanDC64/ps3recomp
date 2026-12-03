@@ -16,6 +16,7 @@
 #include "rsxc_texture.inc"
 #include "rsxc_mv.inc"
 #include "rsxc_scene.inc"
+#include "rsxc_jit.inc"
 #include "rsxc_targets.inc"
 #include "rsxc_writeback.inc"
 #include "rsxc_zpass.inc"
