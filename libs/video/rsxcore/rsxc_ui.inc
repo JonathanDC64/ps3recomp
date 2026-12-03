@@ -30,8 +30,7 @@
  * UI's size; a run of them keeps T at T' with no split pass (ui_pick_2d).
  *
  * Not done yet (docs/194 item 13): the sprite-edge clamp and the mip bias
- * take the frame's scale, not the draw's target's; the Sharp filter's area /
- * bicubic for the split pass; RSX_UI_BEFORE_FP. */
+ * take the frame's scale, not the draw's target's; RSX_UI_BEFORE_FP. */
 
 #define UI_RES_HOLD 10
 #define UI_RES_CAP  (3840u * 2160u)
@@ -265,7 +264,9 @@ static void ui_log(int t, u32 before, u32 n)
  * at 1:1 it is not run, a copy is). Going down (render scale above the window),
  * each pixel averages ceil(ratio) bilinear taps per axis (up to 8), a box over
  * its footprint, so 200% and 400% do not alias; at 2:1 and 4:1 the taps land on
- * texel centres. Its own layout, pool and pipelines, as the
+ * texel centres. Going up with the Sharp filter picked (RSX_OUTFILTER=1, which
+ * blit_to_window used for this scale before), a Catmull-Rom bicubic as its
+ * pass, alpha kept and floored at 0 for FP16. Its own layout, pool and pipelines, as the
  * write-back's downscale. */
 static gpu_layout     s_ui_layout;
 static gpu_shader     s_ui_vs, s_ui_ps;
@@ -284,7 +285,7 @@ static int ui_pass_init(void)
         "}\n";
     static const char ps[] =
         "Texture2D<float4> src : register(t0);\n"
-        "cbuffer K : register(b0) { float2 ratio; float2 smax; };\n"
+        "cbuffer K : register(b0) { float2 ratio; float2 smax; float sharp; float3 pad; };\n"
         "float4 tap(float2 s) {\n"
         "    float2 q = s - 0.5;\n"
         "    float2 b = floor(q);\n"
@@ -297,8 +298,29 @@ static int ui_pass_init(void)
         "    float4 e = src.Load(int3(i1.x, i1.y, 0));\n"
         "    return lerp(lerp(a, c, f.x), lerp(d, e, f.x), f.y);\n"
         "}\n"
+        "float cr(float x) {\n"
+        "    x = abs(x);\n"
+        "    if (x < 1.0) return 1.0 + x * x * (1.5 * x - 2.5);\n"
+        "    if (x < 2.0) return -0.5 * (x - 1.0) * (x - 2.0) * (x - 2.0);\n"
+        "    return 0.0;\n"
+        "}\n"
+        "float4 bicubic(float2 s) {\n"
+        "    float2 q = s - 0.5;\n"
+        "    float2 b = floor(q);\n"
+        "    float2 f = q - b;\n"
+        "    float4 acc = float4(0.0, 0.0, 0.0, 0.0);\n"
+        "    [unroll] for (int j = 0; j < 4; j++) {\n"
+        "        int y = int(clamp(b.y - 1.0 + j, 0.0, smax.y));\n"
+        "        float4 row = float4(0.0, 0.0, 0.0, 0.0);\n"
+        "        [unroll] for (int i = 0; i < 4; i++)\n"
+        "            row += cr(f.x + 1.0 - i) * src.Load(int3(int(clamp(b.x - 1.0 + i, 0.0, smax.x)), y, 0));\n"
+        "        acc += cr(f.y + 1.0 - j) * row;\n"
+        "    }\n"
+        "    return max(acc, float4(0.0, 0.0, 0.0, 0.0));\n"
+        "}\n"
         "float4 main(float4 p : SV_Position) : SV_Target {\n"
-        "    if (ratio.x <= 1.0 && ratio.y <= 1.0) return tap(p.xy * ratio);\n"
+        "    if (ratio.x <= 1.0 && ratio.y <= 1.0)\n"
+        "        return sharp > 0.5 ? bicubic(p.xy * ratio) : tap(p.xy * ratio);\n"
         "    int nx = (int)min(ceil(ratio.x), 8.0);\n"
         "    int ny = (int)min(ceil(ratio.y), 8.0);\n"
         "    float2 stp = 1.0 / float2(nx, ny);\n"
@@ -312,7 +334,7 @@ static int ui_pass_init(void)
     memset(&ld, 0, sizeof ld);
     ld.nslots = 2;
     ld.slot[0] = lay_slot(GPU_SLOT_TABLE_TEX, 0, 1, GPU_VIS_PIXEL);
-    ld.slot[1] = lay_slot(GPU_SLOT_CONST32, 0, 4, GPU_VIS_PIXEL);
+    ld.slot[1] = lay_slot(GPU_SLOT_CONST32, 0, 8, GPU_VIS_PIXEL);
     s_ui_vs = sc_shader_for(&ld, GPU_SC_VS, vs, sizeof vs - 1, "ui_split_vs", NULL, GPU_SC_NO_CACHE);
     if (GPU_VALID(s_ui_vs))
         s_ui_ps = sc_shader_for(&ld, GPU_SC_PS, ps, sizeof ps - 1, "ui_split_ps", NULL, GPU_SC_NO_CACHE);
@@ -394,9 +416,10 @@ static int ui_split(gpu_cmd* c, int t)
         gpu_cmd_set_pipeline(c, pso);
         gpu_cmd_set_table_pools(c, s_ui_pool, no_pool);
         gpu_cmd_bind_table(c, 0, gpu_table_ref(s_rc_dev, s_ui_pool, di));
-        const float k[4] = {(float)r->hw / (float)w, (float)r->hh / (float)h,
-                            (float)r->hw - 1.0f, (float)r->hh - 1.0f};
-        gpu_cmd_push_const(c, 1, 4, k, 0);
+        const float k[8] = {(float)r->hw / (float)w, (float)r->hh / (float)h,
+                            (float)r->hw - 1.0f, (float)r->hh - 1.0f,
+                            knob_outfilter() == 1 ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        gpu_cmd_push_const(c, 1, 8, k, 0);
         const gpu_viewport vp = {0, 0, (float)w, (float)h, 0.0f, 1.0f};
         const gpu_rect rc = {0, 0, (int32_t)w, (int32_t)h};
         gpu_cmd_set_viewport(c, &vp);
