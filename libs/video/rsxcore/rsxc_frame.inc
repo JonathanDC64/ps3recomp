@@ -28,6 +28,9 @@ typedef struct RfJob {
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
     float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
     int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
+    float mv_cam[16];           /* RSX_MV: this batch's camera (its first candidate's c0-c3), the one mv_m is from ... */
+    int mv_cam_ok;              /* ... when it had a candidate */
+    u32 mv_bn, mv_sn;           /* RSX_MV: this batch's number, and the last scene's (its velocity's), s_mv_cm bn + 1, sn */
     float jit[2];               /* RSX_JITTER: the scene's offset this batch, T host pixels (0 0: none) */
 } RfJob;
 static RfJob s_rf_job;
@@ -187,12 +190,23 @@ static void rf_vp_pass(RfJob* const j)
             if (taa) taa_hok = taa_take();
             else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
             /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
-             * for only while a pass or RSX_SCENE_LOG asks. */
-            if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
-                SceneCam sc;
+             * for only while a pass or RSX_SCENE_LOG asks. RSX_AO: its pass,
+             * on the scene's target before op ao_before (rsxc_ao.inc). */
+            SceneCam scam;   /* (scene_pick's, when it ran) */
+            int ao_before = -1;
+            if (!knob_ao()) {
+                s_ao.log_valid = 0;
+                s_ao.hist_ok = 0;
+            }
+            if ((knob_scene_log() > 0 || knob_ao()) && j->present && j->n >= AA_MIN_SCENE) {
                 int why = SC_RUN;
-                const int ok = scene_pick(draws, j->n, j->par, &sc, &why);
-                scene_log(&sc, ok, why, j->n);
+                const int ok = scene_pick(draws, j->n, j->par, &scam, &why);
+                if (knob_scene_log() > 0) scene_log(&scam, ok, why, j->n);
+                if (knob_ao()) {
+                    if (ok) ao_before = ao_point(draws, j->n, &scam);
+                    ao_log(draws, j->n, &scam, ao_before, !ok ? s_sc_why[why] : ao_before < 0 ? k_ao_no_point : NULL);
+                    if (ao_before < 0) s_ao.hist_ok = 0;   /* (the next AO'd scene is not the last's) */
+                }
             }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
@@ -217,28 +231,34 @@ static void rf_vp_pass(RfJob* const j)
                  * goes back: its root signature, which drops every root
                  * argument (vf_buf's is set again here, the rest per draw
                  * below), its topology, and the targets bound now. */
+                int rebind = 0;
+                if (ao_before >= 0 && d >= (u32)ao_before) {   /* (before AA's: AA smooths its result) */
+                    rebind = ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
+                    ao_before = -1;
+                }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) || aa_run_rt(aa_t)) {
-                        gpu_cmd_set_layout(rc, s_d3d.vp_layout);
-                        if (s_vf_cap) {   /* the chunk bound before */
-                            gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
-                            vf_in = s_vf_cap;
-                        }
-                        gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
-                        s_vp_topo_strip = 0;
-                        gpu_pass ap;
-                        ap.nrt = 0;
-                        if (!cur_nocol) {
-                            ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
-                            for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
-                                ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
-                            if (cur_mv) ap.rt[ap.nrt++] = s_mvt.rtv;
-                        }
-                        ap.ds = cur_z < 0 ? s_rc_depth_dsv
-                              : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
-                        gpu_cmd_pass_begin(rc, &ap);
-                    }
+                    if ((taa && taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
+                }
+                if (rebind) {
+                    gpu_cmd_set_layout(rc, s_d3d.vp_layout);
+                    if (s_vf_cap) {   /* the chunk bound before */
+                        gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
+                        vf_in = s_vf_cap;
+                    }
+                    gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
+                    s_vp_topo_strip = 0;
+                    gpu_pass ap;
+                    ap.nrt = 0;
+                    if (!cur_nocol) {
+                        ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
+                        for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
+                            ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                        if (cur_mv) ap.rt[ap.nrt++] = s_mvt.rtv;
+                    }
+                    ap.ds = cur_z < 0 ? s_rc_depth_dsv
+                          : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
+                    gpu_cmd_pass_begin(rc, &ap);
                 }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
@@ -481,7 +501,14 @@ static void rf_vp_pass(RfJob* const j)
                         dpso = look;
                     }
                 }
-                if (cur_mv && !dpso.v) continue;   /* RSX_MV: the fallback has no velocity half */
+                if (cur_mv && !dpso.v) {   /* RSX_MV: the fallback has no velocity half */
+                    static int said = 0;
+                    if (said < 8 && ++said)
+                        fprintf(stderr, "[MV] draw %u skipped: its fragment program has no pipeline with or"
+                                        " without the velocity half (frame %llu)%c",
+                                d, (unsigned long long)s_d3d.frame_count, 10);
+                    continue;
+                }
                 gpu_cmd_set_pipeline(rc, dpso.v ? dpso : vpso);
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
@@ -2173,6 +2200,10 @@ rtt_dump_done:;
     j->ev = s_zq_ev;
     j->mv_far = s_mv_cm.m_ok;
     memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
+    j->mv_cam_ok = s_mv_cm.have[s_mv_cur];   /* (before this batch's mv_batch_end, in rf_after1) */
+    memcpy(j->mv_cam, s_mv_cm.cam[s_mv_cur], sizeof j->mv_cam);
+    j->mv_bn = s_mv_cm.bn + 1u;
+    j->mv_sn = s_mv_cm.sn;
     j->jit[0] = s_jit.px[0]; j->jit[1] = s_jit.px[1];
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */

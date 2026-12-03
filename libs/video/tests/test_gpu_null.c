@@ -38,7 +38,7 @@ static int g_fail, g_checks;
  * system and compiler, so this is CI's golden there all; a change to what
  * the frames record, or to the stream's encoding (gpu_null.h), changes it:
  * then read the dump (GPU_NULL_DUMP) and update it. */
-#define K_GOLDEN 0x680018cd611f8e1aull
+#define K_GOLDEN 0xce2b631bdd80fc2eull
 
 /* ---- Helpers ---- */
 

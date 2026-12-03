@@ -80,15 +80,17 @@ typedef struct {
     float pos[3], fwd[3]; /* the camera's place and forward */
     float m[16];          /* the clip transform, rows */
     float mi[16];         /* (NDC x, NDC y, stored depth, 1) to a place (homogeneous), rows */
+    float c[16];          /* the picked record's c0-c3, as recorded (RSX_AO matches it with RSX_MV's) */
 } SceneCam;
 
 static int knob_scene_log(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_SCENE_LOG", 0)); return v; }
 
 static int knob_jitter(void);
+static int knob_ao(void);
 static int taa_wants(void);   /* (rsxc_taa.inc: TAA needs the cameras) */
 
 /* Whether draws note their cameras: some pass or the log wants the scene. */
-static int sc_on(void) { return knob_scene_log() > 0 || knob_jitter() > 0 || taa_wants(); }
+static int sc_on(void) { return knob_scene_log() > 0 || knob_jitter() > 0 || knob_ao() > 0 || taa_wants(); }
 
 /* vp_record_cb, for a new bank: its camera's place in this batch's list (+1),
  * or 0 when c0-c3 are plainly no perspective camera (row 3's xyz not a unit
@@ -180,6 +182,7 @@ static int scene_camera(const ScCam* rec, SceneCam* sc)
     double Mi[16];
     if (!mv_inv4(mf, Mi)) return 0;
     memcpy(sc->m, mf, sizeof mf);
+    memcpy(sc->c, rec->c, sizeof sc->c);
     /* Mi x S, S taking (x, y, d, 1) to (x, y, (d - zo) / zs, 1) */
     for (int r = 0; r < 4; r++) {
         sc->mi[r * 4 + 0] = (float)Mi[r * 4 + 0];
