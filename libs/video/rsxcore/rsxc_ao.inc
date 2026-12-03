@@ -54,7 +54,10 @@
  * Other knobs (live): RSX_AO_RADIUS (1.5 units), RSX_AO_THICKNESS (0.5),
  * RSX_AO_MAXPX (the radius on screen at most 0.25 of the height),
  * RSX_AO_SLICES and RSX_AO_STEPS (3 and 8; 2 and 4 at half size with the
- * temporal pass), RSX_AO_VIEW (1: the AO alone; 2: the AO before the box and
+ * temporal pass), RSX_AO_QUALITY (1 Low: half size, 2 x 4 samples; 2 Medium:
+ * half, 3 x 8; 3 High: full, 2 x 4; 4 Ultra: full, 3 x 8; unset or 0: half
+ * on an integrated GPU, full otherwise, as RSX_AO_HALF; RSX_AO_HALF, _SLICES
+ * and _STEPS override it), RSX_AO_VIEW (1: the AO alone; 2: the AO before the box and
  * the looks), RSX_AO_LOG (1, the default: a line when the choice changes,
  * up to AO_LOG_MAX; 2: every batch; 0: none).
  *
@@ -157,13 +160,22 @@ static void ao_knobs(void)
     s_ao.view     = ps3_env_int("RSX_AO_VIEW", 0);
     s_ao.temporal = knob_ao_temporal() != 0;
     s_ao.nmax     = ps3_env_int("RSX_AO_FRAMES", 8);
+    /* RSX_AO_QUALITY 1-4 (Low, Medium, High, Ultra): size and samples a pixel;
+     * 0 or unset, as before it existed (half size on an integrated GPU, full
+     * otherwise, the samples by size). RSX_AO_HALF, _SLICES and _STEPS still
+     * set each one. */
+    static const struct { int half, slices, steps; } k_ao_q[4] = {
+        {1, 2, 4}, {1, 3, 8}, {0, 2, 4}, {0, 3, 8},
+    };
+    int q = ps3_env_int("RSX_AO_QUALITY", 0);
+    if (q < 0 || q > 4) q = 0;
     {
         const char* e = getenv("RSX_AO_HALF");
-        s_ao.half = e && *e ? atoi(e) != 0 : igpu == 1;
+        s_ao.half = e && *e ? atoi(e) != 0 : q ? k_ao_q[q - 1].half : igpu == 1;
     }
     const int lean = s_ao.half && s_ao.temporal;   /* (half size, smoothed: fewer samples a pixel) */
-    s_ao.slices   = ps3_env_int("RSX_AO_SLICES", lean ? 2 : 3);
-    s_ao.steps    = ps3_env_int("RSX_AO_STEPS", lean ? 4 : 8);
+    s_ao.slices   = ps3_env_int("RSX_AO_SLICES", q ? k_ao_q[q - 1].slices : lean ? 2 : 3);
+    s_ao.steps    = ps3_env_int("RSX_AO_STEPS", q ? k_ao_q[q - 1].steps : lean ? 4 : 8);
     if (s_ao.maxpx < 0.02f) s_ao.maxpx = 0.02f;
     if (s_ao.maxpx > 0.5f) s_ao.maxpx = 0.5f;
     if (s_ao.slices < 1) s_ao.slices = 1;
