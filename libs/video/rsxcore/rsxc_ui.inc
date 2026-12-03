@@ -262,7 +262,10 @@ static void ui_log(int t, u32 before, u32 n)
 }
 
 /* The split pass: T scaled into T' (bilinear from four Loads: no sampler, and
- * at 1:1 it is not run, a copy is). Its own layout, pool and pipelines, as the
+ * at 1:1 it is not run, a copy is). Going down (render scale above the window),
+ * each pixel averages ceil(ratio) bilinear taps per axis (up to 8), a box over
+ * its footprint, so 200% and 400% do not alias; at 2:1 and 4:1 the taps land on
+ * texel centres. Its own layout, pool and pipelines, as the
  * write-back's downscale. */
 static gpu_layout     s_ui_layout;
 static gpu_shader     s_ui_vs, s_ui_ps;
@@ -282,8 +285,8 @@ static int ui_pass_init(void)
     static const char ps[] =
         "Texture2D<float4> src : register(t0);\n"
         "cbuffer K : register(b0) { float2 ratio; float2 smax; };\n"
-        "float4 main(float4 p : SV_Position) : SV_Target {\n"
-        "    float2 q = p.xy * ratio - 0.5;\n"
+        "float4 tap(float2 s) {\n"
+        "    float2 q = s - 0.5;\n"
         "    float2 b = floor(q);\n"
         "    float2 f = q - b;\n"
         "    int2 i0 = int2(clamp(b, float2(0.0, 0.0), smax));\n"
@@ -293,6 +296,17 @@ static int ui_pass_init(void)
         "    float4 d = src.Load(int3(i0.x, i1.y, 0));\n"
         "    float4 e = src.Load(int3(i1.x, i1.y, 0));\n"
         "    return lerp(lerp(a, c, f.x), lerp(d, e, f.x), f.y);\n"
+        "}\n"
+        "float4 main(float4 p : SV_Position) : SV_Target {\n"
+        "    if (ratio.x <= 1.0 && ratio.y <= 1.0) return tap(p.xy * ratio);\n"
+        "    int nx = (int)min(ceil(ratio.x), 8.0);\n"
+        "    int ny = (int)min(ceil(ratio.y), 8.0);\n"
+        "    float2 stp = 1.0 / float2(nx, ny);\n"
+        "    float4 acc = float4(0.0, 0.0, 0.0, 0.0);\n"
+        "    [loop] for (int y = 0; y < ny; y++)\n"
+        "        [loop] for (int x = 0; x < nx; x++)\n"
+        "            acc += tap((p.xy + (float2(x, y) + 0.5) * stp - 0.5) * ratio);\n"
+        "    return acc / float(nx * ny);\n"
         "}\n";
     gpu_layout_desc ld;
     memset(&ld, 0, sizeof ld);
