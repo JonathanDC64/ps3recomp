@@ -54,8 +54,8 @@
  * Other knobs (live): RSX_AO_RADIUS (1.5 units), RSX_AO_THICKNESS (0.5),
  * RSX_AO_MAXPX (the radius on screen at most 0.25 of the height),
  * RSX_AO_SLICES and RSX_AO_STEPS (3 and 8; 2 and 4 at half size with the
- * temporal pass), RSX_AO_QUALITY (1 Low: half size, 2 x 4 samples; 2 Medium:
- * half, 3 x 8; 3 High: full, 2 x 4; 4 Ultra: full, 3 x 8; unset or 0: half
+ * temporal pass), RSX_AO_QUALITY (1 Low: half size, 2 x 8 samples; 2 Medium:
+ * half, 3 x 8; 3 High: full, 2 x 8; 4 Ultra: full, 3 x 8; unset or 0: half
  * on an integrated GPU, full otherwise, as RSX_AO_HALF; RSX_AO_HALF, _SLICES
  * and _STEPS override it), RSX_AO_VIEW (1: the AO alone; 2: the AO before the box and
  * the looks), RSX_AO_LOG (1, the default: a line when the choice changes,
@@ -163,9 +163,13 @@ static void ao_knobs(void)
     /* RSX_AO_QUALITY 1-4 (Low, Medium, High, Ultra): size and samples a pixel;
      * 0 or unset, as before it existed (half size on an integrated GPU, full
      * otherwise, the samples by size). RSX_AO_HALF, _SLICES and _STEPS still
-     * set each one. */
+     * set each one. The steps stay 8 on every level: they set how dark the
+     * AO is (4 steps miss thin occluders: 0.43 levels darker than off on
+     * average against 0.55 with 8, in a 3840x2160 replay), so a level with
+     * fewer read lighter than the one below it. The levels differ in
+     * sharpness (size) and noise (slices) only; strength is RSX_AO's. */
     static const struct { int half, slices, steps; } k_ao_q[4] = {
-        {1, 2, 4}, {1, 3, 8}, {0, 2, 4}, {0, 3, 8},
+        {1, 2, 8}, {1, 3, 8}, {0, 2, 8}, {0, 3, 8},
     };
     int q = ps3_env_int("RSX_AO_QUALITY", 0);
     if (q < 0 || q > 4) q = 0;
