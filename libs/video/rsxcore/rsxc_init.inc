@@ -277,7 +277,7 @@ static int init_d3d12(u32 width, u32 height)
          * per-draw windows, the AA source (POST_SRV_AA, a table per half),
          * SMAA's 3-wide windows (POST_SRV_SMAA: two per half), RSX_AO's 4-wide
          * ones (POST_SRV_AO: three per half) and, with RSX_MBLUR_FP set,
-         * RSX_MBLUR's 4-wide ones (POST_SRV_MB: three per half, past the
+         * RSX_MBLUR's 4-wide ones (POST_SRV_MB: four per half, past the
          * heap's usual end). */
         {
             s_draw_srv_sets = frames_in_flight_on() ? 2u : 1u;   /* (the windows' sets: draw_srv) */
@@ -292,9 +292,9 @@ static int init_d3d12(u32 width, u32 height)
             pd.region[3].first = POST_SRV_AO; pd.region[3].tables = 6; pd.region[3].size = 4;   /* RSX_AO's (rsxc_ao.inc) */
             {
                 const char* mbfp = getenv("RSX_MBLUR_FP");
-                if (mbfp && *mbfp) {   /* RSX_MBLUR's six tables (rsxc_mblur.inc) */
+                if (mbfp && *mbfp) {   /* RSX_MBLUR's eight tables (rsxc_mblur.inc) */
                     pd.count = SRV_HEAP_SIZE + MB_SRV_SLOTS;
-                    pd.region[pd.nregions].first = POST_SRV_MB; pd.region[pd.nregions].tables = 6;
+                    pd.region[pd.nregions].first = POST_SRV_MB; pd.region[pd.nregions].tables = 8;
                     pd.region[pd.nregions].size = 4;
                     pd.nregions++;
                     s_mb_slots = 1;

@@ -12,8 +12,12 @@
  * colour (RGB; T's alpha keeps what the title keeps there). In its place,
  * three passes (the reconstruction filter as published for games, written
  * here from the method):
- *  1. tile max: per tile of K x K pixels, the longest blur vector in it
- *     (RG16F, ceil(w/K) x ceil(h/K));
+ *  1. tile max, in two steps: per row of each tile (K pixels), the longest
+ *     blur vector in it (RG16F, ceil(w/K) x h), then per tile the longest of
+ *     its K rows' (RG16F, ceil(w/K) x ceil(h/K)). The same vector as a
+ *     search of all K x K pixels (the first longest, row by row), but each
+ *     pass reads K pixels a pixel, not K x K: at 3840x2160 (K 86) the one
+ *     search cost 1.5 ms, about all of the blur's;
  *  2. neighbour max: the longest over the 3 x 3 tiles around (same size);
  *  3. gather, into T: 16 taps along the neighbourhood's longest vector, each
  *     weighted by whether it lies in front of or behind the pixel (the depth
@@ -81,20 +85,21 @@ static int mb_fp_named(u32 fp)
     return 0;
 }
 
-/* The descriptor tables, three 4-wide ones a half (RSX_FRAMES_IN_FLIGHT: the
- * last batch's passes may still read theirs): the tile max's [velocity x 4],
- * the neighbour max's [tiles x 4], the gather's [T's copy, depth, velocity,
- * neighbour max]. Every slot is written, so no table holds a stale one. */
-static u32 mb_srv(u32 par) { return POST_SRV_MB + 12u * (par & 1u); }
+/* The descriptor tables, four 4-wide ones a half (RSX_FRAMES_IN_FLIGHT: the
+ * last batch's passes may still read theirs): the row max's [velocity x 4],
+ * the tile max's [row max x 4], the neighbour max's [tiles x 4], the
+ * gather's [T's copy, depth, velocity, neighbour max]. Every slot is
+ * written, so no table holds a stale one. */
+static u32 mb_srv(u32 par) { return POST_SRV_MB + 16u * (par & 1u); }
 
 static struct {
     gpu_layout   lay;
-    gpu_pipeline tile, nbr, gather[2];   /* gather: RGBA8 and FP16 T */
+    gpu_pipeline row, tile, nbr, gather[2];   /* gather: RGBA8 and FP16 T */
     int          failed;
-    gpu_texture  tex[2];                 /* tile max, neighbour max */
-    gpu_view     rtv[2];
-    gpu_state    st[2];
-    u32          tw, th, made;
+    gpu_texture  tex[3];                 /* tile max, neighbour max, row max */
+    gpu_view     rtv[3];
+    gpu_state    st[3];
+    u32          tw, th, rh, made;
     u32          frame;
     u32          drawn, skipped, logged;
     float        gain_sum;
@@ -104,7 +109,7 @@ static const char rsx_mblur_src[] =
     "Texture2D<float4> t0 : register(t0);\n"   /* gather: T's copy */
     "Texture2D<float4> t1 : register(t1);\n"   /* gather: depth (or the copy again) */
     "Texture2D<float4> t2 : register(t2);\n"   /* velocity (tile max, gather) */
-    "Texture2D<float4> t3 : register(t3);\n"   /* tiles (neighbour max), neighbour max (gather) */
+    "Texture2D<float4> t3 : register(t3);\n"   /* row max (tile max), tiles (neighbour max), neighbour max (gather) */
     "SamplerState pt : register(s0);\n"
     "cbuffer K : register(b0) { float4 m0, m1, m2, m3; float4 sz; float4 tl; float4 o0; float4 o1; };\n"
     /* sz: T's w, h, K (tile size = most pixels a side), gain; tl: far matrix ok, tiles w, h, frame;
@@ -129,19 +134,32 @@ static const char rsx_mblur_src[] =
     "    const float n = length(b);\n"
     "    return (n > sz.z && n > 0.0) ? b * (sz.z / n) : b;\n"
     "}\n"
-    "float4 ps_tile(float4 pos : SV_Position) : SV_Target\n"
+    "float4 ps_row(float4 pos : SV_Position) : SV_Target\n"   /* (tile column, pixel row) */
     "{\n"
     "    const int k = int(sz.z);\n"
-    "    const int2 o = int2(pos.xy) * k;\n"
-    "    const int2 hi = int2(sz.xy) - 1;\n"
+    "    const int2 p = int2(pos.xy);\n"
+    "    const int o = p.x * k, hi = int(sz.x) - 1;\n"
     "    float2 best = float2(0.0, 0.0);\n"
     "    float bl = 0.0;\n"
-    "    [loop] for (int y = 0; y < k; y++)\n"
-    "        [loop] for (int x = 0; x < k; x++) {\n"
-    "            const float2 v = vel_px(min(o + int2(x, y), hi));\n"
-    "            const float l = dot(v, v);\n"
-    "            if (l > bl) { bl = l; best = v; }\n"
-    "        }\n"
+    "    [loop] for (int x = 0; x < k; x++) {\n"
+    "        const float2 v = vel_px(int2(min(o + x, hi), p.y));\n"
+    "        const float l = dot(v, v);\n"
+    "        if (l > bl) { bl = l; best = v; }\n"
+    "    }\n"
+    "    return float4(best, 0.0, 1.0);\n"
+    "}\n"
+    "float4 ps_tile(float4 pos : SV_Position) : SV_Target\n"   /* the longest of the tile's rows' */
+    "{\n"
+    "    const int k = int(sz.z);\n"
+    "    const int2 p = int2(pos.xy);\n"
+    "    const int o = p.y * k, hi = int(sz.y) - 1;\n"
+    "    float2 best = float2(0.0, 0.0);\n"
+    "    float bl = 0.0;\n"
+    "    [loop] for (int y = 0; y < k; y++) {\n"
+    "        const float2 v = t3.Load(int3(p.x, min(o + y, hi), 0)).xy;\n"
+    "        const float l = dot(v, v);\n"
+    "        if (l > bl) { bl = l; best = v; }\n"
+    "    }\n"
     "    return float4(best, 0.0, 1.0);\n"
     "}\n"
     "float4 ps_nbr(float4 pos : SV_Position) : SV_Target\n"
@@ -197,7 +215,7 @@ static const char rsx_mblur_src[] =
 
 static int mb_ready(void)
 {
-    if (s_mb.tile.v && s_mb.nbr.v && s_mb.gather[0].v && s_mb.gather[1].v) return 1;
+    if (s_mb.row.v && s_mb.tile.v && s_mb.nbr.v && s_mb.gather[0].v && s_mb.gather[1].v) return 1;
     if (s_mb.failed || !s_rc_dev || !GPU_VALID(s_rc_srv_pool)) return 0;
     s_mb.failed = 1;   /* until it is made */
     gpu_layout_desc ld;
@@ -208,12 +226,12 @@ static int mb_ready(void)
     ld.nstatic = 1;
     ld.statics[0] = pass_sampler(GPU_FILTER(0, 0, 0, 0), 0);
     const size_t n = sizeof rsx_mblur_src - 1;
-    static const char* const entry[3] = {"ps_tile", "ps_nbr", "ps_gather"};
+    static const char* const entry[4] = {"ps_tile", "ps_nbr", "ps_gather", "ps_row"};
     gpu_shader vs = sc_shader_for(&ld, GPU_SC_VS, rsx_mblur_src, n, "rsx_mblur", "vs_main",
                                   GPU_SC_NO_CACHE | GPU_SC_OPTIMIZE);
-    gpu_shader ps[3] = {{0}};
+    gpu_shader ps[4] = {{0}};
     int ok = GPU_VALID(vs);
-    for (int i = 0; ok && i < 3; i++) {
+    for (int i = 0; ok && i < 4; i++) {
         ps[i] = sc_shader_for(&ld, GPU_SC_PS, rsx_mblur_src, n, "rsx_mblur", entry[i], GPU_SC_NO_CACHE | GPU_SC_OPTIMIZE);
         ok = GPU_VALID(ps[i]);
     }
@@ -229,10 +247,12 @@ static int mb_ready(void)
         s_mb.gather[0] = rc_pipeline(&pd, NULL);
         pd.rt_format[0] = GPU_FORMAT_R16G16B16A16_FLOAT;
         s_mb.gather[1] = rc_pipeline(&pd, NULL);
+        pass_desc(&pd, s_mb.lay, vs, ps[3], MB_FMT, GPU_WRITE_ALL, 1);
+        s_mb.row = rc_pipeline(&pd, NULL);
     }
     sc_shader_drop(&vs);
-    for (int i = 0; i < 3; i++) sc_shader_drop(&ps[i]);
-    if (!s_mb.tile.v || !s_mb.nbr.v || !s_mb.gather[0].v || !s_mb.gather[1].v) {
+    for (int i = 0; i < 4; i++) sc_shader_drop(&ps[i]);
+    if (!s_mb.row.v || !s_mb.tile.v || !s_mb.nbr.v || !s_mb.gather[0].v || !s_mb.gather[1].v) {
         printf("[MBLUR] the passes could not be made: the title's own blur stays\n");
         return 0;
     }
@@ -263,12 +283,13 @@ static int mb_tex_make(int i, u32 w, u32 h)
     return s_mb.rtv[i].id != 0;
 }
 
-/* The tile targets at w x h (made again when the size changes). */
-static int mb_targets(u32 w, u32 h)
+/* The tile targets at w x h, the row max at w x rh (made again when a size
+ * changes). */
+static int mb_targets(u32 w, u32 h, u32 rh)
 {
-    if (s_mb.tw == w && s_mb.th == h) return s_mb.made;
-    s_mb.tw = w; s_mb.th = h;
-    s_mb.made = mb_tex_make(0, w, h) && mb_tex_make(1, w, h);
+    if (s_mb.tw == w && s_mb.th == h && s_mb.rh == rh) return s_mb.made;
+    s_mb.tw = w; s_mb.th = h; s_mb.rh = rh;
+    s_mb.made = mb_tex_make(0, w, h) && mb_tex_make(1, w, h) && mb_tex_make(2, w, rh);
     if (!s_mb.made) printf("[MBLUR] no %ux%u tile targets: the title's own blur stays\n", w, h);
     return s_mb.made;
 }
@@ -355,7 +376,7 @@ static int mb_run(const D3D12DrawRecord* dr, u32 par, const float* mv_m, int mv_
         u32 k = (u32)(r->hh * maxpct / 100.0f + 0.5f);
         if (k < 4) k = 4;
         if (k > 128) k = 128;
-        if (!mb_ready() || !mb_targets((r->hw + k - 1) / k, (r->hh + k - 1) / k)) ok = 0;
+        if (!mb_ready() || !mb_targets((r->hw + k - 1) / k, (r->hh + k - 1) / k, r->hh)) ok = 0;
         k_px = k;
     }
     if (!ok) {
@@ -384,12 +405,13 @@ static int mb_run(const D3D12DrawRecord* dr, u32 par, const float* mv_m, int mv_
     if (dep) zeta_transition(z, GPU_STATE_PIXEL_SHADER_RESOURCE);
     off_rt_transition(src, GPU_STATE_PIXEL_SHADER_RESOURCE);
     for (u32 i = 0; i < 4; i++) srv_write(at + i, s_mvt.tex, MVT_FORMAT, GPU_SWIZZLE_IDENTITY);
-    for (u32 i = 4; i < 8; i++) srv_write(at + i, s_mb.tex[0], MB_FMT, GPU_SWIZZLE_IDENTITY);
-    srv_write(at + 8, s->tex, (gpu_format)s->dxgi, GPU_SWIZZLE_IDENTITY);
-    if (dep) srv_write(at + 9, s_zeta[z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
-    else srv_write(at + 9, s->tex, (gpu_format)s->dxgi, GPU_SWIZZLE_IDENTITY);
-    srv_write(at + 10, s_mvt.tex, MVT_FORMAT, GPU_SWIZZLE_IDENTITY);
-    srv_write(at + 11, s_mb.tex[1], MB_FMT, GPU_SWIZZLE_IDENTITY);
+    for (u32 i = 4; i < 8; i++) srv_write(at + i, s_mb.tex[2], MB_FMT, GPU_SWIZZLE_IDENTITY);
+    for (u32 i = 8; i < 12; i++) srv_write(at + i, s_mb.tex[0], MB_FMT, GPU_SWIZZLE_IDENTITY);
+    srv_write(at + 12, s->tex, (gpu_format)s->dxgi, GPU_SWIZZLE_IDENTITY);
+    if (dep) srv_write(at + 13, s_zeta[z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
+    else srv_write(at + 13, s->tex, (gpu_format)s->dxgi, GPU_SWIZZLE_IDENTITY);
+    srv_write(at + 14, s_mvt.tex, MVT_FORMAT, GPU_SWIZZLE_IDENTITY);
+    srv_write(at + 15, s_mb.tex[1], MB_FMT, GPU_SWIZZLE_IDENTITY);
 
     float k[32];
     memset(k, 0, sizeof k);
@@ -397,14 +419,17 @@ static int mb_run(const D3D12DrawRecord* dr, u32 par, const float* mv_m, int mv_
     k[16] = (float)r->hw; k[17] = (float)r->hh; k[18] = (float)k_px; k[19] = gain;
     k[20] = mv_far ? 1.0f : 0.0f; k[21] = (float)s_mb.tw; k[22] = (float)s_mb.th; k[23] = (float)(s_mb.frame & 255u);
     k[24] = dep ? 1.0f : 0.0f;
+    mb_state(c, 2, GPU_STATE_RENDER_TARGET);
+    mb_draw(c, s_mb.rtv[2], s_mb.tw, s_mb.rh, s_mb.row, at + 0, k);
+    mb_state(c, 2, GPU_STATE_PIXEL_SHADER_RESOURCE);
     mb_state(c, 0, GPU_STATE_RENDER_TARGET);
-    mb_draw(c, s_mb.rtv[0], s_mb.tw, s_mb.th, s_mb.tile, at + 0, k);
+    mb_draw(c, s_mb.rtv[0], s_mb.tw, s_mb.th, s_mb.tile, at + 4, k);
     mb_state(c, 0, GPU_STATE_PIXEL_SHADER_RESOURCE);
     mb_state(c, 1, GPU_STATE_RENDER_TARGET);
-    mb_draw(c, s_mb.rtv[1], s_mb.tw, s_mb.th, s_mb.nbr, at + 4, k);
+    mb_draw(c, s_mb.rtv[1], s_mb.tw, s_mb.th, s_mb.nbr, at + 8, k);
     mb_state(c, 1, GPU_STATE_PIXEL_SHADER_RESOURCE);
     off_rt_transition(t, GPU_STATE_RENDER_TARGET);
-    mb_draw(c, r->rtv, r->hw, r->hh, s_mb.gather[r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT], at + 8, k);
+    mb_draw(c, r->rtv, r->hw, r->hh, s_mb.gather[r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT], at + 12, k);
     if (dep) zeta_transition(z, zst);
     off_rt_transition(src, sst);
     mvt_state(c, vst);
