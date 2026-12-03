@@ -204,7 +204,11 @@ static const char rsx_taa_src[] =
     "        const float3 hmin = min(mn4, e) / max(4.0 * mx4, 1e-5);\n"
     "        const float3 hmax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1e-5);\n"
     "        const float3 lb = max(-hmin, hmax);\n"
-    "        const float lobe = max(-0.1875, min(max(lb.r, max(lb.g, lb.b)), 0.0)) * o0.z;\n"
+    "        const float3 lw = float3(0.5, 1.0, 0.5);\n"
+    "        const float bl = dot(b, lw), dl = dot(d, lw), fl = dot(fr, lw), hl = dot(h, lw), el = dot(e, lw);\n"
+    "        const float rg = max(max(max(bl, dl), max(fl, hl)), el) - min(min(min(bl, dl), min(fl, hl)), el);\n"
+    "        const float nz = 1.0 - 0.5 * saturate(abs(0.25 * (bl + dl + fl + hl) - el) / max(rg, 1e-5));\n"
+    "        const float lobe = max(-0.1875, min(max(lb.r, max(lb.g, lb.b)), 0.0)) * o0.z * nz;\n"
     "        e = (lobe * (b + d + fr + h) + e) / (4.0 * lobe + 1.0);\n"
     "    }\n"
     "    if (sz.w > 0.5) e = max(e, 0.0) / max(1.0 - max(max(e.r, e.g), e.b), 1e-3);\n"   /* the squeeze undone */
