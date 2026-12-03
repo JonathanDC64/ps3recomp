@@ -894,9 +894,10 @@ static const char k_fx_line[] =
 
 /* The soft shadow edge variant (FXV_PCF; RSX_SHADOW_SOFT, dr_pcfv in
  * rsxc_fp.inc): every depth-compare tap the decompiler wrote,
- * "rsx_texN.SampleCmpLevelZero(rsx_samp[N], ", becomes "rsx_pcf(rsx_texN,
- * rsx_samp[N], ": nine compare taps on a 3x3 grid turned by atan(1/2), so the
- * steps of an edge don't line up with the texel rows, weighted 1-2-1 a side.
+ * "rsx_texN.SampleCmpLevelZero(rsx_sampN, ", becomes "rsx_pcf(rsx_texN,
+ * rsx_sampN, " (a shadow unit's sampler is declared on its own): nine
+ * compare taps on a 3x3 grid turned by atan(1/2), so the steps of an edge
+ * don't line up with the texel rows, weighted 1-2-1 a side.
  * The grid's step is FXV_PCF_RADIUS tenths of a game texel, so the kernel
  * covers the same piece of the world at every atlas size; at the game's size
  * it is that many texels. Each tap is clamped inside the atlas cell (of
@@ -906,7 +907,7 @@ static const char k_fx_line[] =
  * without such a tap is left as it was; so is text that would not fit. */
 static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
 {
-    static const char k_tap[] = ".SampleCmpLevelZero(rsx_samp[";
+    static const char k_tap[] = ".SampleCmpLevelZero(rsx_samp";   /* rsx_sampN for a shadow unit */
     if (!strstr(hlsl, k_tap)) return 0;
     const u32 pct = FXV_PCF_PCT(fxv), cells = FXV_PCF_CELLS(fxv), rad = FXV_PCF_RADIUS(fxv);
     if (pct < 25 || pct > 800 || cells < 1 || rad < 1) return 0;
@@ -958,8 +959,8 @@ static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
         fx_put(&o, at, (size_t)(tex - at));
         fx_puts(&o, "rsx_pcf(");
         fx_put(&o, tex, (size_t)(p - tex));
-        fx_puts(&o, ", rsx_samp[");
-        at = p + sizeof k_tap - 1;
+        fx_puts(&o, ", ");
+        at = p + strlen(".SampleCmpLevelZero(");   /* the sampler and the rest as they were */
         k++;
     }
     fx_puts(&o, at);

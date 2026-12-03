@@ -12,6 +12,10 @@
  *   k_fx_line_text  fp 0xB40D01's shape: a depth read on unit 1, 7 taps of
  *                   unit 0 along a line, then the centre tap, with the
  *                   textures declared one by one (rsx_tex0).
+ *   k_fx_pcf_text   a shadow receiver's shape (FXV_PCF): a colour tap of
+ *                   unit 0 and two depth-compare taps of unit 1 (the TEX and
+ *                   the TXP forms), the samplers declared one by one as the
+ *                   decompiler does once a unit compares (rsx_samp1).
  */
 #ifndef RSX_FX_TEXTS_H
 #define RSX_FX_TEXTS_H
@@ -91,6 +95,27 @@ static const char k_fx_spread_text[] =
     "    r[0] = input.tc3 + fp_constants[3];\n"
     FX_TEST_SPREAD_TAP("((r[0]).xyzw).xy") FX_TEST_SPREAD_TAP("((r[0]).zwzz).xy")
     "    float4 _o = r[1] / 16.0;\n"
+    "    return (_o == _o) ? _o : (float4)0;\n"
+    "}\n";
+
+static const char k_fx_pcf_text[] =
+    FX_TEST_HEAD
+    "Texture2D   rsx_tex0 : register(t0);\n"
+    "Texture2D<float> rsx_tex1 : register(t1);\n"
+    "SamplerState rsx_samp0 : register(s0);\n"
+    "SamplerComparisonState rsx_samp1 : register(s1);\n"
+    "cbuffer PSConstants : register(b1) {\n"
+    "    float4 rsx_texscale[16];\n"
+    "    float4 rsx_alphatest;   /* x enable, y reference, z function - 0x200 */\n"
+    "    float4 fp_constants[128];\n"
+    "};\n"
+    "float4 main(PSInput input) : SV_TARGET {\n"
+    "    float4 r[48]; float4 h[48];\n"
+    "    r[0] = rsx_tex0.Sample(rsx_samp0, ((input.tc0).xyzw).xy * rsx_texscale[0].xy);\n"
+    "    r[1] = rsx_tex1.SampleCmpLevelZero(rsx_samp1, (input.tc1).xy, (input.tc1).z).xxxx;\n"
+    "    r[2] = rsx_tex1.SampleCmpLevelZero(rsx_samp1, (input.tc2).xy / (input.tc2).w, "
+    "(input.tc2).z / (input.tc2).w).xxxx;\n"
+    "    float4 _o = r[0] * (r[1] + r[2]) * 0.5;\n"
     "    return (_o == _o) ? _o : (float4)0;\n"
     "}\n";
 
