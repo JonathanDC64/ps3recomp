@@ -344,7 +344,7 @@ typedef struct {
     u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
     u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
-    int pending;            /* psj: in this frame's batch, pso not built yet */
+    int pending;            /* not built yet: 1 in this frame's batch (psj), 2 a twin in the background (mvb_add) */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */
 } VPFPEntry;
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more

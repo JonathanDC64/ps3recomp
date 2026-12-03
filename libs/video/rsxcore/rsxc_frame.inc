@@ -1799,6 +1799,8 @@ rtt_dump_done:;
     double _pre0 = perf_on() ? perf_now() : 0.0;
     tcj_dispatch();
     s_psj_defer = psj_threads() > 0;
+    mvb_collect();
+    s_mvb_pass = 1;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     /* The port's images changed (rsx_texture_override.h): each texture of a shape it watches, and each holding
      * one of its images, asks again at its next bind. One read a frame; the walk only when they change. */
@@ -2119,6 +2121,7 @@ rtt_dump_done:;
                          if (s_perf_pso_miss != _pm0) s_perf_pmiss += _pt; }
     }
     s_psj_defer = 0;
+    s_mvb_pass = 0;
     psj_finish();
     /* RSX_MV: a twin whose pipeline failed on the build threads is drawn as
      * before (its own looked up now, here). */

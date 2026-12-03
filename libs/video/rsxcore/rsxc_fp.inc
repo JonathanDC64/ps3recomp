@@ -363,6 +363,120 @@ static void psj_finish(void)
     s_psj_fix_n = 0;
 }
 
+/* RSX_MV_BG (default 1, live; 0: as before): a missing motion-vector twin
+ * is built on a background thread instead of in the frame's batch. Its draws
+ * keep their plain pipeline meanwhile (no velocity of their own, as when a
+ * twin cannot be made) and take the twin from the first pre-pass after it is
+ * built. Nothing builds twins at the start (the pipeline index and the
+ * neutral manifest leave them out), so turning ambient occlusion or motion
+ * vectors on, or reaching a new area with them on, brought tens of twins in
+ * one frame at 20-47 ms each, and the frame waited for all of them. The
+ * twins' vertex shaders are never freed (the VS cache only grows), and each
+ * job owns its pixel shader, freed on the render thread (mvb_collect). */
+#define MVB_MAX 512
+typedef struct {
+    gpu_pipeline_desc pd;
+    gpu_shader ps;
+    gm_rec rec;
+    int entry;                          /* its VPFPEntry, pending 2 until taken */
+    gpu_pipeline pso;
+    volatile LONG state;                /* 0 free, 1 queued, 2 building, 3 built */
+} MvbJob;
+static MvbJob s_mvb[MVB_MAX];
+static HANDLE s_mvb_sem;                /* one count per queued job */
+static int s_mvb_threads;               /* -1: none could start */
+static int s_mvb_pass;                  /* set during the draw pre-pass */
+
+static int mvb_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_MV_BG", 1));
+    return on;
+}
+
+static DWORD WINAPI mvb_worker(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(s_mvb_sem, INFINITE);
+        for (int i = 0; i < MVB_MAX; i++) {
+            MvbJob* j = &s_mvb[i];
+            if (j->state != 1 || InterlockedCompareExchange(&j->state, 2, 1) != 1) continue;
+            j->pso = pso_create_cached(&j->pd, &j->rec);
+            InterlockedExchange(&j->state, 3);
+            break;
+        }
+    }
+}
+
+/* vp_get_fp_pso in the pre-pass, on a twin's miss: the key goes into the
+ * cache as pending in the background (2) and the pipeline to the builders.
+ * 1 if queued (the caller returns none and the draw keeps its plain
+ * pipeline), 0 if not (the frame's batch builds it, as before). */
+static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key)
+{
+    if (!s_mvb_pass || s_mvb_threads < 0 || !mvb_on()) return 0;
+    if (!s_mvb_threads) {
+        if (!s_mvb_sem && !(s_mvb_sem = CreateSemaphoreW(NULL, 0, MVB_MAX, NULL))) { s_mvb_threads = -1; return 0; }
+        const int want = psj_threads() > 1 ? 2 : 1;   /* below normal: the game's threads come first */
+        for (int t = 0; t < want; t++) {
+            HANDLE h = CreateThread(NULL, 0, mvb_worker, NULL, 0, NULL);
+            if (!h) break;
+            SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+            CloseHandle(h);
+            s_mvb_threads++;
+        }
+        if (!s_mvb_threads) { s_mvb_threads = -1; return 0; }
+    }
+    int slot = -1;
+    for (int i = 0; i < MVB_MAX; i++)
+        if (s_mvb[i].state == 0) { slot = i; break; }
+    if (slot < 0) return 0;
+    const int at = s_d3d.vp_fp_n;
+    VPFPEntry e = *key;
+    e.pso = k_rc_no_pipe; e.pending = 2;
+    vp_fp_insert(&e);
+    if (s_d3d.vp_fp_n != at + 1) return 0;   /* the cache could not grow */
+    MvbJob* j = &s_mvb[slot];
+    j->pd = *pd;
+    j->ps = ps;
+    j->rec = *rec;
+    j->entry = at;
+    j->pso = k_rc_no_pipe;
+    InterlockedIncrement(&s_mvb_live);
+    InterlockedExchange(&j->state, 1);
+    ReleaseSemaphore(s_mvb_sem, 1, NULL);
+    { static int said;
+      if (said < 1 && ++said)
+          printf("[D3D12] RSX_MV: twins build in the background; their draws keep the plain pipeline until then (RSX_MV_BG)%c", 10); }
+    return 1;
+}
+
+/* Before the draw pre-pass, on the render thread: the built twins into their
+ * cache entries (a failed one stays none, and its draws plain). */
+static void mvb_collect(void)
+{
+    if (!s_mvb_live) return;
+    int took = 0;
+    for (int i = 0; i < MVB_MAX; i++) {
+        MvbJob* j = &s_mvb[i];
+        if (j->state != 3) continue;
+        VPFPEntry* e = &s_d3d.vp_fp[j->entry];
+        e->pso = j->pso;
+        e->pending = 0;
+        if (!j->pso.v) {
+            static int said;
+            if (said < 16 && ++said) printf("[FP] PSO FAIL (fp=0x%08X, motion-vector twin)%c", e->fp_addr, 10);
+        }
+        sc_shader_drop(&j->ps);
+        InterlockedExchange(&j->state, 0);
+        InterlockedDecrement(&s_mvb_live);
+        took++;
+    }
+    { static int said;
+      if (took && said < 3 && ++said) printf("[D3D12] RSX_MV: %d twins built in the background%c", took, 10); }
+}
+
 /* The fragment programs' texts are rsxc_shader.c's (step C3a): the b1
  * binding, the variants list (fp_variants.txt), the program memo, the
  * sprite-edge clamp's pixel half and the HDR variants. These keep the names
