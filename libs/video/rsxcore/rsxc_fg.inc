@@ -100,6 +100,12 @@
 /* Streamline's bridge (RSX_FG=2 to 4): the calls only; nothing of NVIDIA's */
 #include "sl_bridge/des_sl_bridge.h"
 
+/* For the signature check of sl.interposer.dll (sl_signature): Windows' own headers; wintrust.dll
+ * and crypt32.dll are looked up when the check runs (RSX_FG=2 to 4), never linked or loaded otherwise. */
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
+
 #define FG_ST_PRESENTS 600u
 /* What the HUD-less target is left in between Presents: AMD reads it in pixel and compute shaders. */
 #define FG_HL_STATE ((gpu_state)(GPU_STATE_PIXEL_SHADER_RESOURCE | GPU_STATE_NON_PIXEL_SHADER_RESOURCE))
@@ -691,6 +697,70 @@ static void sl_unload(void)
     memset(&s_sl, 0, sizeof s_sl);
 }
 
+/* NVIDIA's own advice (Streamline's guide): the signature of sl.interposer.dll is checked before it is loaded.
+ * Windows' WinVerifyTrust on the full path (the signature is valid and its chain trusted), then the signer
+ * certificate's organisation must be "NVIDIA Corporation". NULL when it passes or the file is not there (the
+ * load says so), else why not. The file stays open (no writing or deleting by others) in *hold until the
+ * caller has loaded it, so it cannot be swapped in between. Streamline's own plugins are checked by Streamline. */
+static const char* sl_signature(const wchar_t* dir, HANDLE* hold)
+{
+    typedef LONG (WINAPI* verify_fn)(HWND, GUID*, LPVOID);
+    typedef CRYPT_PROVIDER_DATA* (WINAPI* data_fn)(HANDLE);
+    typedef CRYPT_PROVIDER_SGNR* (WINAPI* sgnr_fn)(CRYPT_PROVIDER_DATA*, DWORD, BOOL, DWORD);
+    typedef CRYPT_PROVIDER_CERT* (WINAPI* cert_fn)(CRYPT_PROVIDER_SGNR*, DWORD);
+    typedef DWORD (WINAPI* name_fn)(PCCERT_CONTEXT, DWORD, DWORD, void*, LPWSTR, DWORD);
+    wchar_t rel[FFX_PATH_MAX], path[FFX_PATH_MAX];
+    _snwprintf(rel, FFX_PATH_MAX, L"%ls\\sl.interposer.dll", dir);
+    rel[FFX_PATH_MAX - 1] = 0;
+    const DWORD n = GetFullPathNameW(rel, FFX_PATH_MAX, path, NULL);   /* (WinVerifyTrust wants the full path) */
+    if (n == 0 || n >= FFX_PATH_MAX) return "the path is too long";
+    *hold = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (*hold == INVALID_HANDLE_VALUE) {
+        *hold = NULL;
+        const DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? NULL : "the file cannot be opened";
+    }
+    HMODULE const wt = LoadLibraryExW(L"wintrust.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE const cr = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const verify_fn verify = wt ? (verify_fn)GetProcAddress(wt, "WinVerifyTrust") : NULL;
+    const data_fn data = wt ? (data_fn)GetProcAddress(wt, "WTHelperProvDataFromStateData") : NULL;
+    const sgnr_fn sgnr = wt ? (sgnr_fn)GetProcAddress(wt, "WTHelperGetProvSignerFromChain") : NULL;
+    const cert_fn cert = wt ? (cert_fn)GetProcAddress(wt, "WTHelperGetProvCertFromChain") : NULL;
+    const name_fn name = cr ? (name_fn)GetProcAddress(cr, "CertGetNameStringW") : NULL;
+    if (!verify || !data || !sgnr || !cert || !name) return "Windows' signature check is not available";
+
+    WINTRUST_FILE_INFO fi;
+    memset(&fi, 0, sizeof fi);
+    fi.cbStruct = sizeof fi;
+    fi.pcwszFilePath = path;
+    fi.hFile = *hold;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wd;
+    memset(&wd, 0, sizeof wd);
+    wd.cbStruct = sizeof wd;
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;   /* (no network: a player may be offline) */
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.pFile = &fi;
+    const char* why = "it is not signed, or the signature is not valid";
+    if (verify((HWND)INVALID_HANDLE_VALUE, &action, &wd) == 0) {
+        CRYPT_PROVIDER_DATA* const pd = data(wd.hWVTStateData);
+        CRYPT_PROVIDER_SGNR* const sg = pd ? sgnr(pd, 0, FALSE, 0) : NULL;
+        CRYPT_PROVIDER_CERT* const ce = sg ? cert(sg, 0) : NULL;
+        wchar_t org[128];
+        org[0] = 0;
+        if (ce && ce->pCert && name(ce->pCert, CERT_NAME_ATTR_TYPE, 0, (void*)szOID_ORGANIZATION_NAME, org, 128) > 1 &&
+            wcscmp(org, L"NVIDIA Corporation") == 0)
+            why = NULL;
+        else
+            why = "it is not signed by NVIDIA";
+    }
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    verify((HWND)INVALID_HANDLE_VALUE, &action, &wd);
+    return why;
+}
+
 /* The bridge loaded and its calls looked up: NULL, or what was missing. */
 static const char* sl_load(const wchar_t* dir)
 {
@@ -828,7 +898,18 @@ static int sl_start(void)
         return 0;
     }
     s_sl.verbose = ps3_env_int("RSX_SL_LOG", 0) > 0;
-    if (!s_sl.init(dir, NULL, s_sl.verbose, sl_log)) {
+    HANDLE hold = NULL;
+    const char* const bad = sl_signature(dir, &hold);
+    if (bad) {
+        printf("[FG] sl.interposer.dll in %s is not loaded (%s): DLSS frame generation off\n", u8, bad);
+        if (hold) CloseHandle(hold);
+        sl_unload();
+        return 0;
+    }
+    if (hold) printf("[FG] sl.interposer.dll is signed by NVIDIA\n");
+    const int started = s_sl.init(dir, NULL, s_sl.verbose, sl_log);
+    if (hold) CloseHandle(hold);
+    if (!started) {
         printf("[FG] Streamline did not start (%s): DLSS frame generation off\n", s_sl.why());
         sl_unload();
         return 0;
