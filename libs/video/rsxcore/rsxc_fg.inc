@@ -172,6 +172,7 @@ static struct {
     u32         xw, xh, xmw, xmh, xfl;
     uint64_t    fid;                 /* the frame number of the last Present, or of the prepare waiting */
     int         prepared;            /* a prepare was recorded for the next Present */
+    int         skipped;             /* a frame went by with no prepare (no frames made then): the next one starts the history again */
     int         pending;             /* fid was taken by fg_prepare, configured and prepared: the next Present uses it */
     int         pend_gen, pend_hl;   /* it was configured to generate, with the HUD-less target */
     int         hl_want;             /* this batch's split comes, on an RGBA8 T: the HUD-less target is drawn there */
@@ -435,6 +436,7 @@ static int fg_wanted(void)
 }
 
 static int  fgm_held(void);               /* (the amount, below) */
+static int  fgm_inputs_wanted(void);
 static void fgm_update(void);
 static void fgm_why(int expected, int no_inputs);
 static void fgm_pace(void);
@@ -591,6 +593,11 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
 
     fg_lock();
     if (fg_wanted()) fgm_update();
+    if (!fgm_inputs_wanted()) {   /* (no frames made now: no prepare, no HUD-less picture; AMD's history starts again when they are) */
+        s_fg.skipped = 1;
+        fg_unlock();
+        return;
+    }
     int fresh = 0;
     if (!fg_context(dev, sc, w, h, &fresh)) {
         fg_unlock();
@@ -640,7 +647,8 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     pd.motionVectorScale.x = (float)w;
     pd.motionVectorScale.y = (float)h;
     pd.frameTimeDelta = dt;
-    pd.reset = (reset || fresh) ? true : false;
+    pd.reset = (reset || fresh || s_fg.skipped) ? true : false;
+    s_fg.skipped = 0;
     pd.cameraNear = sc->znear;
     pd.cameraFar = sc->zfar > 0.0f ? sc->zfar : 1.0e9f;
     pd.cameraFovAngleVertical = sc->fy > 0.0f ? 2.0f * atanf(1.0f / sc->fy) : 1.0f;
@@ -748,6 +756,13 @@ static struct {
     int          pace_valid;
     HANDLE       pace_timer;
     int          pace_tried;
+    FgGate       gate;        /* no cap: does the game reach the display's rate on its own (rsxc_fg_auto.h) */
+    int          gate_on;     /* the gate is in use (Auto, no cap) */
+    int          gate_last;   /* its last answer */
+    int          reaches;     /* Auto picked none because of it (the game reaches the display's rate) */
+    int          pick;        /* the multiplier Auto would make but for the gate */
+    volatile unsigned long long scene;   /* the game's scene frames presented: Presents that had an upscaler's picture */
+    volatile int scene_seen;  /* the upscaler ran for the frame being made */
 } s_fgm;
 
 static int fgm_held(void) { return s_fgm.held; }
@@ -793,10 +808,36 @@ static void fgm_update(void)
         const int mode = rc_display_mode_mhz(), meas = rc_display_refresh_mhz();
         const int refresh = mode <= 0 ? meas : meas > mode && meas <= mode + mode / 100 ? meas : mode;
         const int cap = fg_cap_mhz(getenv("DES_FPS"), getenv("DES_VSYNC"), refresh, mode);
-        const int cand = fg_auto_multiplier(refresh, cap, most);
+        int cand = fg_auto_multiplier(refresh, cap, most);
         s_fgm.refresh_mhz = refresh;
         s_fgm.cap_mhz = cap;
-        if (changed || cand == s_fgm.held) {   /* at once: chosen, the start, the engine's answer; or nothing to change */
+        s_fgm.pick = cand;
+        s_fgm.reaches = 0;
+        int edge = 0;   /* the gate's own change: at once, it is measured over seconds already */
+        if (cap <= 0 && cand >= 2) {   /* no cap: frames only while the game does not reach the display's rate itself */
+            const long long sec = now.QuadPart / fq.QuadPart;
+            const long long us = sec * 1000000LL + (now.QuadPart - sec * fq.QuadPart) * 1000000LL / fq.QuadPart;
+            if (!s_fgm.gate_on) memset(&s_fgm.gate, 0, sizeof s_fgm.gate);
+            s_fgm.gate_on = 1;
+            const int st0 = s_fgm.gate.state;
+            const int gen = fg_gate_step(&s_fgm.gate, us, s_fgm.scene, refresh);
+            if (!gen) {
+                cand = 0;
+                s_fgm.reaches = 1;
+            }
+            edge = gen != s_fgm.gate_last;
+            s_fgm.gate_last = gen;
+            static int lg = -1;
+            PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+            if (lg > 0 && st0 != s_fgm.gate.state)
+                printf("[FG] frame generation gate: %s (the game drew %.1f fps in the last window, the display %.2f Hz)\n",
+                       s_fgm.gate.state == FG_GATE_WATCH ? "none made, watching" : s_fgm.gate.state == FG_GATE_GEN ? "making frames"
+                                                                                   : "probing: none made for a moment",
+                       s_fgm.gate.rate_mhz / 1000.0, refresh / 1000.0);
+        } else {
+            s_fgm.gate_on = 0;
+        }
+        if (changed || edge || cand == s_fgm.held) {   /* at once: chosen, the start, the engine's answer, the gate's; or nothing to change */
             s_fgm.held = cand;
             s_fgm.cand = cand;
             s_fgm.cand_at = now;
@@ -814,7 +855,8 @@ static void fgm_update(void)
             s_fgm.keep_limit = 0;
         }
     }
-    const int said = s_fgm.held + 1 + (knob >= 2 ? 100 : 0);
+    /* (a probe of the gate is not a change worth a line: it counts as the frames it will go back to) */
+    const int said = (s_fgm.gate_on && s_fgm.gate.state == FG_GATE_PROBE ? s_fgm.pick : s_fgm.held) + 1 + (knob >= 2 ? 100 : 0);
     if (said != s_fgm.said || s_fgm.limit_us != (unsigned)s_fgm.said_limit) {   /* (a quiet line: only when it changes) */
         s_fgm.said = said;
         s_fgm.said_limit = (int)s_fgm.limit_us;
@@ -829,7 +871,7 @@ static void fgm_update(void)
             hold[0] = 0;
             if (s_fgm.limit_us) snprintf(hold, sizeof hold, ", drawn rate held to %.1f fps", 1.0e6 / ((double)s_fgm.limit_us * s_fgm.held));
             printf("[FG] frame generation amount: Auto %s (display %.2f Hz, %s%s%s)\n", s_fgm.held ? x : "none",
-                   s_fgm.refresh_mhz / 1000.0, cap, hold, s_fgm.held ? "" : ": 2x does not fit the display");
+                   s_fgm.refresh_mhz / 1000.0, cap, hold, s_fgm.held ? "" : s_fgm.reaches ? ": watching, frames are made when the game draws under the display's rate" : ": 2x does not fit the display");
         }
     }
 }
@@ -846,7 +888,7 @@ static void fgm_why(int expected, int no_inputs)
     } else if (s_hdr.active) {
         why = FG_WHY_HDR;
     } else if (s_fgm.held < 2) {
-        why = FG_WHY_PAST_DISPLAY;
+        why = s_fgm.reaches ? FG_WHY_REACHES : FG_WHY_PAST_DISPLAY;
     } else if (!s_fgm.front) {
         why = FG_WHY_NOT_FRONT;
     } else if (no_inputs) {
@@ -912,6 +954,23 @@ static void fgm_pace(void)
     s_fgm.pace_valid = 1;
 }
 
+/* At each Present, the lock held: a game frame that had the upscaler's picture is a scene frame, which the gate
+ * (fg_gate_step) counts as the game's drawn rate; menus, movies and loading, repaints and a game with no upscaler
+ * running do not count. */
+static void fgm_note_present(int game_frame)
+{
+    if (game_frame && s_fgm.scene_seen) s_fgm.scene++;
+    s_fgm.scene_seen = 0;
+}
+
+/* Frames are made now, or may be (not: Auto's pick is none, because 2x does not fit the display or the game reaches
+ * its rate on its own): the batch's inputs for the engine are worth giving. Not while the knob is off (live; the
+ * inputs then go on as they did). */
+static int fgm_inputs_wanted(void)
+{
+    return !fg_wanted() || s_fgm.held >= 2;
+}
+
 /* For a menu (the port declares them under _WIN32; 0 without RSX_FG or before its engine is on):
  * The most DLSS frame generation makes on this GPU, as a multiplier (x2 on an RTX 40; Streamline says, so it is
  * known once the engine started); 0 when DLSS frame generation is not running. */
@@ -934,8 +993,21 @@ const char* rsxc_fg_why_text(int why)
     case FG_WHY_NOT_FRONT:    return "the game window is not in front";
     case FG_WHY_NO_INPUTS:    return "no game picture to make frames from (menu, movie or loading)";
     case FG_WHY_ENGINE:       return "frame generation could not start here";
+    case FG_WHY_REACHES:      return "the game already draws at the display's rate on its own";
     default:                  return "";
     }
+}
+
+/* rc_overlay_tick: 1 while frame generation is making frames for the game's own Presents. The overlay's repaint (a Present
+ * of the held frame at the display's rate, so the menu moves at the refresh while the game runs slower) stays out then:
+ * every Present counts as a rendered frame to the engine, so a repaint between two game frames makes the engine see
+ * frames of no new picture, and the game's frames come with no made frame (the repaint goes with generation off). The
+ * menu draws on the game's frames, which are shown at the amount's rate. The caller still lets a repaint through when the
+ * game has not presented for a while (loading, a pause): those have no frame to make frames from. */
+static int fg_repaint_held(void)
+{
+    if (!s_fg.on || s_hdr.active || !fg_wanted()) return 0;
+    return s_fgm.held >= 2 && s_fgm.why == FG_WHY_NONE && s_fgm.front;
 }
 
 /* Streamline's lines: its errors, and all of them with RSX_SL_LOG=1 (its
@@ -998,18 +1070,6 @@ static const char* sl_signature(const wchar_t* dir, HANDLE* hold)
     }
     HMODULE const wt = LoadLibraryExW(L"wintrust.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     HMODULE const cr = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-/* rc_overlay_tick: 1 while frame generation is making frames for the game's own Presents. The overlay's repaint (a Present
- * of the held frame at the display's rate, so the menu moves at the refresh while the game runs slower) stays out then:
- * every Present counts as a rendered frame to the engine, so a repaint between two game frames makes the engine see
- * frames of no new picture, and the game's frames come with no made frame (the repaint goes with generation off). The
- * menu draws on the game's frames, which are shown at the amount's rate. The caller still lets a repaint through when the
- * game has not presented for a while (loading, a pause): those have no frame to make frames from. */
-static int fg_repaint_held(void)
-{
-    if (!s_fg.on || s_hdr.active || !fg_wanted()) return 0;
-    return s_fgm.held >= 2 && s_fgm.why == FG_WHY_NONE && s_fgm.front;
-}
-
     const verify_fn verify = wt ? (verify_fn)GetProcAddress(wt, "WinVerifyTrust") : NULL;
     const data_fn data = wt ? (data_fn)GetProcAddress(wt, "WTHelperProvDataFromStateData") : NULL;
     const sgnr_fn sgnr = wt ? (sgnr_fn)GetProcAddress(wt, "WTHelperGetProvSignerFromChain") : NULL;
@@ -1288,6 +1348,10 @@ static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
     void* const res_dep = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_zeta[sc->z].tex.id);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
     if (!res_mot || !res_dep || !cmdl || !(sc->fx > 0.0f) || !(sc->fy > 0.0f)) return;
+    if (!fgm_inputs_wanted()) {   /* (no frames made now: nothing to give; the history starts again when they are) */
+        s_sl.pvalid = 0;
+        return;
+    }
 
     /* The lens as a projection (view space: x right, y up, z forward; stored
      * depth zk[1] - zk[0] / z, as scene_pick has it), and its inverse. */
@@ -1391,6 +1455,7 @@ static void sl_present_begin(int game_frame)
     s_fg.locked = 1;
     s_fg.presents++;
     s_sl.tick++;
+    fgm_note_present(game_frame);
     const int wanted = fg_wanted();
     if (wanted) {
         if (fgm_knob() > fgm_most() && s_sl.tick - s_sl.state_at >= 60) {   /* (the GPU's most is known once it generates) */
@@ -1534,6 +1599,7 @@ static void sl_stop(void)
 static int fg_ran(int ran, const SceneCam* sc, int split)
 {
     if (ran && s_fg.on) {
+        s_fgm.scene_seen = 1;
         if (s_fg.kind == FG_DLSS) sl_inputs(sc, s_ffx.last_jit, s_ffx.last_reset, split);
         else if (aa_mode() == 4) fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset, split);
     }
@@ -1655,6 +1721,7 @@ static void fg_present_begin(int game_frame)
     fg_lock();
     s_fg.locked = 1;
     s_fg.presents++;
+    fgm_note_present(game_frame);
     const int wanted = fg_wanted();
     if (wanted) fgm_update();
     fgm_why(game_frame && wanted, !(s_fg.pending && s_fg.prepared));
@@ -1805,6 +1872,7 @@ static int fg_ran(int ran, const SceneCam* sc, int split)
 static void fg_split(int slot) { (void)slot; }
 static void fg_tail(void) {}
 static int fg_ui_wants(void) { return 0; }
+static int fg_repaint_held(void) { return 0; }
 static void fg_stop(void) {}
 static int fg_start(void)
 {
@@ -1818,4 +1886,3 @@ static void fg_resizing(void) {}
 static void fg_resized(void) {}
 
 #endif
-static int fg_repaint_held(void) { return 0; }
