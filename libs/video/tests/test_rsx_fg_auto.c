@@ -1,5 +1,6 @@
 /* Frame generation's Auto (rsxc_fg_auto.h): which multiplier fits a display and a frame rate cap, the frame time
- * the drawn rate is held to with no cap, and the cap the port's DES_FPS and DES_VSYNC come to. No renderer or GPU:
+ * the drawn rate is held to with no cap (with V-Sync on only), the gap and no-inputs rules, and the cap the port's
+ * DES_FPS and DES_VSYNC come to. No renderer or GPU:
  * the state around the rules (the 2 s hold, the engines) is in rsxc_fg.inc.
  *   cmake --build build --target test_rsx_fg_auto && ctest --test-dir build -R rsx_fg_auto
  */
@@ -15,100 +16,15 @@ static int pick(double hz, double cap, int most)
     return fg_auto_multiplier((int)(hz * 1000.0 + 0.5), (int)(cap * 1000.0 + 0.5), most, 0, 0);
 }
 
-/* A game for the gate: capable of `cap` scene frames a second left to itself (0: loading, nothing drawn), held to
- * `hold` (the drawn rate frames made are held to) while the gate says GEN. The calls come every 100 ms, as the
- * rule's own do. Returns the gate's answers' history in the counters. */
-typedef struct { FgGate g; int64_t t; double drawn; int gen; int gens, probes; } GateSim;
-
-static void gate_run(GateSim* s, double secs, double cap, double hold, int refresh_mhz)
-{
-    const int64_t end = s->t + (int64_t)(secs * 1e6);
-    while (s->t < end) {
-        const double rate = s->gen && hold > 0 && hold < cap ? hold : cap;
-        s->drawn += rate * 0.1;
-        s->t += 100000;
-        const int was = s->g.state;
-        s->gen = fg_gate_step(&s->g, s->t, (uint64_t)s->drawn, refresh_mhz);
-        if (s->g.state == FG_GATE_PROBE && was != FG_GATE_PROBE) s->probes++;
-        if (s->g.state == FG_GATE_GEN && was != FG_GATE_GEN) s->gens++;
-    }
-}
-
-static void gate_tests(void)
-{
-    const int hz144 = 144000;
-    /* the user's game: draws 270 on a 144 Hz display with nothing made: never generates, never probes */
-    GateSim a;
-    memset(&a, 0, sizeof a);
-    gate_run(&a, 120, 270, 69, hz144);
-    assert(a.gens == 0 && a.probes == 0 && a.gen == 0 && a.g.state == FG_GATE_WATCH);
-    assert(a.g.rate_mhz > 260000 && a.g.rate_mhz < 280000);
-    /* a game at 100: two windows (and the settle) and frames are made; probes at 8 s, then 16, 32, 64, 120, 120 */
-    GateSim b;
-    memset(&b, 0, sizeof b);
-    gate_run(&b, 2, 100, 69, hz144);
-    assert(b.gen == 0);                      /* (the settle and the first window: 1.5 s; the second ends at 2.5 s) */
-    gate_run(&b, 1, 100, 69, hz144);
-    assert(b.gen == 1 && b.gens == 1);
-    gate_run(&b, 7, 100, 69, hz144);
-    assert(b.probes == 0 && b.gen == 1);     /* 8 s from GEN's start: not yet */
-    gate_run(&b, 2, 100, 69, hz144);
-    assert(b.probes == 1);                   /* the probe ran (100 is under 95% of 144) and went back to frames */
-    assert(b.gen == 1 && b.g.state == FG_GATE_GEN && b.g.gap == 16000000);
-    gate_run(&b, 400, 100, 69, hz144);
-    assert(b.g.gap == FG_GATE_MAX_US);
-    assert(b.probes <= 1 + 400 / 16);        /* (the gaps grow: far fewer probes than at the first gap) */
-    assert(b.probes >= 6);
-    /* the same game gets faster (a quieter scene, 200): the next probe finds it reaches the display, frames stop */
-    gate_run(&b, 130, 200, 69, hz144);
-    assert(b.gen == 0 && b.g.state == FG_GATE_WATCH);
-    /* ... and holds at none while it stays there */
-    gate_run(&b, 60, 200, 69, hz144);
-    assert(b.gen == 0 && b.g.state == FG_GATE_WATCH);
-    /* ... until it slows again: two windows under 90% */
-    gate_run(&b, 3.5, 90, 69, hz144);
-    assert(b.gen == 1);
-    /* hysteresis: 130 fps on 144 Hz is 90.3%: no frames made at all; 125 is 86.8%: made, and the probe keeps them */
-    GateSim c;
-    memset(&c, 0, sizeof c);
-    gate_run(&c, 60, 130, 69, hz144);
-    assert(c.gens == 0 && c.gen == 0);
-    GateSim d;
-    memset(&d, 0, sizeof d);
-    gate_run(&d, 60, 125, 69, hz144);
-    assert(d.gen == 1 && d.probes >= 2 && d.g.state != FG_GATE_WATCH);
-    /* 138 in a probe (95.8% of 144): reaches; 136 (94.4%): does not */
-    GateSim e;
-    memset(&e, 0, sizeof e);
-    gate_run(&e, 5, 100, 69, hz144);
-    assert(e.gen == 1);
-    gate_run(&e, 12, 138, 69, hz144);
-    assert(e.gen == 0 && e.g.state == FG_GATE_WATCH);
-    GateSim f;
-    memset(&f, 0, sizeof f);
-    gate_run(&f, 5, 100, 69, hz144);
-    gate_run(&f, 12, 136, 69, hz144);
-    assert(f.gen == 1);
-    /* a game that is loading (no scene frames) is not judged: no frames made for it, a probe in it does not count as a miss */
-    GateSim h;
-    memset(&h, 0, sizeof h);
-    gate_run(&h, 30, 0, 69, hz144);
-    assert(h.gens == 0 && h.gen == 0);
-    gate_run(&h, 5, 100, 69, hz144);
-    gate_run(&h, 7.5, 0, 69, hz144);         /* a load starts just before the first probe */
-    gate_run(&h, 2, 0, 69, hz144);
-    assert(h.gen == 1 && h.g.gap == FG_GATE_FIRST_US);   /* (no verdict, so the gap did not double) */
-    /* a display that is not known counts as 60 Hz: a game at 100 reaches it */
-    GateSim k;
-    memset(&k, 0, sizeof k);
-    gate_run(&k, 30, 100, 69, 0);
-    assert(k.gens == 0);
-}
-
 int main(void)
 {
-    /* the user's case: 144 Hz, unlocked: 2x with the drawn rate held (was 165 drawn, 330 shown, all wasted) */
-    assert(pick(144, 0, 6) == 2);
+    /* no cap: nothing is measured. 2x from a 120 Hz display (a /1.001 mode too), none under it, whatever the game draws */
+    assert(pick(144, 0, 6) == 2);                                   /* the user's 144 Hz, unlocked */
+    assert(fg_auto_multiplier(144000, 0, 6, 270000, 0) == 2);       /* (it draws 270 on its own: 2x all the same) */
+    assert(fg_auto_multiplier(144000, 0, 6, 0, 0) == 2);            /* (nothing measured yet) */
+    assert(pick(60, 0, 6) == 0);                                    /* 60 Hz: 2x would pass the display */
+    assert(fg_auto_multiplier(60000, 0, 6, 30000, 0) == 0);
+    assert(fg_auto_multiplier(0, 0, 6, 0, 0) == 0);                 /* a display not known counts as 60 Hz */
     assert(fg_auto_limit_us(144000) == 7234);   /* 144 - 144^2/3600 = 138.24 shown (69.12 drawn at 2x) */
     assert(fg_auto_limit_us(120000) == 8621);   /* 116 shown (58 drawn) */
     assert(fg_auto_limit_us(0) == 0);
@@ -233,7 +149,6 @@ int main(void)
         assert(r.rate_mhz == was);
     }
 
-    gate_tests();
     printf("test_rsx_fg_auto: ok\n");
     return 0;
 }

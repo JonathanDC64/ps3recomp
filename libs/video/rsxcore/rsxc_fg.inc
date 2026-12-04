@@ -102,10 +102,10 @@
  * game's frame rate cap x M within the display's refresh (x 1.005), once that has held for 2 s
  * (at once when chosen, at the start, and when the engine's most changes), and none when 2x
  * does not fit; 3x and more only while the game DRAWS 45 fps or more (back to 2x under 42): the rate
- * counted is the lower of the cap and the one measured (scene frames over windows of 1 s, as the gate's below);
- * with no cap (DES_FPS=unlocked) 2x from a 120 Hz display, the drawn rate held
+ * counted is the lower of the cap and the one measured (scene frames over windows of 1 s);
+ * with no cap (DES_FPS=unlocked) 2x from a 120 Hz display, nothing measured; with V-Sync on the drawn rate is held
  * to (refresh - refresh^2 / 3600) / M: Reflex's frame limit with DLSS, our own wait before the
- * Present with FSR. The display is the one the window is on (read again twice a second); the cap
+ * Present with FSR; with V-Sync off (DES_VSYNC=0) there is no hold, and frames above the refresh show. The display is the one the window is on (read again twice a second); the cap
  * is the port's DES_FPS and DES_VSYNC from the shared environment, as its frame pacing applies
  * them. Getters for a menu: rsxc_fg_dlss_most, rsxc_fg_auto_pick, rsxc_fg_why (a code) and
  * rsxc_fg_why_text. One line when Auto's pick changes.
@@ -497,6 +497,7 @@ static int fg_wanted(void)
 }
 
 static int  fgm_held(void);               /* (the amount, below) */
+static int64_t fgm_us(long long q);
 static int  fgm_inputs_wanted(void);
 static void fgm_update(void);
 static void fgm_why(int expected, int no_inputs);
@@ -668,13 +669,25 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     /* The HUD-less picture is T' at the split (RGBA8, window picture's size): not for an FP16 T. */
     s_fg.hl_want = split && r->dxgi == GPU_FORMAT_R8G8B8A8_UNORM && GPU_VALID(s_d3d.off_rt[sc->t].tex);
 
+    /* A gap since the last prepared frame (a load, a long stall): this frame starts the history again (reset), and no
+     * frame is made between it and the one before. */
+    LARGE_INTEGER now, fq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fq);
+    const int gap = s_fg.t_valid && fg_gap(fgm_us(s_fg.t_last.QuadPart), fgm_us(now.QuadPart));
+    if (gap) {
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        if (lg > 0) printf("[FG] %.0f ms since the last game frame: reset, no frame made for it\n", (double)(now.QuadPart - s_fg.t_last.QuadPart) * 1000.0 / (double)fq.QuadPart);
+    }
+
     /* The frame number of the Present that follows, and its ffxConfigure (AMD:
      * configure, then prepare). A second prepare before that Present (another
      * batch) keeps the number, and configures only a context that is new. */
     if (!s_fg.pending) s_fg.fid++;
     if (!s_fg.pending || fresh) {
         int gen = 1;
-        if (!fg_wanted() || s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
+        if (!fg_wanted() || s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h || gap) {
             gen = 0;
             s_fg.sk_off++;
         } else if (fgm_held() < 2) {   /* (Auto: 2x does not fit the display; counted at the present) */
@@ -686,9 +699,6 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     }
     s_fg.pending = 1;
 
-    LARGE_INTEGER now, fq;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&fq);
     float dt = 33.3f;
     if (s_fg.t_valid && fq.QuadPart > 0) dt = (float)((double)(now.QuadPart - s_fg.t_last.QuadPart) * 1000.0 / (double)fq.QuadPart);
     dt = dt < 1.0f ? 1.0f : dt > 100.0f ? 100.0f : dt;
@@ -708,7 +718,7 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     pd.motionVectorScale.x = (float)w;
     pd.motionVectorScale.y = (float)h;
     pd.frameTimeDelta = dt;
-    pd.reset = (reset || fresh || s_fg.skipped) ? true : false;
+    pd.reset = (reset || fresh || s_fg.skipped || gap) ? true : false;
     s_fg.skipped = 0;
     pd.cameraNear = sc->znear;
     pd.cameraFar = sc->zfar > 0.0f ? sc->zfar : 1.0e9f;
@@ -779,6 +789,8 @@ static struct {
     unsigned     given;              /* the token (index) that has its inputs */
     unsigned     hltag;              /* the token (index) whose HUD-less tag (the picture, or its rectangle alone) was given */
     int          inputs;             /* the Present that follows has inputs (sl_inputs) */
+    int64_t      in_us;              /* when the last inputs were given (microseconds), 0 when none yet */
+    unsigned     noinp;              /* game frames without inputs in a row that DLSS-G was kept on for (fg_noinput_keep) */
     u32          iww, iwh;           /* the window's size when they were given */
     u32          rw, rh;             /* the render size of the last inputs, 0 when none */
     int          pvalid;             /* pm and pmi are the last inputs' camera */
@@ -810,26 +822,40 @@ static struct {
     int          most;        /* the engine's most multiplier when the rule last ran */
     int          cand;        /* Auto's value when it is not the one in force yet, and since when it has held */
     LARGE_INTEGER cand_at, at;
+    int          menu;        /* a menu of ours was open when the rule last ran (for the log line) */
     int          front;       /* the window is the one in front (DLSS frame generation makes no frame otherwise) */
     int          refresh_mhz, cap_mhz;
     unsigned     keep_limit;  /* limit_us as kept across small changes of the display's rate */
-    unsigned     limit_us;    /* Auto with no cap: the frame time the frames shown are held to (0: none; the drawn ones take held of them) */
+    unsigned     limit_us;    /* Auto with no cap and V-Sync on: the frame time the frames shown are held to (0: none; the drawn ones take held of them) */
     int          said;        /* what the last line said: held + 1, or 0 for nothing yet */
     int          said_limit;
     LARGE_INTEGER pace_last;  /* FSR's own hold (fgm_pace): the last game frame's Present */
     int          pace_valid;
     HANDLE       pace_timer;
     int          pace_tried;
-    FgGate       gate;        /* no cap: does the game reach the display's rate on its own (rsxc_fg_auto.h) */
-    int          gate_on;     /* the gate is in use (Auto, no cap) */
-    int          gate_last;   /* its last answer */
-    int          reaches;     /* Auto picked none because of it (the game reaches the display's rate) */
-    int          pick;        /* the multiplier Auto would make but for the gate */
     volatile unsigned long long scene;   /* the game's scene frames presented: Presents that had an upscaler's picture */
     volatile int scene_seen;  /* the upscaler ran for the frame being made */
 } s_fgm;
 
 static int fgm_held(void) { return s_fgm.held; }
+
+/* A menu of our own UI (the F1 menu) is up: the port turns the overlay's repaints on while one is (and through its
+ * closing fade, the hang notice and a report's countdown): frame generation waits for it. DLSS-G is off with its
+ * resources kept (sl_set's flags), FSR makes none, and the overlay's repaint (rc_overlay_tick) shows the menu at
+ * the display's rate as it did before frame generation; at close the next game frame makes frames again. */
+static int fgm_menu_up(void)
+{
+    return s_overlay_on && s_overlay_repaint && repaint_knob();
+}
+
+/* A QueryPerformanceCounter value in microseconds. */
+static int64_t fgm_us(long long q)
+{
+    LARGE_INTEGER fq;
+    QueryPerformanceFrequency(&fq);
+    const long long sec = q / fq.QuadPart;
+    return sec * 1000000LL + (q - sec * fq.QuadPart) * 1000000LL / fq.QuadPart;
+}
 
 static int fgm_knob(void)
 {
@@ -859,16 +885,19 @@ static void fgm_update(void)
     s_fgm.knob = knob;
     s_fgm.most = most;
     s_fgm.front = s_fg.kind != FG_DLSS || GetForegroundWindow() == (HWND)s_d3d.hwnd;
+    const int menu = fgm_menu_up();
+    if (menu != s_fgm.menu) {   /* (RSX_FG_LOG=1: the F1 menu opening and closing, once each) */
+        s_fgm.menu = menu;
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        if (lg > 0) printf("[FG] the F1 menu %s: frame generation %s\n", menu ? "opened" : "closed", menu ? "paused" : "resumes");
+    }
     s_fgm.limit_us = 0;
     if (knob >= 2) {   /* a fixed amount, as asked (the engine's most at the most) */
         s_fgm.held = most < 2 ? 0 : knob < most ? knob : most;
         s_fgm.cand = s_fgm.held;
         s_fgm.cap_mhz = -1;
-        s_fgm.gate_on = 0;   /* (Auto's state does not carry over: back to Auto, the gate and the rate start fresh) */
-        s_fgm.gate_last = 0;
-        s_fgm.reaches = 0;
-        s_fgm.pick = s_fgm.held;
-        memset(&s_fgm.rate, 0, sizeof s_fgm.rate);
+        memset(&s_fgm.rate, 0, sizeof s_fgm.rate);   /* (Auto's rate does not carry over: back to Auto, it starts fresh) */
         if (knob > most && most >= 2 && !s_sl.said_clamp++)
             printf("[FG] the most this engine makes is x%d: x%d runs as x%d\n", most, knob, most);
     } else {
@@ -876,40 +905,16 @@ static void fgm_update(void)
          * mode that reads 143); the measured one alone reads low and wanders under frame generation. */
         const int mode = rc_display_mode_mhz(), meas = rc_display_refresh_mhz();
         const int refresh = mode <= 0 ? meas : meas > mode && meas <= mode + mode / 100 ? meas : mode;
-        const int cap = fg_cap_mhz(getenv("DES_FPS"), getenv("DES_VSYNC"), refresh, mode);
+        const char* const vsync = getenv("DES_VSYNC");
+        const int cap = fg_cap_mhz(getenv("DES_FPS"), vsync, refresh, mode);
         const long long sec = now.QuadPart / fq.QuadPart;
         const long long us = sec * 1000000LL + (now.QuadPart - sec * fq.QuadPart) * 1000000LL / fq.QuadPart;
-        if (cap > 0) fg_rate_step(&s_fgm.rate, us, s_fgm.scene);   /* (the rate the game really draws at: windows as the gate's) */
+        if (cap > 0) fg_rate_step(&s_fgm.rate, us, s_fgm.scene);   /* (the rate the game really draws at, for the 45 fps rule) */
         else memset(&s_fgm.rate, 0, sizeof s_fgm.rate);
-        const int drawn = cap > 0 ? s_fgm.rate.rate_mhz : s_fgm.gate_on ? s_fgm.gate.rate_mhz : 0;
-        int cand = fg_auto_multiplier(refresh, cap, most, drawn, s_fgm.held);
+        const int cand = fg_auto_multiplier(refresh, cap, most, cap > 0 ? s_fgm.rate.rate_mhz : 0, s_fgm.held);
         s_fgm.refresh_mhz = refresh;
         s_fgm.cap_mhz = cap;
-        s_fgm.pick = cand;
-        s_fgm.reaches = 0;
-        int edge = 0;   /* the gate's own change: at once, it is measured over seconds already */
-        if (cap <= 0 && cand >= 2) {   /* no cap: frames only while the game does not reach the display's rate itself */
-            if (!s_fgm.gate_on) memset(&s_fgm.gate, 0, sizeof s_fgm.gate);
-            s_fgm.gate_on = 1;
-            const int st0 = s_fgm.gate.state;
-            const int gen = fg_gate_step(&s_fgm.gate, us, s_fgm.scene, refresh);
-            if (!gen) {
-                cand = 0;
-                s_fgm.reaches = 1;
-            }
-            edge = gen != s_fgm.gate_last;
-            s_fgm.gate_last = gen;
-            static int lg = -1;
-            PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
-            if (lg > 0 && st0 != s_fgm.gate.state)
-                printf("[FG] frame generation gate: %s (the game drew %.1f fps in the last window, the display %.2f Hz)\n",
-                       s_fgm.gate.state == FG_GATE_WATCH ? "none made, watching" : s_fgm.gate.state == FG_GATE_GEN ? "making frames"
-                                                                                   : "probing: none made for a moment",
-                       s_fgm.gate.rate_mhz / 1000.0, refresh / 1000.0);
-        } else {
-            s_fgm.gate_on = 0;
-        }
-        if (changed || edge || cand == s_fgm.held) {   /* at once: chosen, the start, the engine's answer, the gate's; or nothing to change */
+        if (changed || cand == s_fgm.held) {   /* at once: chosen, the start, the engine's answer; or nothing to change */
             s_fgm.held = cand;
             s_fgm.cand = cand;
             s_fgm.cand_at = now;
@@ -920,15 +925,16 @@ static void fgm_update(void)
             s_fgm.held = cand;
         }
         if (cap <= 0 && s_fgm.held >= 2) {   /* (the display's rate reads a little differently from one time to the next: 0.5% is the same) */
-            const unsigned lim = fg_auto_limit_us(refresh), was = s_fgm.keep_limit;
+            /* The hold only with presents synced to the display (V-Sync on): with it off nothing holds the drawn rate, so
+             * frames above the refresh show (a player who benchmarks wants them). */
+            const unsigned lim = fg_auto_hold_us(refresh, vsync), was = s_fgm.keep_limit;
             if (!was || lim * 1000ull > was * 1005ull || lim * 1000ull < was * 995ull) s_fgm.keep_limit = lim;
             s_fgm.limit_us = s_fgm.keep_limit;
         } else {
             s_fgm.keep_limit = 0;
         }
     }
-    /* (a probe of the gate is not a change worth a line: it counts as the frames it will go back to) */
-    const int said = (s_fgm.gate_on && s_fgm.gate.state == FG_GATE_PROBE ? s_fgm.pick : s_fgm.held) + 1 + (knob >= 2 ? 100 : 0);
+    const int said = s_fgm.held + 1 + (knob >= 2 ? 100 : 0);
     if (said != s_fgm.said || s_fgm.limit_us != (unsigned)s_fgm.said_limit) {   /* (a quiet line: only when it changes) */
         s_fgm.said = said;
         s_fgm.said_limit = (int)s_fgm.limit_us;
@@ -943,7 +949,7 @@ static void fgm_update(void)
             hold[0] = 0;
             if (s_fgm.limit_us) snprintf(hold, sizeof hold, ", drawn rate held to %.1f fps", 1.0e6 / ((double)s_fgm.limit_us * s_fgm.held));
             printf("[FG] frame generation amount: Auto %s (display %.2f Hz, %s%s%s)\n", s_fgm.held ? x : "none",
-                   s_fgm.refresh_mhz / 1000.0, cap, hold, s_fgm.held ? "" : s_fgm.reaches ? ": watching, frames are made when the game draws under the display's rate" : ": 2x does not fit the display");
+                   s_fgm.refresh_mhz / 1000.0, cap, hold, s_fgm.held ? "" : ": 2x does not fit the display");
         }
     }
 }
@@ -960,7 +966,9 @@ static void fgm_why(int expected, int no_inputs)
     } else if (s_hdr.active) {
         why = FG_WHY_HDR;
     } else if (s_fgm.held < 2) {
-        why = s_fgm.reaches ? FG_WHY_REACHES : s_fgm.knob >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;   /* (a fixed amount under 2: the engine makes none) */
+        why = s_fgm.knob >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;   /* (a fixed amount under 2: the engine makes none) */
+    } else if (fgm_menu_up()) {
+        why = FG_WHY_MENU;
     } else if (!s_fgm.front) {
         why = FG_WHY_NOT_FRONT;
     } else if (no_inputs) {
@@ -976,7 +984,7 @@ static void sl_reflex_apply(void)
     static int knob = -1;
     PS3_KNOB(knob, ps3_env_int("RSX_FG_REFLEX", 1));
     const int mode = knob < 2 ? 1 : 2;
-    const unsigned limit = fgm_held() >= 2 ? s_fgm.limit_us : 0u;
+    const unsigned limit = fgm_held() >= 2 && !fgm_menu_up() ? s_fgm.limit_us : 0u;   /* (the menu's repaints run at the display's rate) */
     if (mode == s_sl.rf_mode && limit == s_sl.rf_limit) return;
     if (!s_sl.reflex(mode, limit)) {
         if (!s_sl.said_opt++) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
@@ -991,7 +999,7 @@ static void sl_reflex_apply(void)
 static void fgm_pace(void)
 {
     const unsigned us = s_fgm.limit_us;
-    if (s_fg.kind != FG_FSR || !us || fgm_held() < 2) {
+    if (s_fg.kind != FG_FSR || !us || fgm_held() < 2 || fgm_menu_up()) {
         s_fgm.pace_valid = 0;
         return;
     }
@@ -1026,8 +1034,8 @@ static void fgm_pace(void)
     s_fgm.pace_valid = 1;
 }
 
-/* At each Present, the lock held: a game frame that had the upscaler's picture is a scene frame, which the gate
- * (fg_gate_step) counts as the game's drawn rate; menus, movies and loading, repaints and a game with no upscaler
+/* At each Present, the lock held: a game frame that had the upscaler's picture is a scene frame, which Auto's 45 fps
+ * rule (fg_rate_step, with a frame rate cap) counts as the game's drawn rate; menus, movies and loading, repaints and a game with no upscaler
  * running do not count. */
 static void fgm_note_present(int game_frame)
 {
@@ -1035,12 +1043,12 @@ static void fgm_note_present(int game_frame)
     s_fgm.scene_seen = 0;
 }
 
-/* Frames are made now, or may be (not: Auto's pick is none, because 2x does not fit the display or the game reaches
- * its rate on its own): the batch's inputs for the engine are worth giving. Not while the knob is off (live; the
- * inputs then go on as they did). */
+/* Frames are made now, or may be (not: Auto's pick is none, because 2x does not fit the display, or a menu of ours is
+ * open): the batch's inputs for the engine are worth giving. Not while the knob is off (live; the inputs then go on as
+ * they did). */
 static int fgm_inputs_wanted(void)
 {
-    return !fg_wanted() || s_fgm.held >= 2;
+    return !fg_wanted() || (s_fgm.held >= 2 && !fgm_menu_up());
 }
 
 /* For a menu (the port declares them under _WIN32; 0 without RSX_FG or before its engine is on):
@@ -1073,7 +1081,22 @@ const char* rsxc_fg_why_text(int why)
     case FG_WHY_NOT_FRONT:    return "the game window is not in front";
     case FG_WHY_NO_INPUTS:    return "no game picture to make frames from (menu, movie or loading)";
     case FG_WHY_ENGINE:       return "frame generation could not start here";
-    case FG_WHY_REACHES:      return "the game already draws at the display's rate on its own";
+    case FG_WHY_MENU:         return "the F1 menu is open (frame generation waits for it to close)";
+    default:                  return "";
+    }
+}
+
+/* The reason in a few words, to read after "frame generation " in the frame rate counter's line ("165 fps (frame
+ * generation paused: window not in front)"); "" for none. */
+const char* rsxc_fg_why_short(int why)
+{
+    switch (why) {
+    case FG_WHY_PAST_DISPLAY: return "off: 2x is past the display's rate";
+    case FG_WHY_HDR:          return "off: HDR is on";
+    case FG_WHY_NOT_FRONT:    return "paused: window not in front";
+    case FG_WHY_NO_INPUTS:    return "paused: no game picture";
+    case FG_WHY_ENGINE:       return "is not running";
+    case FG_WHY_MENU:         return "paused: menu open";
     default:                  return "";
     }
 }
@@ -1083,10 +1106,12 @@ const char* rsxc_fg_why_text(int why)
  * every Present counts as a rendered frame to the engine, so a repaint between two game frames makes the engine see
  * frames of no new picture, and the game's frames come with no made frame (the repaint goes with generation off). The
  * menu draws on the game's frames, which are shown at the amount's rate. The caller still lets a repaint through when the
- * game has not presented for a while (loading, a pause): those have no frame to make frames from. */
+ * game has not presented for a while (loading, a pause): those have no frame to make frames from. While a menu of our
+ * own UI is open frame generation is off (fgm_menu_up), and the repaint runs as it does with no frame generation. */
 static int fg_repaint_held(void)
 {
     if (!s_fg.on || s_hdr.active || !fg_wanted()) return 0;
+    if (fgm_menu_up()) return 0;   /* (a menu of ours: no frames are made now, the repaint shows it at the display's rate) */
     return s_fgm.held >= 2 && s_fgm.why == FG_WHY_NONE && s_fgm.front;
 }
 
@@ -1480,7 +1505,19 @@ static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
     for (int i = 0; i < 16; i++) c2v[i] = (float)inv[i];
 
     fg_lock();
-    int rs = reset || !s_sl.pvalid || s_sl.rw != w || s_sl.rh != h;
+    LARGE_INTEGER qn;
+    QueryPerformanceCounter(&qn);
+    const int64_t nus = fgm_us(qn.QuadPart);
+    /* A gap since the last game frame with inputs (a load, a long stall): this frame starts the history again. DLSS-G
+     * is not switched off for it (each off and on costs seconds); its reset makes no frame between the two. */
+    const int gap = fg_gap(s_sl.in_us, nus);
+    if (gap) {
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        if (lg > 0) printf("[FG] %.0f ms since the last game frame: reset\n", (double)(nus - s_sl.in_us) / 1000.0);
+    }
+    s_sl.in_us = nus;
+    int rs = reset || gap || !s_sl.pvalid || s_sl.rw != w || s_sl.rh != h;
     if (rs) {
         sl_m4id(c2p);
         sl_m4id(p2c);
@@ -1769,18 +1806,28 @@ static void sl_present_begin(int game_frame)
         fgm_update();
         sl_reflex_apply();
     }
-    int gen = 0;
+    int gen = 0, keep = 0;
+    if (s_sl.inputs) s_sl.noinp = 0;
     if (s_hdr.active) {
         s_fg.sk_hdr++;
         if (!s_fg.said_hdr++) printf("[FG] HDR output is scRGB; DLSS frame generation needs HDR10: off while HDR is on\n");
     } else if (!game_frame || !wanted) {
-        s_fg.sk_off++;
+        s_fg.sk_off++;   /* (a repaint of the overlay's, or the knob is off: off at once) */
     } else if (fgm_held() < 2) {
         s_fg.sk_mult++;   /* (Auto: 2x does not fit the display) */
+    } else if (fgm_menu_up()) {
+        s_fg.sk_off++;   /* (the F1 menu: off at once, its resources kept, so it comes back cheaply at close) */
     } else if (!s_sl.inputs) {
         s_fg.sk_fsr++;
         if (aa_mode() != 4 && aa_mode() != 5 && !s_fg.said_aa++)
             printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating\n");
+        /* A game frame with no picture to make frames from (a menu of the game's, a movie, loading): no frame is made,
+         * but DLSS-G stays on through up to FG_NOINPUT_KEEP of them in a row: each off and on again stops the
+         * interpolation for seconds. Then off, until a frame with inputs comes. */
+        if (fg_noinput_keep(s_sl.mode == 1, s_sl.noinp)) {
+            keep = 1;
+            s_sl.noinp++;
+        }
     } else if (s_sl.iww != s_d3d.win_w || s_sl.iwh != s_d3d.win_h) {
         s_fg.sk_off++;
     } else {
@@ -1790,7 +1837,7 @@ static void sl_present_begin(int game_frame)
     fgm_why(game_frame && wanted, !s_sl.inputs);
     unsigned fr = fgm_held() >= 2 ? (unsigned)fgm_held() - 1u : s_sl.frames ? s_sl.frames : 1u;   /* (no change of count while none) */
     if (fr > s_sl.max) fr = s_sl.max;
-    sl_set(gen ? 1 : 0, fr);
+    sl_set(gen || keep ? 1 : 0, fr);
     if (gen) {
         s_fg.made++;
         s_fg.made_total += fr;   /* (the frames it was set to make per rendered one; our count, Streamline may present none in a replay) */
@@ -2042,6 +2089,8 @@ static void fg_present_begin(int game_frame)
                 s_fg.sk_hdr++;
             } else if (fgm_held() < 2) {   /* (Auto: 2x does not fit the display) */
                 s_fg.sk_mult++;
+            } else if (fgm_menu_up()) {   /* (the menu opened since the prepare) */
+                s_fg.sk_off++;
             } else if (!s_fg.prepared || !s_fg.fctx) {   /* (the prepare failed, or the size changed since) */
                 s_fg.sk_fsr++;
             } else if (s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
@@ -2064,6 +2113,8 @@ static void fg_present_begin(int game_frame)
             s_fg.sk_off++;
         } else if (fgm_held() < 2) {
             s_fg.sk_mult++;
+        } else if (fgm_menu_up()) {
+            s_fg.sk_off++;
         } else {
             s_fg.sk_fsr++;
             if (aa_mode() != 4 && !s_fg.said_aa++) printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating\n");
