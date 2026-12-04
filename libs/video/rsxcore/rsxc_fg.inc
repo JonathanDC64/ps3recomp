@@ -91,8 +91,10 @@
  * live: 0 or 1 turns generating off (the swap chain stays), 2 to 4 changes
  * the count. RSX_FG_REFLEX=1 (default: low latency) or 2 (with boost); Reflex
  * is never off, DLSS frame generation needs it. RSX_SL_LOG=1: Streamline's own
- * log lines. RSX_FG_LOG=1 adds DLSS-G's status, the frames it presented per
- * rendered one and Reflex's latency to the line every 600 presents.
+ * log lines (all of them); RSX_SL_LOGDIR=<folder>: its own sl.log there too.
+ * RSX_FG_LOG=1 adds DLSS-G's status, the frames it presented per rendered one,
+ * the rendered frames' spacing, the Presents the window was not in front for (DLSS-G makes
+ * no frame then) and Reflex's latency to the line every 600 presents.
  */
 
 #if defined(RC_FG_D3D12)
@@ -656,6 +658,11 @@ static struct {
     int          sleep_on;           /* Reflex's sleep (RSX_FG_SLEEP) */
     int          said_opt, said_clamp, said_status, said_inp;
     unsigned     status;
+    unsigned     presented;          /* DLSS-G's frames presented for the last rendered one, as last read */
+    LARGE_INTEGER pt;                /* RSX_FG_LOG: the last Present's end, and the rendered frames' spacing since the line (ms) */
+    int          pt_valid;
+    u32          ft_n, nofocus;      /* (and the Presents since the line while the window was not the one in front: DLSS-G makes no frame then) */
+    double       ft_sum, ft_sq, ft_max;
 } s_sl;
 
 /* Streamline's lines: its errors, and all of them with RSX_SL_LOG=1 (its
@@ -858,6 +865,7 @@ static int sl_read_state(DesSlState* st)
     if (st->max_frames) s_sl.max = st->max_frames;
     s_sl.state_at = s_sl.tick;
     s_sl.status = st->status;
+    s_sl.presented = st->presented;
     if (st->status && !s_sl.said_status++) printf("[FG] DLSS frame generation status 0x%x\n", st->status);
     return 1;
 }
@@ -903,7 +911,11 @@ static int sl_start(void)
         return 0;
     }
     if (hold) printf("[FG] sl.interposer.dll is signed by NVIDIA\n");
-    const int started = s_sl.init(dir, NULL, s_sl.verbose, sl_log);
+    wchar_t logdir[FFX_PATH_MAX];   /* RSX_SL_LOGDIR=<folder>: Streamline writes its own sl.log there (verbose with RSX_SL_LOG=1) */
+    logdir[0] = 0;
+    const char* const le = getenv("RSX_SL_LOGDIR");
+    if (le && *le && MultiByteToWideChar(CP_UTF8, 0, le, -1, logdir, FFX_PATH_MAX) <= 0) logdir[0] = 0;
+    const int started = s_sl.init(dir, logdir[0] ? logdir : NULL, s_sl.verbose, sl_log);
     if (hold) CloseHandle(hold);
     if (!started) {
         printf("[FG] Streamline did not start (%s): DLSS frame generation off\n", s_sl.why());
@@ -1140,12 +1152,36 @@ static void sl_present_begin(int game_frame)
 static void sl_present_end(void)
 {
     sl_mark(DES_SL_PRESENT_END);
+    static int lg = -1;
+    PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+    if (lg > 0) {   /* (the rendered frames' spacing, and DXGI's counts from the first Present on: the first line has them too) */
+        LARGE_INTEGER now, fq;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&fq);
+        if (s_sl.pt_valid) {
+            const double ms = (double)(now.QuadPart - s_sl.pt.QuadPart) * 1000.0 / (double)fq.QuadPart;
+            s_sl.ft_n++;
+            s_sl.ft_sum += ms;
+            s_sl.ft_sq += ms * ms;
+            if (ms > s_sl.ft_max) s_sl.ft_max = ms;
+        }
+        s_sl.pt = now;
+        s_sl.pt_valid = 1;
+        if (GetForegroundWindow() != (HWND)s_d3d.hwnd) s_sl.nofocus++;
+        if (!s_fg.st_valid) {
+            gpu_present_stats ps;
+            memset(&ps, 0, sizeof ps);
+            if (gpu_swap_stats(s_rc_dev, s_rc_swap, &ps) == 0) {
+                s_fg.st_present = ps.present_count;
+                s_fg.st_sync = ps.sync_refresh_count;
+                s_fg.st_valid = 1;
+            }
+        }
+    }
     DesSlState st;
     int have = 0;
     if (s_sl.tick - s_sl.state_at >= 16 && (s_sl.status == 0 || s_fg.presents >= FG_ST_PRESENTS)) have = sl_read_state(&st);
     if (s_fg.presents >= FG_ST_PRESENTS) {
-        static int lg = -1;
-        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
         if (lg > 0 && s_fg.lines < 50) {
             s_fg.lines++;
             char dx[96];
@@ -1164,11 +1200,15 @@ static void sl_present_end(void)
             memset(&lt, 0, sizeof lt);
             lt.size = sizeof lt;
             if (!s_sl.latency(&lt)) memset(&lt, 0, sizeof lt);
+            const double fm = s_sl.ft_n ? s_sl.ft_sum / s_sl.ft_n : 0.0;
+            const double fv = s_sl.ft_n ? s_sl.ft_sq / s_sl.ft_n - fm * fm : 0.0;
             printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no inputs %u, HDR %u, off %u%s, DLSS-G status 0x%x, "
-                   "frames presented per rendered %u, Reflex latency %.1f ms (render %.1f ms)%c", s_fg.presents, s_fg.made,
-                   s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, dx, have ? st.status : s_sl.status,
-                   have ? st.presented : 0u, lt.total_us / 1000.0, lt.gpu_us / 1000.0, 10);
+                   "frames presented per rendered %u, rendered frame time %.2f ms (sd %.2f, max %.2f), window not in front %u, Reflex latency %.1f ms (render %.1f ms)%c",
+                   s_fg.presents, s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, dx, have ? st.status : s_sl.status,
+                   have ? st.presented : s_sl.presented, fm, fv > 0.0 ? sqrt(fv) : 0.0, s_sl.ft_max, s_sl.nofocus, lt.total_us / 1000.0, lt.gpu_us / 1000.0, 10);
         }
+        s_sl.ft_n = s_sl.nofocus = 0;
+        s_sl.ft_sum = s_sl.ft_sq = s_sl.ft_max = 0.0;
         s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = 0;
     }
     sl_next_token();
