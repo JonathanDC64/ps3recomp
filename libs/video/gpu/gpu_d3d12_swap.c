@@ -161,11 +161,10 @@ int gpu_d3d12_swap_replace(gpu_device* d, gpu_swapchain sc, gpu_d3d12_swap_make_
     if (FAILED(s->sc->lpVtbl->GetDesc1(s->sc, &d1)) || FAILED(s->sc->lpVtbl->GetHwnd(s->sc, &hwnd)) || !hwnd)
         return 1;   /* (nothing released yet: the plain swap chain still stands) */
     if (FAILED(s->sc->lpVtbl->GetFullscreenDesc(s->sc, &fs))) fs.Windowed = TRUE;
-    IDXGIFactory* factory = NULL;
-    if (FAILED(s->sc->lpVtbl->GetParent(s->sc, &IID_IDXGIFactory, (void**)&factory)) || !factory) {
-        factory = (IDXGIFactory*)dd->factory;
-        factory->lpVtbl->AddRef(factory);
-    }
+    /* The device's own factory, never the old swap chain's parent: when the old one is Streamline's proxy, its
+     * parent is the proxy's factory (RSX_FG, switched while running). At the start they are the same. */
+    IDXGIFactory* factory = (IDXGIFactory*)dd->factory;
+    factory->lpVtbl->AddRef(factory);
     images_drop(dd, s);
     const ULONG left = s->sc->lpVtbl->Release(s->sc);   /* (DXGI allows one swap chain per window) */
     s->sc = NULL;
@@ -224,7 +223,7 @@ int gpu_d3d12_swap_resize(gpu_device* d, gpu_swapchain sc, uint32_t width, uint3
 {
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
     gpu_d3d12_swap* const s = swap_of(dd, sc);
-    if (!s) return -1;
+    if (!s || !s->sc) return -1;
     images_drop(dd, s);
     const HRESULT hr = s->sc->lpVtbl->ResizeBuffers(s->sc, s->buffers, width, height, (DXGI_FORMAT)format,
                                                     s->dxgi_flags);
@@ -246,7 +245,7 @@ uint32_t gpu_d3d12_swap_image_count(gpu_device* d, gpu_swapchain sc)
 uint32_t gpu_d3d12_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image)
 {
     gpu_d3d12_swap* const s = swap_of(GPU_D3D12_DEV(d), sc);
-    if (!s) {
+    if (!s || !s->sc) {   /* (no swap chain: RSX_FG's switch could not make one again) */
         if (image) image->id = 0;
         return 0;
     }
@@ -269,7 +268,7 @@ gpu_texture gpu_d3d12_swap_image(gpu_device* d, gpu_swapchain sc, uint32_t i)
 int gpu_d3d12_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint32_t flags)
 {
     gpu_d3d12_swap* const s = swap_of(GPU_D3D12_DEV(d), sc);
-    if (!s) return GPU_PRESENT_FAILED;
+    if (!s || !s->sc) return GPU_PRESENT_FAILED;
     if (s->exclusive) flags &= ~(uint32_t)GPU_PRESENT_TEARING;   /* (refused in fullscreen, where interval 0 tears anyway) */
     const HRESULT hr = s->sc->lpVtbl->Present(s->sc, interval, flags);
     if (!FAILED(hr)) return GPU_PRESENTED;
@@ -281,7 +280,7 @@ int gpu_d3d12_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, u
 int gpu_d3d12_swap_exclusive(gpu_device* d, gpu_swapchain sc, int on)
 {
     gpu_d3d12_swap* const s = swap_of(GPU_D3D12_DEV(d), sc);
-    if (!s) return 0;
+    if (!s || !s->sc) return 0;
     BOOL now = FALSE;
     if (FAILED(s->sc->lpVtbl->GetFullscreenState(s->sc, &now, NULL))) now = FALSE;
     if (on >= 0 && !!now != !!on && SUCCEEDED(s->sc->lpVtbl->SetFullscreenState(s->sc, on ? TRUE : FALSE, NULL)))
@@ -295,7 +294,7 @@ int gpu_d3d12_swap_exclusive(gpu_device* d, gpu_swapchain sc, int on)
 int gpu_d3d12_swap_stats(gpu_device* d, gpu_swapchain sc, gpu_present_stats* out)
 {
     gpu_d3d12_swap* const s = swap_of(GPU_D3D12_DEV(d), sc);
-    if (!s) return -1;
+    if (!s || !s->sc) return -1;
     DXGI_FRAME_STATISTICS fs;
     UINT last = 0;
     memset(&fs, 0, sizeof fs);
@@ -322,7 +321,7 @@ static UINT16 xy(float v)
 int gpu_d3d12_swap_hdr(gpu_device* d, gpu_swapchain sc, uint32_t colour_space, const gpu_hdr_metadata* meta)
 {
     gpu_d3d12_swap* const s = swap_of(GPU_D3D12_DEV(d), sc);
-    if (!s) return 0;
+    if (!s || !s->sc) return 0;
     const DXGI_COLOR_SPACE_TYPE cs = (DXGI_COLOR_SPACE_TYPE)colour_space;
     UINT sup = 0;
     if (!(SUCCEEDED(s->sc->lpVtbl->CheckColorSpaceSupport(s->sc, cs, &sup)) &&
