@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Why no frames are made (rsx_fg_why). 0: nothing to say (frames are made, or frame generation is off). */
+/* Why no frames are made (rsxc_fg_why). 0: nothing to say (frames are made, or frame generation is off). */
 enum {
     FG_WHY_NONE = 0,
     FG_WHY_PAST_DISPLAY,   /* 2x does not fit the display (the cap x 2 is past the refresh) */

@@ -99,7 +99,7 @@
  * no frame then) and Reflex's latency to the line every 600 presents.
  *
  * RSX_FG_MULT, live: the amount. 0 Auto (the default) or 2, 3, 4...: shown frames per
- * drawn one (FSR makes 2 at most; DLSS up to what the GPU says, rsx_fg_dlss_most). A fixed
+ * drawn one (FSR makes 2 at most; DLSS up to what the GPU says, rsxc_fg_dlss_most). A fixed
  * number is made as it is. Auto (rsxc_fg_auto.h) takes the highest multiplier M with the
  * game's frame rate cap x M within the display's refresh (x 1.005), once that has held for 2 s
  * (at once when chosen, at the start, and when the engine's most changes), and none when 2x
@@ -107,8 +107,8 @@
  * to (refresh - refresh^2 / 3600) / M: Reflex's frame limit with DLSS, our own wait before the
  * Present with FSR. The display is the one the window is on (read again twice a second); the cap
  * is the port's DES_FPS and DES_VSYNC from the shared environment, as its frame pacing applies
- * them. Getters for a menu: rsx_fg_dlss_most, rsx_fg_auto_pick, rsx_fg_why (a code) and
- * rsx_fg_why_text. One line when Auto's pick changes.
+ * them. Getters for a menu: rsxc_fg_dlss_most, rsxc_fg_auto_pick, rsxc_fg_why (a code) and
+ * rsxc_fg_why_text. One line when Auto's pick changes.
  */
 
 #if defined(RC_FG_D3D12)
@@ -192,8 +192,8 @@ static struct {
     int         said_aa, said_hdr, said_hl, said_cfg, said_prep;
     u32         presents, made, sk_fsr, sk_hl, sk_hdr, sk_off;   /* sk_hl: made from the whole picture */
     u32         sk_mult;             /* skipped: Auto picked none (2x does not fit the display) */
-    volatile uint64_t made_total;    /* every made frame since the start (rsx_fg_generated_count) */
-    volatile uint64_t shown_total;   /* DXGI's presents since the start (rsx_fg_shown_count) */
+    volatile uint64_t made_total;    /* every made frame since the start (rsxc_fg_generated_count) */
+    volatile uint64_t shown_total;   /* DXGI's presents since the start (rsxc_fg_shown_count) */
     u32         sh_last;             /* DXGI's present count at the last sample */
     int         sh_valid;
     u32         st_present, st_sync;   /* DXGI's counts at the last line */
@@ -214,7 +214,7 @@ static int s_fg_asked;   /* RSX_FG asked for an engine at the start (and it is n
  * counter adds the change in this to its rendered frames for the presented
  * rate (about 2x with RSX_FG=1). 0 without RSX_FG. Any thread; Windows only
  * (the port declares it under _WIN32). */
-uint64_t rsx_fg_generated_count(void) { return s_fg.made_total; }
+uint64_t rsxc_fg_generated_count(void) { return s_fg.made_total; }
 
 /* The frames really presented to the display since the start: DXGI's own
  * present count (the proxy's, so the frames frame generation made are in it;
@@ -223,7 +223,7 @@ uint64_t rsx_fg_generated_count(void) { return s_fg.made_total; }
  * drew: more than the drawn ones means frames are being generated now (it is
  * not when HDR, a window not in front or a missing input turned it off). 0
  * without RSX_FG. Any thread; Windows only (the port declares it under _WIN32). */
-uint64_t rsx_fg_shown_count(void) { return s_fg.shown_total; }
+uint64_t rsxc_fg_shown_count(void) { return s_fg.shown_total; }
 
 /* After a Present: DXGI's presents since the last one, added to shown_total. */
 static void fg_shown_sample(void)
@@ -915,18 +915,18 @@ static void fgm_pace(void)
 /* For a menu (the port declares them under _WIN32; 0 without RSX_FG or before its engine is on):
  * The most DLSS frame generation makes on this GPU, as a multiplier (x2 on an RTX 40; Streamline says, so it is
  * known once the engine started); 0 when DLSS frame generation is not running. */
-int rsx_fg_dlss_most(void) { return s_fg.on && s_fg.kind == FG_DLSS ? (int)s_sl.max + 1 : 0; }
+int rsxc_fg_dlss_most(void) { return s_fg.on && s_fg.kind == FG_DLSS ? (int)s_sl.max + 1 : 0; }
 
 /* The multiplier in force now: Auto's pick (which has held 2 s) or the fixed one; 0 when none (no frames are made:
- * rsx_fg_why says why). */
-int rsx_fg_auto_pick(void) { return s_fg.on && fg_wanted() ? s_fgm.held : 0; }
+ * rsxc_fg_why says why). */
+int rsxc_fg_auto_pick(void) { return s_fg.on && fg_wanted() ? s_fgm.held : 0; }
 
 /* Why no frames are made now (FG_WHY_*, rsxc_fg_auto.h): 2x past the display, HDR, the window not in front, no inputs
  * (menus, movies, loading), the engine not running here. 0: they are, or frame generation is off. */
-int rsx_fg_why(void) { return s_fg_asked && !s_fg.on ? FG_WHY_ENGINE : s_fg.on && fg_wanted() ? s_fgm.why : FG_WHY_NONE; }
+int rsxc_fg_why(void) { return s_fg_asked && !s_fg.on ? FG_WHY_ENGINE : s_fg.on && fg_wanted() ? s_fgm.why : FG_WHY_NONE; }
 
 /* The words for a code, plain (for the "why" line). */
-const char* rsx_fg_why_text(int why)
+const char* rsxc_fg_why_text(int why)
 {
     switch (why) {
     case FG_WHY_PAST_DISPLAY: return "the frame rate times two is past the display's refresh";
@@ -1482,7 +1482,7 @@ static void sl_present_end(void)
             const double fv = s_sl.ft_n ? s_sl.ft_sq / s_sl.ft_n - fm * fm : 0.0;
             printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no inputs %u, HDR %u, off %u, no amount %u%s, amount x%d (%s), DLSS-G status 0x%x, "
                    "frames presented per rendered %u, rendered frame time %.2f ms (sd %.2f, max %.2f), window not in front %u, Reflex latency %.1f ms (render %.1f ms)%c",
-                   s_fg.presents, s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, s_fg.sk_mult, dx, fgm_held(), s_fgm.why ? rsx_fg_why_text(s_fgm.why) : "making frames", have ? st.status : s_sl.status,
+                   s_fg.presents, s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, s_fg.sk_mult, dx, fgm_held(), s_fgm.why ? rsxc_fg_why_text(s_fgm.why) : "making frames", have ? st.status : s_sl.status,
                    have ? st.presented : s_sl.presented, fm, fv > 0.0 ? sqrt(fv) : 0.0, s_sl.ft_max, s_sl.nofocus, lt.total_us / 1000.0, lt.gpu_us / 1000.0, 10);
         }
         s_sl.ft_n = s_sl.nofocus = 0;
@@ -1732,7 +1732,7 @@ static void fg_present_end(void)
             s_fg.st_valid = 1;
         }
         printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no FSR %u, HDR %u, off %u, no amount %u%s, amount x%d (%s), Presents %.2f ms apart%c", s_fg.presents,
-               s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, s_fg.sk_mult, dx, fgm_held(), s_fgm.why ? rsx_fg_why_text(s_fgm.why) : "making frames", ms, 10);
+               s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, s_fg.sk_mult, dx, fgm_held(), s_fgm.why ? rsxc_fg_why_text(s_fgm.why) : "making frames", ms, 10);
     }
     s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = s_fg.sk_mult = 0;
 }
