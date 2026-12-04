@@ -279,6 +279,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
 
     gpu_cmd* const c = s_rc_cmd;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h;
+    if (mvs_novel()) vel = 0;   /* (RSX_FG_MVSTAT_NOVEL, a diagnostic) */
     const int reset = !(s_taa.hok && mv_far && s_taa.by == 5 && s_dl.lvalid && s_dl.lw == w && s_dl.lh == h &&
                         s_dl.low == uw && s_dl.loh == uh && s_dl.lfmt == r->dxgi);
     const u32 at3 = smaa_srv(), at1 = aa_srv();   /* (s_rf_par's: this batch's half) */
@@ -304,6 +305,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     float km[32];
     memset(km, 0, sizeof km);
     taa_motion_pass(sc, r, !reset, vel, 4u, mv_m, at3, km);
+    mvs_note(w, h, reset, vel);
     zeta_transition(sc->z, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     /* 3. DLSS: its inputs are compute reads, its output a storage image. */

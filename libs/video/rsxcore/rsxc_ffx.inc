@@ -519,6 +519,9 @@ static void ffx_count(int reset, int failed)
     s_ffx.runs = s_ffx.resets = s_ffx.fails = 0;
 }
 
+static void mvs_note(u32 w, u32 h, int reset, int vel);
+static int mvs_novel(void);   /* (RSX_FG_MVSTAT, rsxc_fg.inc) */
+
 /* FSR on T (sc->t, aa_pick's target), at the split: the arguments are taa_run's,
  * and jit this batch's jitter in T's pixels (RfJob's jit: positive x right,
  * positive y down, as rsxc_jit.inc moves the draws). Leaves T in
@@ -566,6 +569,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     }
     gpu_cmd* const c = s_rc_cmd;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h;
+    if (mvs_novel()) vel = 0;   /* (RSX_FG_MVSTAT_NOVEL, a diagnostic) */
     const int reset = !(s_taa.hok && mv_far && s_taa.by == 4 && s_ffx.lvalid && s_ffx.lw == w && s_ffx.lh == h &&
                         s_ffx.low == uw && s_ffx.loh == uh && s_ffx.lfmt == r->dxgi);
     const u32 at3 = smaa_srv(), at1 = aa_srv();   /* (s_rf_par's: this batch's half) */
@@ -593,6 +597,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     float km[32];
     memset(km, 0, sizeof km);
     taa_motion_pass(sc, r, !reset, vel, 4u, mv_m, at3, km);
+    mvs_note(w, h, reset, vel);
 
     /* 3. FSR. lin, the motion, the depth and out are shader resources now (out
      * always is: FSR gives it back as it takes it). */

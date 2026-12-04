@@ -1429,6 +1429,173 @@ static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
     gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
 }
 
+/* ---- RSX_FG_MVSTAT=<n>: numbers on the motion vectors the upscalers (RSX_AA=4, 5) and frame generation get (a diagnostic, off by default) ----
+ * Every n-th frame the upscaler ran: the motion texture and the colour that went to the upscaler are copied back (the
+ * second frame in a row only), and each pixel's colour is compared with the last frame's colour where its motion
+ * vector says it was, and where it stayed: with good vectors the first is the smaller error. One line per sample:
+ * the vectors' size in pixels (median, 90th, 99th percentile, largest, and the share over half a pixel), the
+ * error with and without them (mean, 95th percentile), the share of pixels the vectors improve, and the error
+ * with the vectors on an 8 x 4 grid of the picture (x 1000). The picture is not saved. */
+static struct {
+    gpu_buffer rb[2];   /* the colour copy, the motion copy */
+    u32        w, h, pitch;
+    int        armed;   /* copies were recorded this frame */
+    int        reset, vel;
+    float*     prev;    /* the last frame's luma (w x h) */
+    u32        pw, ph;
+    int        pvalid;
+    unsigned   frame, lines;
+} s_mvs;
+
+static int mvs_knob(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_FG_MVSTAT", 0));
+    return v;
+}
+
+/* After sl_inputs gave the inputs (on the frame's recorder, the lock held). */
+static void mvs_record(u32 w, u32 h, int reset)
+{
+    const int n = mvs_knob();
+    s_mvs.armed = 0;
+    if (n <= 0 || !GPU_VALID(s_ffx.tex[0]) || !GPU_VALID(s_taa.tex[0])) return;
+    const unsigned k = s_mvs.frame++;
+    if (n > 1 && k % (unsigned)n > 1) {   /* (a sample is two frames in a row: the first only gives the colour to compare with) */
+        s_mvs.pvalid = 0;
+        return;
+    }
+    const u32 pitch = (w * 8 + 255) & ~255u;
+    if (s_mvs.w != w || s_mvs.h != h) {
+        for (int i = 0; i < 2; i++) {
+            if (GPU_VALID(s_mvs.rb[i])) gpu_buffer_destroy(s_rc_dev, s_mvs.rb[i], 0);
+            memset(&s_mvs.rb[i], 0, sizeof s_mvs.rb[i]);
+            if (!rc_buf_make((u64)pitch * h, 0, GPU_MEM_READBACK, &s_mvs.rb[i], NULL)) return;
+        }
+        s_mvs.w = w; s_mvs.h = h; s_mvs.pitch = pitch;
+        free(s_mvs.prev); s_mvs.prev = NULL; s_mvs.pvalid = 0;
+    }
+    gpu_cmd* const c = s_rc_cmd;
+    gpu_footprint fp;
+    memset(&fp, 0, sizeof fp);
+    fp.format = GPU_FORMAT_R16G16B16A16_FLOAT;
+    fp.width = w; fp.height = h; fp.depth = 1; fp.row_pitch = pitch;
+    const gpu_state s0 = s_ffx.st[0], s1 = s_taa.st[0];
+    ffx_state(c, 0, GPU_STATE_COPY_SOURCE);
+    gpu_cmd_copy_tex_to_buf(c, s_mvs.rb[0], &fp, s_ffx.tex[0], 0, NULL);
+    ffx_state(c, 0, s0);
+    taa_state(c, 0, GPU_STATE_COPY_SOURCE);
+    gpu_cmd_copy_tex_to_buf(c, s_mvs.rb[1], &fp, s_taa.tex[0], 0, NULL);
+    taa_state(c, 0, s1);
+    s_mvs.armed = 1;
+    s_mvs.reset = reset;
+}
+
+static int mvs_bin(const unsigned* hist, unsigned bins, u64 total, double q)
+{
+    u64 acc = 0;
+    const u64 want = (u64)(q * (double)total);
+    for (unsigned i = 0; i < bins; i++) {
+        acc += hist[i];
+        if (acc > want) return (int)i;
+    }
+    return (int)bins - 1;
+}
+
+/* At the Present, after the frame's work was submitted: read the copies back and print the line. */
+static void mvs_report(void)
+{
+    if (!s_mvs.armed) return;
+    s_mvs.armed = 0;
+    wait_for_gpu();
+    const u32 w = s_mvs.w, h = s_mvs.h, pitch = s_mvs.pitch;
+    const u8* col = (const u8*)gpu_buffer_map(s_rc_dev, s_mvs.rb[0], 0, (u64)pitch * h);
+    const u8* mot = (const u8*)gpu_buffer_map(s_rc_dev, s_mvs.rb[1], 0, (u64)pitch * h);
+    float* cur = col && mot ? (float*)malloc((size_t)w * h * sizeof(float)) : NULL;
+    if (cur) {
+        for (u32 y = 0; y < h; y++) {
+            const u16* r = (const u16*)(col + (u64)y * pitch);
+            for (u32 x = 0; x < w; x++)
+                cur[(size_t)y * w + x] = 0.25f * half_value(r[x * 4]) + 0.5f * half_value(r[x * 4 + 1]) + 0.25f * half_value(r[x * 4 + 2]);
+        }
+        if (s_mvs.pvalid && s_mvs.prev && s_mvs.pw == w && s_mvs.ph == h && !s_mvs.reset) {
+            enum { MB = 1280, EB = 1000, GX = 8, GY = 4 };
+            static unsigned hm[MB], he[EB], h0[EB];
+            memset(hm, 0, sizeof hm); memset(he, 0, sizeof he); memset(h0, 0, sizeof h0);
+            double se = 0, s0 = 0, ge[GY][GX], gz[GY][GX];
+            u64 gn[GY][GX], better = 0, moving = 0, n = 0;
+            memset(ge, 0, sizeof ge); memset(gz, 0, sizeof gz); memset(gn, 0, sizeof gn);
+            double mmax = 0;
+            for (u32 y = 0; y < h; y++) {
+                const u16* mr = (const u16*)(mot + (u64)y * pitch);
+                for (u32 x = 0; x < w; x++) {
+                    const float dx = half_value(mr[x * 4]), dy = half_value(mr[x * 4 + 1]);
+                    if (!(dx == dx) || !(dy == dy) || dx > 1000.0f || dx < -1000.0f) continue;
+                    const double px = dx * (double)w, py = dy * (double)h, mag = sqrt(px * px + py * py);
+                    if (mag > mmax) mmax = mag;
+                    hm[(unsigned)(mag * 20.0 + 0.5) < MB ? (unsigned)(mag * 20.0 + 0.5) : MB - 1]++;
+                    moving += mag > 0.5;
+                    const int qx = (int)floor(x + 0.5 + px), qy = (int)floor(y + 0.5 + py);
+                    const float c0 = cur[(size_t)y * w + x];
+                    const float e0 = fabsf(c0 - s_mvs.prev[(size_t)y * w + x]);
+                    if (qx < 0 || qy < 0 || qx >= (int)w || qy >= (int)h) continue;
+                    const float e = fabsf(c0 - s_mvs.prev[(size_t)qy * w + qx]);
+                    n++;
+                    se += e; s0 += e0;
+                    better += e < e0 - 0.002f;
+                    he[(unsigned)(e * 1000.0f) < EB ? (unsigned)(e * 1000.0f) : EB - 1]++;
+                    h0[(unsigned)(e0 * 1000.0f) < EB ? (unsigned)(e0 * 1000.0f) : EB - 1]++;
+                    const u32 gx = x * GX / w, gy = y * GY / h;
+                    ge[gy][gx] += e; gz[gy][gx] += e0; gn[gy][gx]++;
+                }
+            }
+            if (n && s_mvs.lines < 800) {
+                s_mvs.lines++;
+                printf("[MVS] %ux%u, twin velocity %d: |mv| px median %.2f p90 %.2f p99 %.2f max %.1f, over 0.5 px %.1f%%; luma error with the vectors mean %.4f p95 %.4f, "
+                       "none mean %.4f p95 %.4f, better %.1f%%; grid (x1000, vectors / none):",
+                       w, h, s_mvs.vel, mvs_bin(hm, MB, n, 0.5) / 20.0, mvs_bin(hm, MB, n, 0.9) / 20.0, mvs_bin(hm, MB, n, 0.99) / 20.0, mmax,
+                       100.0 * (double)moving / (double)(w * h), se / (double)n, mvs_bin(he, EB, n, 0.95) / 1000.0, s0 / (double)n,
+                       mvs_bin(h0, EB, n, 0.95) / 1000.0, 100.0 * (double)better / (double)n);
+                for (int y = 0; y < GY; y++) {
+                    printf(" |");
+                    for (int x = 0; x < GX; x++)
+                        if (gn[y][x]) printf(" %.0f/%.0f", 1000.0 * ge[y][x] / (double)gn[y][x], 1000.0 * gz[y][x] / (double)gn[y][x]);
+                }
+                printf("%c", 10);
+            }
+        }
+        if (!s_mvs.prev || s_mvs.pw != w || s_mvs.ph != h) {
+            free(s_mvs.prev);
+            s_mvs.prev = (float*)malloc((size_t)w * h * sizeof(float));
+        }
+        if (s_mvs.prev) {
+            memcpy(s_mvs.prev, cur, (size_t)w * h * sizeof(float));
+            s_mvs.pw = w; s_mvs.ph = h; s_mvs.pvalid = 1;
+        }
+        free(cur);
+    }
+    if (col) gpu_buffer_unmap(s_rc_dev, s_mvs.rb[0], 0, 0);
+    if (mot) gpu_buffer_unmap(s_rc_dev, s_mvs.rb[1], 0, 0);
+}
+
+/* The upscalers' call (ffx_run, dlss_run), after the motion pass of every frame they ran: the last frame's numbers are
+ * printed (its copies were submitted with its Present) and this frame's copies are recorded. Needs no frame generation. */
+/* RSX_FG_MVSTAT_NOVEL=1: the twin velocity is left out (camera reprojection alone), to compare the numbers with it on. */
+static int mvs_novel(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_FG_MVSTAT_NOVEL", 0));
+    return v > 0;
+}
+
+static void mvs_note(u32 w, u32 h, int reset, int vel)
+{
+    if (mvs_knob() <= 0 || !s_rc_dev) return;
+    mvs_report();
+    s_mvs.vel = vel;
+    mvs_record(w, h, reset);
+}
+
 /* fg_split, once the HUD-less picture is drawn (have), or fg_tail when it was
  * not: the picture (at the display size, T' before any HUD draw) and its
  * rectangle in the window's buffer, or the rectangle alone. Once per token. */
@@ -1443,6 +1610,18 @@ static void sl_hudless_give(int have)
     s_sl.hltag = s_sl.index;
     s_sl.hudless(s_sl.token, cmdl, res, res ? (unsigned)FG_HL_STATE : 0u, (unsigned)vp.x, (unsigned)vp.y,
                  (unsigned)vp.width, (unsigned)vp.height, s_d3d.win_w, s_d3d.win_h);
+    static int lg = -1;
+    PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+    static unsigned long long said_key;
+    const unsigned long long key = ((unsigned long long)(unsigned)vp.x << 48) ^ ((unsigned long long)(unsigned)vp.width << 32) ^
+                                   ((unsigned long long)s_d3d.win_w << 16) ^ s_d3d.win_h ^ ((unsigned long long)s_sl.rw << 40) ^
+                                   ((unsigned long long)(unsigned)vp.height << 8) ^ (res ? 1ull : 0ull);
+    if (lg > 0 && key != said_key) {   /* (what DLSS frame generation is told: the extents and sizes, once per change) */
+        said_key = key;
+        printf("[FG] DLSS extents: window %ux%u, picture rect %d,%d %.0fx%.0f, HUD-less %s%ux%u, depth and motion %ux%u at 0,0%c",
+               s_d3d.win_w, s_d3d.win_h, (int)vp.x, (int)vp.y, vp.width, vp.height, res ? "" : "none ", res ? s_fg.hl_w : 0u,
+               res ? s_fg.hl_h : 0u, s_sl.rw, s_sl.rh, 10);
+    }
     fg_unlock();
     gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
 }
@@ -1870,6 +2049,8 @@ static int fg_ran(int ran, const SceneCam* sc, int split)
     return ran;
 }
 static void fg_split(int slot) { (void)slot; }
+static void mvs_note(u32 w, u32 h, int reset, int vel) { (void)w; (void)h; (void)reset; (void)vel; }
+static int mvs_novel(void) { return 0; }
 static void fg_tail(void) {}
 static int fg_ui_wants(void) { return 0; }
 static int fg_repaint_held(void) { return 0; }
