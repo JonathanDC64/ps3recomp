@@ -189,7 +189,7 @@ uint64_t rsx_fg_generated_count(void) { return s_fg.made_total; }
 
 /* The frames really presented to the display since the start: DXGI's own
  * present count (the proxy's, so the frames frame generation made are in it;
- * frames we only asked for are not), added up at each Present's end. The game's
+ * frames we only asked for are not), added up after each Present. The game's
  * frame rate counter takes the change over a second against the frames the game
  * drew: more than the drawn ones means frames are being generated now (it is
  * not when HDR, a window not in front or a missing input turned it off). 0
