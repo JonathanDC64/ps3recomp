@@ -34,6 +34,7 @@
 typedef struct { u32 key, first, kept; float t[3]; } MvDraw;
 typedef struct {
     MvDraw* d; u32 n, cap;   /* the candidate draws, sorted by (key, first) once it is the last scene */
+    u32 nq;                  /* of them the unblended ones (a scene needs MV_SCENE_MIN of those) */
     float* k; u32 kn, kcap;  /* their banks' constants, MV_KEEP_F4 float4s each */
 } MvTable;
 static MvTable s_mv_tab[2];
@@ -58,7 +59,7 @@ static inline int mv_on(void)
     if (on != was) {   /* turned on or off live: nothing from before counts */
         was = on;
         s_mv_have = 0;
-        s_mv_tab[0].n = s_mv_tab[0].kn = s_mv_tab[1].n = s_mv_tab[1].kn = 0;
+        s_mv_tab[0].n = s_mv_tab[0].nq = s_mv_tab[0].kn = s_mv_tab[1].n = s_mv_tab[1].nq = s_mv_tab[1].kn = 0;
         mv_cm_forget();
     }
     return on;
@@ -93,9 +94,31 @@ static u32 mv_mesh_key2(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim
     return h ? h : 1u;
 }
 
+/* RSX_MV_BLEND (live; 1, the default; 0: as before, blended draws have no velocity): a blended draw of
+ * a mesh that was in the last scene too has its twin when it blends by its own alpha (source alpha,
+ * one minus source alpha, added): the velocity target takes the draw's velocity where its alpha is
+ * half or more (fp_inject_mv), as a hair card or a cloth in front of the sky or the ground takes the
+ * character's motion, not the background's. A draw with another blend (a sum, a product: fire, glow,
+ * fog) and one with no match (new in view, a particle with a place in the arrays of its own) stay as
+ * they were. In Demon's Souls the player's armour and clothes alone are 15-19 such draws a scene. */
+static int mv_blend_on(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_MV_BLEND", 1));
+    return v;
+}
+
+static int mv_blend_ok(const D3D12DrawRecord* dr)
+{
+    const u32 k = dr->blend_key;
+    return dr->blend && (k & 1u) && ((k >> 1) & 0x1Fu) == GPU_BLEND_SRC_ALPHA && ((k >> 6) & 0x1Fu) == GPU_BLEND_INV_SRC_ALPHA &&
+           ((k >> 21) & 7u) == GPU_BLEND_OP_ADD;
+}
+
 static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed)
 {
-    return mv_mesh_key2(dr, st, prim, indexed, 0);
+    if (dr->blend && !(mv_blend_on() && mv_blend_ok(dr))) return 0;
+    return mv_mesh_key2(dr, st, prim, indexed, dr->blend != 0);
 }
 
 /* RSX_MV_BLEND_LOG=<n> (live; a diagnostic): of the blended, depth-tested draws that write colour
@@ -251,7 +274,7 @@ static void mv_note(D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 firs
         /* Unmatched (new in view): a twin all the same, its last constants
          * its own moved by the camera (mv_write_prev), so the scene's draws
          * need not change pipelines between the two kinds. */
-        if (dr->mv_prev == MV_NONE) dr->mv_prev = MV_SELF;
+        if (dr->mv_prev == MV_NONE && !dr->blend) dr->mv_prev = MV_SELF;   /* (a blended one stays as it was) */
     }
     s_mv_st.t += perf_now() - t0;
 }
@@ -341,7 +364,7 @@ static void mv_cm_note(const D3D12DrawRecord* dr, const rsx_state* st)
     if (!s_mv_cm.have[s_mv_cur]) { memcpy(cam, c, 64); s_mv_cm.have[s_mv_cur] = 1; s_mv_cm.same++; }
     else if (!memcmp(cam, c, 64)) s_mv_cm.same++;
     else s_mv_cm.diff++;
-    if (dr->mv_prev == MV_SELF || dr->mv_prev == MV_NONE || s_mv_cm.nd >= MV_STEP_N) return;
+    if (dr->mv_prev == MV_SELF || dr->mv_prev == MV_NONE || dr->blend || s_mv_cm.nd >= MV_STEP_N) return;
     const float* k = s_mv_tab[s_mv_cur ^ 1u].k + (size_t)dr->mv_prev * MV_KEEP_F4 * 4u;
     for (int a = 0; a < 3; a++) s_mv_cm.d[a][s_mv_cm.nd] = k[(8 + a) * 4 + 3] - st->vertex_constants[8 + a][3];
     s_mv_cm.nd++;
@@ -480,6 +503,7 @@ static void mv_add(const D3D12DrawRecord* dr, const rsx_state* st)
         if (b->n < b->cap) {
             MvDraw* m = &b->d[b->n++];
             m->key = dr->mv_key; m->first = dr->mv_first; m->kept = s_vcb_kept;
+            if (!dr->blend) b->nq++;
             m->t[0] = st->vertex_constants[8][3];
             m->t[1] = st->vertex_constants[9][3];
             m->t[2] = st->vertex_constants[10][3];
@@ -568,7 +592,7 @@ static u32 mv_pick(D3D12DrawRecord* draws, u32 n)
         D3D12DrawRecord* dr = &draws[d];
         if (!(dr->mv & 1u) || !dr->is_vp || dr->is_clear || dr->rt_off != t) continue;
         const int w = !dr->fp_addr ? 0 : dr_num_rts(dr) != 1 ? 1 : (dr->cmask & 3u) != 3u ? 2
-                    : dr->blend ? 3 : dr_uvclamp(dr) ? 4 : 5;
+                    : dr_uvclamp(dr) ? 4 : 5;
         why[w]++;
         if (w == 5 && !(dr->mv & 4u)) dr->mv |= 2u;
     }
@@ -590,7 +614,7 @@ static void mv_batch_end(void)
     const u32 me = ++s_mv_cm.bn;
     s_mv_cm.lok = s_mv_cm.have[s_mv_cur];   /* this batch's camera is the next one's last */
     if (s_mv_cm.lok) memcpy(s_mv_cm.lcam, s_mv_cm.cam[s_mv_cur], sizeof s_mv_cm.lcam);
-    if (b->n >= MV_SCENE_MIN) {
+    if (b->nq >= MV_SCENE_MIN) {
         s_mv_cm.sn = me;
         mv_cm_scene();
         mvbl_scene();
@@ -637,5 +661,5 @@ static void mv_batch_end(void)
         mv_cm_reset();
         if (s_mv_have && s_mv_cm.gap < 0xFFFFu) s_mv_cm.gap++;
     }
-    s_mv_tab[s_mv_cur].n = s_mv_tab[s_mv_cur].kn = 0;
+    s_mv_tab[s_mv_cur].n = s_mv_tab[s_mv_cur].nq = s_mv_tab[s_mv_cur].kn = 0;
 }

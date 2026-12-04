@@ -111,7 +111,7 @@ int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch);
  * single-target fragment text that writes the motion between them to
  * target 1. 0 leaves the text as it was. */
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4);
-int rsxc_fp_inject_mv(char* hlsl, size_t cap);
+int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);

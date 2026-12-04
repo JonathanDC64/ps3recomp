@@ -656,8 +656,12 @@ static int vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4)
  * the last scene, as fractions of the target, y down. (Its draw binds one
  * target: a text's other targets went nowhere.) PSInput takes TEXCOORD8/9
  * when it lacks them, then the vertex twin's MVCUR and MVPREV, so the two
- * signatures match. Apply it last. 0 leaves the text as it was. */
-static int fp_inject_mv(char* hlsl, size_t cap)
+ * signatures match. Apply it last. 0 leaves the text as it was.
+ * blended: the draw blends by its own alpha (source alpha, one minus source alpha), and the velocity
+ * target takes the same blend. The velocity's alpha is then 1 where the colour's is half or more and 0
+ * where it is less, so the target keeps what is under it there and takes the velocity whole elsewhere
+ * (a blend of the two would mix a velocity with MV_UNSET, the far fill, into one that is neither). */
+static int fp_inject_mv(char* hlsl, size_t cap, int blended)
 {
     static const char psi[] = "struct PSInput {\n";
     static const char tc89[] = "    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n";
@@ -677,6 +681,13 @@ static int fp_inject_mv(char* hlsl, size_t cap)
         "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
         "    return _r;\n"
         "}\n";
+    static const char tail2b[] =
+        "    const float2 _v = (input.mv0.xy / input.mv0.w - input.mv1.xy / input.mv1.w) * float2(0.5, -0.5);\n"
+        "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
+        "    _r.mv.w = _r.t0.a >= 0.5 ? 1.0 : 0.0;\n"
+        "    return _r;\n"
+        "}\n";
+    const char* const tail2s = blended ? tail2b : tail2;
     char* p = strstr(hlsl, psi);
     char* pe = p ? strstr(p, "};\n") : NULL;
     if (!pe || strstr(hlsl, "MVCUR")) return 0;
@@ -688,14 +699,14 @@ static int fp_inject_mv(char* hlsl, size_t cap)
     const char* q = strstr(p, "TEXCOORD8");
     const int has89 = q && q < pe;
     const size_t grow = (has89 ? 0 : sizeof tc89 - 1) + sizeof ins - 1 + (l1 > l0 ? l1 - l0 : 0) +
-                        sizeof tail0 - 1 + strlen(tail1[f]) + sizeof tail2 - 1;
+                        sizeof tail0 - 1 + strlen(tail1[f]) + strlen(tail2s);
     if (strlen(hlsl) + grow + 1 > cap) return 0;
     /* main first (after PSInput; the new name is no longer), then PSInput's end. */
     memmove(m + l1, m + l0, strlen(m + l0) + 1);
     memcpy(m, main1[f], l1);
     strcat(hlsl, tail0);
     strcat(hlsl, tail1[f]);
-    strcat(hlsl, tail2);
+    strcat(hlsl, tail2s);
     if (!has89) pe = txt_ins(hlsl, cap, pe, tc89, sizeof tc89 - 1);
     txt_ins(hlsl, cap, pe, ins, sizeof ins - 1);
     return 1;
@@ -1292,7 +1303,7 @@ int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch) { return vs_inject_uvclamp(hlsl, cap, fetch); }
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4) { return vs_inject_mv(hlsl, cap, bank_f4); }
-int rsxc_fp_inject_mv(char* hlsl, size_t cap) { return fp_inject_mv(hlsl, cap); }
+int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended) { return fp_inject_mv(hlsl, cap, blended); }
 const char* rsxc_uvclamp_gs_hlsl(size_t* len) { return uvclamp_gs_src(len); }
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt) { return fp_out_anchor(hlsl, end, want_stmt); }
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr) { return fp_set_out(hlsl, cap, expr); }
