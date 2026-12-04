@@ -26,6 +26,7 @@
 #include "rsxc_ao.inc"
 #include "rsxc_taa.inc"
 #include "rsxc_ffx.inc"
+#include "rsxc_dlss.inc"
 #include "rsxc_mblur.inc"
 #include "rsxc_cs.inc"
 #include "rsxc_bdepth.inc"     /* (before rsxc_frame: bd_reset) */

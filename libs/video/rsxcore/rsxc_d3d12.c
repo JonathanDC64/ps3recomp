@@ -104,6 +104,9 @@ static const int rc_be_cache_files = 1;
 /* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler runs on D3D12 only. */
 static const int rc_be_ffx = 1;
 
+/* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS, through its bridge DLL, runs on D3D12 only. */
+static const int rc_be_dlss = 1;
+
 /* The pipeline library's folder in the shader cache: <cache>/gpu/d3d12/
  * (pipelines.lib, pipelines.n, index.built: rsxc_psolib.inc). */
 static const char rc_be_lib_dir[] = "d3d12";
