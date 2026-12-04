@@ -173,6 +173,9 @@ static struct {
     int         said_aa, said_hdr, said_hl, said_cfg, said_prep;
     u32         presents, made, sk_fsr, sk_hl, sk_hdr, sk_off;   /* sk_hl: made from the whole picture */
     volatile uint64_t made_total;    /* every made frame since the start (rsx_fg_generated_count) */
+    volatile uint64_t shown_total;   /* DXGI's presents since the start (rsx_fg_shown_count) */
+    u32         sh_last;             /* DXGI's present count at the last sample */
+    int         sh_valid;
     u32         st_present, st_sync;   /* DXGI's counts at the last line */
     int         st_valid;
     u32         lines;
@@ -183,6 +186,26 @@ static struct {
  * rate (about 2x with RSX_FG=1). 0 without RSX_FG. Any thread; Windows only
  * (the port declares it under _WIN32). */
 uint64_t rsx_fg_generated_count(void) { return s_fg.made_total; }
+
+/* The frames really presented to the display since the start: DXGI's own
+ * present count (the proxy's, so the frames frame generation made are in it;
+ * frames we only asked for are not), added up at each Present's end. The game's
+ * frame rate counter takes the change over a second against the frames the game
+ * drew: more than the drawn ones means frames are being generated now (it is
+ * not when HDR, a window not in front or a missing input turned it off). 0
+ * without RSX_FG. Any thread; Windows only (the port declares it under _WIN32). */
+uint64_t rsx_fg_shown_count(void) { return s_fg.shown_total; }
+
+/* After a Present: DXGI's presents since the last one, added to shown_total. */
+static void fg_shown_sample(void)
+{
+    gpu_present_stats ps;
+    memset(&ps, 0, sizeof ps);
+    if (gpu_swap_stats(s_rc_dev, s_rc_swap, &ps) != 0) return;
+    if (s_fg.sh_valid) s_fg.shown_total += (u32)(ps.present_count - s_fg.sh_last);
+    s_fg.sh_last = ps.present_count;
+    s_fg.sh_valid = 1;
+}
 
 static void fg_lock(void)   { AcquireSRWLockExclusive(&s_fg.lock); }
 static void fg_unlock(void) { ReleaseSRWLockExclusive(&s_fg.lock); }
@@ -1152,6 +1175,7 @@ static void sl_present_begin(int game_frame)
 static void sl_present_end(void)
 {
     sl_mark(DES_SL_PRESENT_END);
+    fg_shown_sample();
     static int lg = -1;
     PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
     if (lg > 0) {   /* (the rendered frames' spacing, and DXGI's counts from the first Present on: the first line has them too) */
@@ -1421,6 +1445,7 @@ static void fg_present_end(void)
         return;
     }
     fg_unlock();
+    fg_shown_sample();
     static int lg = -1;
     PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
     if (s_fg.presents < FG_ST_PRESENTS) return;
