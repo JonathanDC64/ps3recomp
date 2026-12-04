@@ -998,6 +998,18 @@ static const char* sl_signature(const wchar_t* dir, HANDLE* hold)
     }
     HMODULE const wt = LoadLibraryExW(L"wintrust.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     HMODULE const cr = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+/* rc_overlay_tick: 1 while frame generation is making frames for the game's own Presents. The overlay's repaint (a Present
+ * of the held frame at the display's rate, so the menu moves at the refresh while the game runs slower) stays out then:
+ * every Present counts as a rendered frame to the engine, so a repaint between two game frames makes the engine see
+ * frames of no new picture, and the game's frames come with no made frame (the repaint goes with generation off). The
+ * menu draws on the game's frames, which are shown at the amount's rate. The caller still lets a repaint through when the
+ * game has not presented for a while (loading, a pause): those have no frame to make frames from. */
+static int fg_repaint_held(void)
+{
+    if (!s_fg.on || s_hdr.active || !fg_wanted()) return 0;
+    return s_fgm.held >= 2 && s_fgm.why == FG_WHY_NONE && s_fgm.front;
+}
+
     const verify_fn verify = wt ? (verify_fn)GetProcAddress(wt, "WinVerifyTrust") : NULL;
     const data_fn data = wt ? (data_fn)GetProcAddress(wt, "WTHelperProvDataFromStateData") : NULL;
     const sgnr_fn sgnr = wt ? (sgnr_fn)GetProcAddress(wt, "WTHelperGetProvSignerFromChain") : NULL;
@@ -1806,3 +1818,4 @@ static void fg_resizing(void) {}
 static void fg_resized(void) {}
 
 #endif
+static int fg_repaint_held(void) { return 0; }
