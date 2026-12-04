@@ -118,6 +118,8 @@ gpu_swapchain gpu_d3d12_swap_create(gpu_device* d, const gpu_swapchain_desc* des
     s->buffers = n;
     s->format = desc->format;
     s->dxgi_flags = sc_desc.Flags;
+    s->plain = sc_desc;
+    s->plain_ok = 1;
     size_read(s);
     if (images_get(dd, s) != 0) {
         gpu_d3d12_swap_destroy(d, r);
@@ -153,14 +155,22 @@ int gpu_d3d12_swap_replace(gpu_device* d, gpu_swapchain sc, gpu_d3d12_swap_make_
     gpu_d3d12_swap* const s = swap_of(dd, sc);
     if (!s || !s->sc) return -1;
     if (s->exclusive || !make) return 1;   /* (the plain swap chain still stands) */
-    HWND hwnd = NULL;
+    /* The description is the plain swap chain's of the start, with the size and format it has now: after the first
+     * replace the swap chain that stands is AMD's or Streamline's proxy, whose own description is not the one to
+     * build the next from (and it may refuse to give it). The window's swap chain is windowed (exclusive fullscreen is
+     * given up by the caller, and refused above). */
+    HWND hwnd = (HWND)s->window;
     DXGI_SWAP_CHAIN_DESC1 d1;
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs;
-    memset(&d1, 0, sizeof d1);
     memset(&fs, 0, sizeof fs);
-    if (FAILED(s->sc->lpVtbl->GetDesc1(s->sc, &d1)) || FAILED(s->sc->lpVtbl->GetHwnd(s->sc, &hwnd)) || !hwnd)
-        return 1;   /* (nothing released yet: the plain swap chain still stands) */
-    if (FAILED(s->sc->lpVtbl->GetFullscreenDesc(s->sc, &fs))) fs.Windowed = TRUE;
+    if (!s->plain_ok || !hwnd) return 1;   /* (nothing released yet: the swap chain still stands) */
+    d1 = s->plain;
+    d1.Width = s->width;
+    d1.Height = s->height;
+    d1.Format = (DXGI_FORMAT)s->format;
+    d1.BufferCount = s->buffers;
+    d1.Flags = s->dxgi_flags;
+    fs.Windowed = TRUE;
     /* The device's own factory, never the old swap chain's parent: when the old one is Streamline's proxy, its
      * parent is the proxy's factory (RSX_FG, switched while running). At the start they are the same. */
     IDXGIFactory* factory = (IDXGIFactory*)dd->factory;
