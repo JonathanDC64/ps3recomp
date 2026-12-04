@@ -11,8 +11,8 @@
  * des_dlss_bridge.h, loads this DLL at run time and calls it by name.
  *
  * Plain C with no windows.h and no C runtime of its own (see shims.c): the NGX
- * headers need only stddef/stdbool/wchar. DLAA only: the feature's render size
- * is its output size.
+ * headers need only stddef/stdbool/wchar. DLAA (the render size is the output
+ * size) and DLSS below it (RSX_UPSCALE): the feature takes both sizes.
  */
 #include <stdbool.h>
 
@@ -102,7 +102,26 @@ EXPORT int des_dlss_init(void* dev, const wchar_t* ngx_dir, const wchar_t* data_
     return 0;
 }
 
-EXPORT int des_dlss_create(void* cmd, unsigned w, unsigned h, unsigned flags)
+/* The quality value for a render size of pct percent of the output's: the
+ * nearest of the ones DLSS names (their ratios 1, 0.667, 0.58, 0.5, 0.333). */
+static NVSDK_NGX_PerfQuality_Value quality_of(unsigned pct)
+{
+    static const struct { unsigned pct; NVSDK_NGX_PerfQuality_Value q; } t[] = {
+        {100, NVSDK_NGX_PerfQuality_Value_DLAA},
+        {67,  NVSDK_NGX_PerfQuality_Value_MaxQuality},
+        {58,  NVSDK_NGX_PerfQuality_Value_Balanced},
+        {50,  NVSDK_NGX_PerfQuality_Value_MaxPerf},
+        {33,  NVSDK_NGX_PerfQuality_Value_UltraPerformance},
+    };
+    unsigned best = 0, bd = ~0u;
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+        const unsigned d = pct > t[i].pct ? pct - t[i].pct : t[i].pct - pct;
+        if (d < bd) { bd = d; best = i; }
+    }
+    return t[best].q;
+}
+
+EXPORT int des_dlss_create(void* cmd, unsigned w, unsigned h, unsigned out_w, unsigned out_h, unsigned pct, unsigned flags)
 {
     if (!g_up) { why_only("NGX is not started"); return 0; }
     if (g_feat) { why_only("a feature is already there"); return 0; }
@@ -114,9 +133,12 @@ EXPORT int des_dlss_create(void* cmd, unsigned w, unsigned h, unsigned flags)
     }
     NVSDK_NGX_DLSS_Create_Params cp;
     zero(&cp, sizeof cp);
-    cp.Feature.InWidth = cp.Feature.InTargetWidth = w;
-    cp.Feature.InHeight = cp.Feature.InTargetHeight = h;
-    cp.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA;
+    cp.Feature.InWidth = w;
+    cp.Feature.InHeight = h;
+    cp.Feature.InTargetWidth = out_w;
+    cp.Feature.InTargetHeight = out_h;
+    /* equal sizes are DLAA whatever the percent says */
+    cp.Feature.InPerfQualityValue = (w == out_w && h == out_h) ? NVSDK_NGX_PerfQuality_Value_DLAA : quality_of(pct);
     /* our motion vectors are at the render size (DLSS dilates them itself) */
     int f = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     if (flags & DES_DLSS_HDR) f |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;

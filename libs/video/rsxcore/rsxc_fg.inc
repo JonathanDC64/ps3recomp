@@ -18,13 +18,23 @@
  *
  * The inputs are FSR's (RSX_AA=4, rsxc_ffx.inc): the depth, the motion
  * vectors (previous UV minus current UV), the jitter, the camera, and the
- * frame time, which ffx_run has at the split in rf_vp_pass, on the batches
- * where it ran. fg_prepare then records, on the frame's list, a copy of T as
- * the HUD-less picture (T is the scene after FSR, before the title's HUD) and
- * AMD's prepare dispatch (depth and motion in the form frame generation
- * wants). At the present fg_hudless scales that copy into a window-sized
- * target exactly as the frame itself is scaled (blit_draw), so the generated
- * frame can tell the HUD from the scene and leave the HUD where it is.
+ * frame time, which ffx_run has at its op in rf_vp_pass, on the batches where
+ * it ran. fg_prepare then records AMD's prepare dispatch (depth and motion in
+ * the form frame generation wants) on the frame's list.
+ *
+ * The HUD: frame generation takes the HUD out of the picture it makes frames
+ * from only when it is told what the picture looks like without it (AMD's
+ * HUD-less colour; the other ways, a UI texture or a UI composition callback,
+ * need the HUD drawn apart from the scene, which this title does not: it draws
+ * the HUD over the scene in place). So RSX_FG turns the UI split on, as
+ * RSX_UPSCALE does (rsxc_ui.inc: window mode, or RSX_UI_RES's fixed size), and
+ * fg_split draws the HUD-less picture right after the split, from T' (the
+ * scene at the display buffers' size, with the upscaler's picture in it when
+ * RSX_UPSCALE ran: up_land comes first), before any HUD draw lands in T': one
+ * pass, T' scaled into a window-sized target exactly as the frame is scaled
+ * into the window (blit_draw). What the port draws after the title (its fps
+ * counter) is HUD too, so it stays still on the generated frames.
+ *
  * AMD's context is told what to do with each Present (ffxConfigure: enabled
  * or not, the HUD-less target, the picture's rectangle in the window, the
  * frame number), once per frame number. fg_prepare takes the next number and
@@ -40,15 +50,15 @@
  * Where it does not generate: other AA than RSX_AA=4 (one line, once), HDR
  * output (the swap chain is FP16; one line, once: SDR only for now), the
  * context failing (one line, and not tried again until a size changes), the
- * frame generation DLL not there (the start goes on without it). A HUD-less
- * copy is made only when T is RGBA8 and as big as the display buffers (not
- * with RSX_UI_RES, which scales T up after this point): without it the
- * generated frame is made from the whole picture, HUD included.
+ * frame generation DLL not there (the start goes on without it). A frame whose
+ * batch had no split on an RGBA8 T (or an FP16 T) has no HUD-less picture: it
+ * is generated from the whole picture, HUD included (counted).
  *
- * The context is made for the window's size and the larger of T's and the
- * window's size, and again when they or the infinite-far flag change (the
- * frame generation first told not to generate, and the GPU waited for). A
- * resize of the window is the proxy's own (ResizeBuffers goes through it).
+ * The context is made for the window's size (the swap chain's: the picture
+ * sits in it with bars when the shapes differ, and generationRect says where)
+ * and the render size, and again when they or the infinite-far flag change
+ * (the frame generation first told not to generate, and the GPU waited for).
+ * A resize of the window is the proxy's own (ResizeBuffers goes through it).
  *
  * RSX_FG=1 (on; live: 0 turns generating off, the swap chain stays AMD's);
  * RSX_FG_VERSION=<name prefix>; RSX_FG_DEBUG=<bits> (1 tear lines, 2 reset
@@ -102,27 +112,34 @@ static struct {
     int         prepared;            /* a prepare was recorded for the next Present */
     int         pending;             /* fid was taken by fg_prepare, configured and prepared: the next Present uses it */
     int         pend_gen, pend_hl;   /* it was configured to generate, with the HUD-less target */
-    int         snap_ok;             /* snap holds this frame's T */
-    gpu_texture snap, hl;            /* T's copy (T's size, RGBA8), the HUD-less target (window size, RGBA8) */
-    gpu_state   snap_st, hl_st;
+    int         hl_want;             /* this batch's split comes, on an RGBA8 T: the HUD-less target is drawn there */
+    gpu_texture hl;                  /* the HUD-less target (window size, RGBA8) */
+    gpu_state   hl_st;
     gpu_view    hl_rtv;
-    u32         snap_w, snap_h, hl_w, hl_h;
+    u32         hl_w, hl_h;
     int         hl_fail;             /* the target could not be made at hl_fw x hl_fh */
     u32         hl_fw, hl_fh;
-    gpu_table_pool pool;             /* the HUD-less pass's table: the copy at 0, nothing at 1 */
+    gpu_table_pool pool;             /* the HUD-less pass's table: T' at 0, nothing at 1 */
     int         pool_fail;
-    u32         pool_snap;           /* the copy the table holds (its id) */
+    u32         pool_src;            /* the texture the table holds at 0 (T''s id) */
     int         hl_ok;               /* the HUD-less target was drawn for the next Present */
     LARGE_INTEGER t_last;
     int         t_valid;
     SRWLOCK     lock;                /* the frame generation context's calls, and Present */
     int         locked;              /* fg_present_begin holds it, until fg_present_end */
     int         said_aa, said_hdr, said_hl, said_cfg, said_prep;
-    u32         presents, made, sk_fsr, sk_hl, sk_hdr, sk_off;
+    u32         presents, made, sk_fsr, sk_hl, sk_hdr, sk_off;   /* sk_hl: made from the whole picture */
+    volatile uint64_t made_total;    /* every made frame since the start (rsx_fg_generated_count) */
     u32         st_present, st_sync;   /* DXGI's counts at the last line */
     int         st_valid;
     u32         lines;
 } s_fg;
+
+/* The frames frame generation has made since the start: the game's frame rate
+ * counter adds the change in this to its rendered frames for the presented
+ * rate (about 2x with RSX_FG=1). 0 without RSX_FG. Any thread; Windows only
+ * (the port declares it under _WIN32). */
+uint64_t rsx_fg_generated_count(void) { return s_fg.made_total; }
 
 static void fg_lock(void)   { AcquireSRWLockExclusive(&s_fg.lock); }
 static void fg_unlock(void) { ReleaseSRWLockExclusive(&s_fg.lock); }
@@ -318,6 +335,16 @@ static int fg_live(void)
     return knob;
 }
 
+/* ui_mode (rsxc_ui.inc): the UI split is on while frame generation can run, as
+ * RSX_UPSCALE has it: window mode, or RSX_UI_RES's fixed size when it gives one.
+ * The HUD-less picture is T' at the split, at the display size, before any HUD
+ * draw (fg_split). Not when the knob went to 0 while running, or FSR is not
+ * the AA (RSX_AA=4: the only mode that generates). */
+static int fg_ui_wants(void)
+{
+    return s_fg.on && fg_live() >= 1 && aa_mode() == 4;
+}
+
 /* ffxConfigure for frame number s_fg.fid (the lock held): generate or not,
  * with the HUD-less target when hl. Once per frame number, but for the rare
  * cases that turn generation off for one that was configured on. 1 when
@@ -355,21 +382,13 @@ static int fg_configure(int gen, int hl)
     return gen ? 1 : 0;
 }
 
-/* The HUD-less target is there and holds this frame's scene as fg_hudless
- * will draw it (the same conditions), for the window's size. */
-static int fg_hl_ready(void)
-{
-    return s_fg.snap_ok && GPU_VALID(s_fg.snap) && s_fg.snap_w == s_d3d.host_w && s_fg.snap_h == s_d3d.host_h &&
-           GPU_VALID(s_fg.hl) && s_fg.hl_w == s_d3d.win_w && s_fg.hl_h == s_d3d.win_h;
-}
-
 /* The context for the window's size and T's (made again when they or the
  * flags change). 1 when it is there, *fresh when it was made now. With the
  * lock held. */
 static int fg_context(void* dev, const SceneCam* sc, u32 tw, u32 th, int* fresh)
 {
     const u32 dw = s_d3d.win_w, dh = s_d3d.win_h;
-    const u32 mw = tw > dw ? tw : dw, mh = th > dh ? th : dh;
+    const u32 mw = tw, mh = th;
     const u32 fl = sc->zfar > 0.0f ? 0u : FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;   /* (not inverted) */
     if (s_fg.fctx) {
         if (s_fg.fw == dw && s_fg.fh == dh && s_fg.fmw == mw && s_fg.fmh == mh && s_fg.ffl == fl) return 1;
@@ -434,37 +453,6 @@ static int fg_context(void* dev, const SceneCam* sc, u32 tw, u32 th, int* fresh)
     return 1;
 }
 
-/* T's copy (RGBA8 T only: FP16 holds linear light, the window's picture does
- * not), sampled by the HUD-less pass at the present. On the frame's recorder;
- * T is as it was after. 1 when it was recorded. */
-static int fg_snap(int slot)
-{
-    OffRT* const r = &s_d3d.off_rt[slot];
-    if (!GPU_VALID(r->tex) || r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM) return 0;
-    if (GPU_VALID(s_fg.snap) && (s_fg.snap_w != r->hw || s_fg.snap_h != r->hh)) rc_grave_tex(&s_fg.snap);   /* (the open list may still use it) */
-    if (!GPU_VALID(s_fg.snap)) {
-        gpu_texture_desc td;
-        memset(&td, 0, sizeof td);
-        td.width = r->hw; td.height = r->hh; td.layers = 1; td.mips = 1;
-        td.format = GPU_FORMAT_R8G8B8A8_UNORM; td.samples = 1;
-        td.use = GPU_USE_SAMPLED | GPU_USE_COPY_DST;
-        td.state = GPU_STATE_COPY_DEST;
-        s_fg.snap = gpu_texture_create(s_rc_dev, &td);
-        if (!GPU_VALID(s_fg.snap)) return 0;
-        s_fg.snap_w = r->hw; s_fg.snap_h = r->hh;
-        s_fg.snap_st = GPU_STATE_COPY_DEST;
-    }
-    gpu_cmd* const c = s_rc_cmd;
-    const gpu_state back = r->st;
-    off_rt_transition(slot, GPU_STATE_COPY_SOURCE);
-    if (s_fg.snap_st != GPU_STATE_COPY_DEST) gpu_cmd_barrier(c, s_fg.snap, s_fg.snap_st, GPU_STATE_COPY_DEST);
-    gpu_cmd_copy_texture_whole(c, s_fg.snap, r->tex);
-    gpu_cmd_barrier(c, s_fg.snap, GPU_STATE_COPY_DEST, GPU_STATE_PIXEL_SHADER_RESOURCE);
-    s_fg.snap_st = GPU_STATE_PIXEL_SHADER_RESOURCE;
-    off_rt_transition(slot, back);
-    return 1;
-}
-
 /* A normalized vector of v minus its part along f. */
 static void fg_perp(const float* v, const float* f, float* out)
 {
@@ -475,15 +463,18 @@ static void fg_perp(const float* v, const float* f, float* out)
     out[0] = a[0]; out[1] = a[1]; out[2] = a[2];
 }
 
-/* After ffx_run ran at the split (the arguments are its own): the frame
- * generation context for this size, T's copy, the frame number's ffxConfigure
- * and AMD's prepare, on the frame's recorder. Leaves T as it was and the
- * batch's descriptor heaps set again; pending and prepared are set for the
- * Present that follows. jo and reset are what FSR got. */
-static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
+/* After ffx_run ran (the arguments are its own): the frame generation context
+ * for this size, the frame number's ffxConfigure and AMD's prepare, on the
+ * frame's recorder. split: the batch's UI split comes later (fg_split draws
+ * the HUD-less picture there), so the frame is configured with the HUD-less
+ * target. Leaves T as it was and the batch's descriptor heaps set again;
+ * pending and prepared are set for the Present that follows. jo and reset are
+ * what FSR got. */
+static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split)
 {
     s_fg.prepared = 0;
-    s_fg.snap_ok = 0;
+    s_fg.hl_ok = 0;
+    s_fg.hl_want = 0;
     if (s_hdr.active) return;   /* (counted at the present) */
     OffRT* const r = &s_d3d.off_rt[sc->t];
     const u32 w = r->hw, h = r->hh;
@@ -500,7 +491,8 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
         return;
     }
     gpu_cmd* const c = s_rc_cmd;
-    s_fg.snap_ok = fg_snap(sc->t);
+    /* The HUD-less picture is T' at the split (RGBA8, window picture's size): not for an FP16 T. */
+    s_fg.hl_want = split && r->dxgi == GPU_FORMAT_R8G8B8A8_UNORM && GPU_VALID(s_d3d.off_rt[sc->t].tex);
 
     /* The frame number of the Present that follows, and its ffxConfigure (AMD:
      * configure, then prepare). A second prepare before that Present (another
@@ -512,8 +504,7 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
             gen = 0;
             s_fg.sk_off++;
         }
-        const int hl = gen && fg_hl_ready();
-        if (gen && !hl) s_fg.sk_hl++;
+        const int hl = gen && s_fg.hl_want;
         s_fg.pend_gen = fg_configure(gen, hl);
         s_fg.pend_hl = s_fg.pend_gen && hl;
     }
@@ -565,10 +556,11 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
     s_fg.prepared = 1;
 }
 
-/* rf_vp_pass: ffx_run's answer, passed on; the prepare is recorded when it ran. */
-static int fg_ran(int ran, const SceneCam* sc)
+/* rf_vp_pass: ffx_run's answer, passed on; the prepare is recorded when it ran
+ * (split: the batch's UI split follows, fg_split). */
+static int fg_ran(int ran, const SceneCam* sc, int split)
 {
-    if (ran && s_fg.on) fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset);
+    if (ran && s_fg.on) fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset, split);
     return ran;
 }
 
@@ -620,34 +612,44 @@ static int fg_hl_make(void)
     return 1;
 }
 
-/* At the present, after the frame is scaled into the window: the same scale
- * of T's copy into the HUD-less target, so the generated frame can tell the
- * HUD from the scene. */
-static void fg_hudless(void)
+/* After the UI split of a batch that was prepared (and up_land, with RSX_UPSCALE:
+ * the upscaled picture is in T' by now), before any HUD draw lands: T' (the
+ * scene, at the display buffers' size) is scaled into the HUD-less target
+ * exactly as the frame is scaled into the window (blit_draw), so the generated
+ * frame can tell the HUD from the scene and leave the HUD where it is. What
+ * the port draws after the title (its fps counter) is HUD too. One pass, T'
+ * read where it is. The caller binds the batch's state again. */
+static void fg_split(int slot)
 {
-    s_fg.hl_ok = 0;
-    if (!s_fg.on || !s_fg.prepared || !s_rc_have_image || s_hdr.active) return;
-    if (!s_fg.snap_ok || !GPU_VALID(s_fg.snap) || s_fg.snap_w != s_d3d.host_w || s_fg.snap_h != s_d3d.host_h) {
+    if (!s_fg.on || !s_fg.prepared || !s_fg.hl_want || !s_rc_have_image || s_hdr.active) return;
+    s_fg.hl_want = 0;
+    OffRT* const r = &s_d3d.off_rt[slot];
+    if (!r->ui_in || !GPU_VALID(r->tex) || r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM || r->hw != s_d3d.host_w ||
+        r->hh != s_d3d.host_h) {
         if (!s_fg.said_hl++)
-            printf("[FG] no HUD-less picture (T is %ux%u, RGBA8 needed, the display buffers %ux%u): the generated frame is made from the whole picture\n",
-                   s_fg.snap_w, s_fg.snap_h, s_d3d.host_w, s_d3d.host_h);
+            printf("[FG] no HUD-less picture (the split's target is %ux%u, RGBA8 needed, at the display buffers' %ux%u): "
+                   "the generated frame is made from the whole picture\n",
+                   r->hw, r->hh, s_d3d.host_w, s_d3d.host_h);
         return;
     }
     if (!fg_hl_make()) return;
-    if (s_fg.pool_snap != s_fg.snap.id) {   /* the copy is another texture: the table follows */
-        if (s_fg.pool_snap) ffx_idle();     /* (frames in flight may be sampling the old one) */
+    if (s_fg.pool_src != r->tex.id) {   /* T' is another texture: the table follows */
+        if (s_fg.pool_src) ffx_idle();  /* (frames in flight may be sampling the old one) */
         gpu_view_desc fr;
         memset(&fr, 0, sizeof fr);
         fr.kind = GPU_VIEW_SRV;
-        fr.texture = s_fg.snap;
+        fr.texture = r->tex;
         gpu_table_write_tex(s_rc_dev, s_fg.pool, 0, &fr);
-        s_fg.pool_snap = s_fg.snap.id;
+        s_fg.pool_src = r->tex.id;
     }
     gpu_cmd* const c = s_rc_cmd;
+    const gpu_state back = r->st;
+    off_rt_transition(slot, GPU_STATE_PIXEL_SHADER_RESOURCE);
     if (s_fg.hl_st != GPU_STATE_RENDER_TARGET) gpu_cmd_barrier(c, s_fg.hl, s_fg.hl_st, GPU_STATE_RENDER_TARGET);
     blit_draw(c, s_fg.hl_rtv, s_fg.pool, 0);
     gpu_cmd_barrier(c, s_fg.hl, GPU_STATE_RENDER_TARGET, FG_HL_STATE);
     s_fg.hl_st = FG_HL_STATE;
+    off_rt_transition(slot, back);
     s_fg.hl_ok = 1;
 }
 
@@ -675,10 +677,12 @@ static void fg_present_begin(int game_frame)
                 s_fg.sk_fsr++;
             } else if (s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
                 s_fg.sk_off++;
-            } else if (s_fg.pend_hl && !s_fg.hl_ok) {   /* (the target was not drawn) */
-                s_fg.sk_hl++;
             } else {
                 gen = 1;
+                if (s_fg.pend_hl && !s_fg.hl_ok) {   /* (no HUD-less target drawn: made from the whole picture) */
+                    s_fg.sk_hl++;
+                    if (!fg_configure(1, 0)) gen = 0;
+                }
             }
             if (!gen) fg_configure(0, 0);   /* (the same frame number, generation off) */
         }
@@ -695,7 +699,10 @@ static void fg_present_begin(int game_frame)
         }
         fg_configure(0, 0);
     }
-    if (gen) s_fg.made++;
+    if (gen) {
+        s_fg.made++;
+        s_fg.made_total++;
+    }
     s_fg.pend_gen = s_fg.pend_hl = 0;
     s_fg.prepared = 0;
     s_fg.hl_ok = 0;
@@ -725,8 +732,8 @@ static void fg_present_end(void)
             s_fg.st_sync = st.sync_refresh_count;
             s_fg.st_valid = 1;
         }
-        printf("[FG] presents %u, generating %u, skipped: no FSR %u, no HUD-less %u, HDR %u, off %u%s%c", s_fg.presents,
-               s_fg.made, s_fg.sk_fsr, s_fg.sk_hl, s_fg.sk_hdr, s_fg.sk_off, dx, 10);
+        printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no FSR %u, HDR %u, off %u%s%c", s_fg.presents,
+               s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, dx, 10);
     }
     s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = 0;
 }
@@ -758,12 +765,13 @@ static void fg_stop(void)
 
 #else  /* !RC_FG_D3D12 */
 
-static int fg_ran(int ran, const SceneCam* sc)
+static int fg_ran(int ran, const SceneCam* sc, int split)
 {
-    (void)sc;
+    (void)sc; (void)split;
     return ran;
 }
-static void fg_hudless(void) {}
+static void fg_split(int slot) { (void)slot; }
+static int fg_ui_wants(void) { return 0; }
 static void fg_stop(void) {}
 static int fg_start(void)
 {
