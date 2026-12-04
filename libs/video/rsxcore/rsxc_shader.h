@@ -118,6 +118,27 @@ u32 rsxc_fp_hash_at(u32 off, u32* size_out);
 u32 rsxc_fp_units_at(u32 off);
 int rsxc_fp_seen(int i, u32* ea, u32* len);
 
+/* RSX_LIGHT_SHADOWS (rsxc_pl.inc): the host's table of the fragment programs
+ * with point lights, by rsx_fp_code_hash; k[i] = light i's fp_constants
+ * indices: its two position slots (xyz position, w falloff scale) and its two
+ * colour slots (xyz colour, w falloff end).
+ *  rsxc_light_row_make   one program's row, from its ucode (usz bytes) and,
+ *                        for each of its n lights (1-4), the ucode byte
+ *                        offsets of those four inline constants. 0 when an
+ *                        offset is not one of the program's constants.
+ *  rsxc_light_table_set  the table (copied; a later call replaces it). With
+ *                        none, the knob does nothing.
+ *  rsxc_light_table_size / rsxc_light_lookup  its size; a program's row (n, or
+ *                        0 when it has none). */
+typedef struct rsxc_light_row { uint32_t hash; uint8_t n; uint8_t k[4][4]; } rsxc_light_row;
+int rsxc_light_row_make(const uint8_t* ucode, uint32_t usz, int n, const uint32_t (*offs)[4], rsxc_light_row* out);
+void rsxc_light_table_set(const rsxc_light_row* rows, uint32_t n);
+int rsxc_light_table_size(void);
+int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4]);
+int rsxc_light_mode(void);    /* RSX_LIGHT_SHADOWS, 0-2; 0 without a table */
+extern int rsxc_pl_built[2];  /* a lit program was built without [0] / with [1] the edit */
+extern int rsxc_pl_spread;   /* the soft edge's points: 9, or 4 on integrated GPUs */
+
 /* A vertex program as the state holds it at its transform program start. */
 typedef struct rsxc_vs_program {
     const u8* code;   /* in the state's store, from the start slot */

@@ -277,6 +277,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     if (dr) dr->cam = 0;
     const rsx_state* st = s_d3d.current_rsx_state;
     if (!s_rc_vpcb.n || !st || slot >= MAX_DRAWS) return 0;
+    pl_begin(slot); pl_caster(dr, st, vs_idx);   /* RSX_LIGHT_SHADOWS (rsxc_pl.inc) */
     /* FP texcoord scale (b1): 1/size for UNnormalized textures (fmt bit
      * 0x40 -- wave samples everything in texel space), 1.0 otherwise.
      * The first draw in a vp_fpcb chunk makes or marks it (rc_arena_fit). */
@@ -332,8 +333,10 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
             extern u32 cellGcmResolveLocated(int, u32);
             u32 foff = cellGcmResolveLocated((dr->fp_addr & 0x3u) == 1,
                                              dr->fp_addr & ~0x3u);
-            if (vm_base && foff != 0xFFFFFFFFu)
+            if (vm_base && foff != 0xFFFFFFFFu) {
                 s_fpk_n[slot] = (u8)fpk_extract_at(foff, &ts[FPCB_K * 4]);
+                pl_note(foff);   /* RSX_LIGHT_SHADOWS: a lit draw's lights (rsxc_pl.inc) */
+            }
             /* FPK_FP=<hex fp_addr>: that program's constants, each time they
              * change (capped). Shows whether the title's per-material patches
              * reach the draw, for one surface at a time. */

@@ -1332,6 +1332,29 @@ int rsx_fp_extract_consts(const u8* ucode, u32 max_bytes, float* out, int max_ou
     return n;
 }
 
+/* The byte offset in the ucode of each inline constant, in the order
+ * rsx_fp_extract_consts gives them (the decompiler's fp_constants[k]): the
+ * same walk. Returns how many there are (only the first max_out written). */
+int rsx_fp_const_offsets(const u8* ucode, u32 max_bytes, u32* out, int max_out)
+{
+    if (!ucode || !out) return 0;
+    u32 off = 0; int n = 0;
+    while (off + 16 <= max_bytes) {
+        u32 w0 = rsx_fp_read_word(ucode + off + 0);
+        u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        off += 16;
+        if (fp_instruction_has_constant(w1, w2, w3)) {
+            if (n < max_out) out[n] = off;
+            if (off + 16 <= max_bytes) off += 16;
+            n++;
+        }
+        if (w0 & FP_END) break;
+    }
+    return n;
+}
+
 /* FNV-1a over a program's INSTRUCTION words only, skipping the inline constant
  * slots. With constants hoisted into fp_k[] the compiled shader does not depend
  * on their values, so including them in the pipeline key made it change every
