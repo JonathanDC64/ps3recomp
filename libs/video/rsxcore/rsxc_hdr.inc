@@ -694,8 +694,13 @@ static void device_lost_say(const char* where, HRESULT rr)
     dred_report(where);
 }
 
+/* The swap chain could not be made again while RSX_FG switched engines (fg_switch): nothing is presented
+ * from then on (the device-lost line says so once). */
+static volatile LONG s_swap_gone;
+
 static void swap_present(int game_frame)
 {
+    if (s_swap_gone) return;
     static int vsync = -1;
     PS3_KNOB(vsync, ps3_env_int("RSX_VSYNC", 1));
     if (!vsync && !s_d3d.tearing) {
@@ -792,8 +797,13 @@ static void exclusive_step(void)
 /* Between frames, on the render thread: the swap chain follows the window's
  * client size (s_win_req). The GPU is idled first and the overlay drops its
  * views of the old buffers, or ResizeBuffers fails on the references. */
+static void fg_switch(void);   /* (rsxc_fg.inc: RSX_FG, live, changed the engine: the swap chain is made again) */
+
 static void swap_resize(void)
 {
+    if (s_swap_gone) return;
+    fg_switch();
+    if (s_swap_gone) return;
 #ifdef _WIN32
     exclusive_step();
     const int force = s_excl_force;   /* a change of fullscreen state needs ResizeBuffers at the same size too */

@@ -60,7 +60,7 @@
  * (the frame generation first told not to generate, and the GPU waited for).
  * A resize of the window is the proxy's own (ResizeBuffers goes through it).
  *
- * RSX_FG=1 (on; live: 0 turns generating off, the swap chain stays AMD's; the amount: RSX_FG_MULT below);
+ * RSX_FG=1 (on; live, see "Switching while running" below; the amount: RSX_FG_MULT below);
  * RSX_FG_VERSION=<name prefix>; RSX_FG_DEBUG=<bits> (1 tear lines, 2 reset
  * indicators, 4 debug view); RSX_FG_LOG=1 (every 600 presents: how many were
  * generated, why the others were not, and DXGI's own count of the frames
@@ -87,10 +87,8 @@
  * is no picture), and fg_present_begin sets the mode and
  * count when they change and the Present is made through the proxy. A
  * Present without inputs, with HDR on (the swap chain is scRGB, which it does
- * not take: one line, once), or with RSX_FG off (live: 0) makes no frame. RSX_FG,
- * live: 0 turns generating off (the swap chain stays; DLSS-G is kept ready,
- * eRetainResourcesWhenOff). The engine (1 FSR 3.1, 2 DLSS) is the one the start
- * picked: the swap chain is made once. RSX_FG_REFLEX=1 (default: low latency)
+ * not: one line, once), or with RSX_FG off makes no frame. RSX_FG (live, below)
+ * picks the engine: 1 FSR 3.1, 2 DLSS. RSX_FG_REFLEX=1 (default: low latency)
  * or 2 (with boost), live; Reflex is never off, DLSS frame generation needs it.
  * RSX_SL_LOG=1: Streamline's own
  * log lines (all of them); RSX_SL_LOGDIR=<folder>: its own sl.log there too.
@@ -112,6 +110,21 @@
  */
 
 #if defined(RC_FG_D3D12)
+
+/*
+ * Switching while running (RSX_FG is live: 0 none, 1 FSR 3.1, 2 DLSS; fg_switch, from swap_resize, between frames):
+ * the swap chain is made again for the engine asked, as Streamline's guide has it for DLSS-G off and on (an
+ * engine's swap chain renders off-screen and costs a copy when nothing is generated, so none keeps a plain one).
+ * The order: the new engine's files checked first (a failure leaves everything as it was, one line, not tried
+ * again until RSX_FG changes); generation off, the GPU idle, the overlay's views and the swap chain's images
+ * dropped, exclusive fullscreen given up (exclusive_step takes it back); the running engine's contexts and
+ * HUD-less picture gone (DLSS: DLSS-G off, Reflex off); gpu_d3d12_swap_replace releases the old swap chain and
+ * makes the new one (a plain one for none), and in that call, between the two, the old engine's swap chain
+ * context ends and DLSS-G's plugin unloads (fg_old_drop); the engine's run state starts again as at a fresh
+ * start; the colour space, the images and the first image taken again. One line: "[FG] switched to <engine>
+ * (<ms> ms)". The files of an engine are loaded when it is first asked for and stay loaded (Streamline is never
+ * shut down and started again in a run); a run that never asks loads none of them.
+ */
 
 /* AMD's headers, as they are (see rsxc_ffx.inc) */
 #if defined(__clang__)
@@ -146,6 +159,7 @@ static int rc_display_mode_mhz(void);
 enum { FG_NONE, FG_FSR, FG_DLSS };   /* s_fg.kind: whose swap chain stands */
 
 static int sl_start(void);   /* (RSX_FG=2, below) */
+static void sl_begin(void);
 
 static struct {
     int         on;                  /* AMD's (or Streamline's) swap chain stands in the window's place */
@@ -209,7 +223,21 @@ static int fg_engine(void)
     return v < 1 ? 0 : v > 2 ? 2 : v;
 }
 
-static int s_fg_asked;   /* RSX_FG asked for an engine at the start (and it is not stopped): the getters say "engine" when it is not on */
+static int s_fg_asked;   /* RSX_FG asks for an engine (at the start, or now) and it is not stopped: the getters say "engine" when it is not on */
+
+/* Switching the engine while running (fg_switch, below) */
+static struct {
+    int        failed;     /* the RSX_FG value the last try could not make: not tried again until RSX_FG changes (-1: none) */
+    int        retry;      /* ... it was the files that were missing (nothing was touched): tried again after any setenv, as a
+                              download that ends or a folder RSX_SL_DIR names comes with one */
+    unsigned   failed_gen; /* ps3_env_gen then */
+    int        pre;        /* the start's try ended in the files check (nothing was touched) */
+    int        sl_dead;    /* Streamline started in this run and was shut down by a failure: it cannot start again */
+    int        sl_feat;    /* the DLSS-G plugin is loaded (Streamline's start loads it; des_sl_feature) */
+    ffxContext old_sctx;   /* the engine going: its swap chain's context, to end once the swap chain is released */
+    int        old_kind;   /* ... and its kind (FG_*) */
+    int        made;       /* a make function ran in this replace: the old swap chain is gone */
+} s_fgsw = { -1 };
 
 /* The frames frame generation has made since the start: the game's frame rate
  * counter adds the change in this to its rendered frames for the presented
@@ -303,12 +331,15 @@ static void fg_versions(void* dev)
            s_fg.sv ? s_fg.sv_name : "(the default: no 3.1. version is listed)");
 }
 
+static void fg_old_drop(void);   /* (below: the engine going, once its swap chain is released) */
+
 /* gpu_d3d12_swap_replace's make: AMD's swap chain, for the window and the
  * description the old one had. */
 static int fg_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs,
                    IDXGIFactory* factory, ID3D12CommandQueue* queue, IDXGISwapChain4** out)
 {
     (void)user;
+    fg_old_drop();
     s_fg.sdesc = *desc;   /* (the caller's are on its stack, and gone after) */
     s_fg.sfs = *fs;
     memset(&s_fg.sd, 0, sizeof s_fg.sd);
@@ -346,10 +377,42 @@ static int fg_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP
     return 0;
 }
 
+/* FSR 3.1's frame generation can run: AMD's files (the frame generation DLL too: it is loaded here when the
+ * loader came without it, a start with RSX_FG off and RSX_AA=4) and the versions. 1, or the reason said, 0. */
+static int fg_ffx_ready(void)
+{
+    s_ffx.fg_want = 1;
+    if (!ffx_load()) {
+        printf("[FG] no FidelityFX files: frame generation off\n");
+        return 0;
+    }
+    ffx_fg_load();
+    if (!s_ffx.fg_dll || !s_ffx.configure) {
+        printf("[FG] no amd_fidelityfx_framegeneration_dx12.dll in %s: frame generation off\n", s_ffx.dir_u8);
+        return 0;
+    }
+    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    if (!dev) return 0;
+    fg_versions(dev);
+    return 1;
+}
+
+/* The swap chain was made by fg_make: FSR's engine is on. */
+static void fg_fsr_on(void)
+{
+    s_fg.on = 1;
+    s_fg.kind = FG_FSR;
+    printf("[FG] FSR 3.1 frame generation x2: AMD's swap chain made (%ux%u)\n", s_fg.sw, s_fg.sh);
+    if (aa_mode() != 4) {   /* (the mode can change while running: the swap chain stays) */
+        printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating until it is\n");
+        s_fg.said_aa = 1;
+    }
+}
+
 /* init_d3d12, once the window's swap chain stands: AMD's in its place when
  * RSX_FG asks for it. Any trouble leaves the swap chain as it is today (a
  * plain one) and RSX_FG off, with a line; -1 only when no swap chain is left. */
-static int fg_start(void)
+static int fg_start_run(void)
 {
     if (fg_engine() < 1) return 0;
     s_fg_asked = 1;
@@ -358,18 +421,10 @@ static int fg_start(void)
         return 0;
     }
     if (fg_engine() == 2) return sl_start();   /* (DLSS frame generation: its own files and swap chain) */
-    s_ffx.fg_want = 1;
-    if (!ffx_load()) {
-        printf("[FG] no FidelityFX files: frame generation off\n");
+    if (!fg_ffx_ready()) {
+        s_fgsw.pre = 1;
         return 0;
     }
-    if (!s_ffx.fg_dll || !s_ffx.configure) {
-        printf("[FG] no amd_fidelityfx_framegeneration_dx12.dll in %s: frame generation off\n", s_ffx.dir_u8);
-        return 0;
-    }
-    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
-    if (!dev) return 0;
-    fg_versions(dev);
     const int r = gpu_d3d12_swap_replace(s_rc_dev, s_rc_swap, fg_make, NULL);
     for (u32 i = 0; i < RC_SWAP_MAX; i++) s_rc_swap_image[i].id = 0;   /* (new images: taken by swap_buffers_get) */
     if (r < 0) {
@@ -382,14 +437,18 @@ static int fg_start(void)
         printf("[FG] AMD's swap chain was not made: frame generation off\n");
         return 0;
     }
-    s_fg.on = 1;
-    s_fg.kind = FG_FSR;
-    printf("[FG] FSR 3.1 frame generation x2: AMD's swap chain made (%ux%u)\n", s_fg.sw, s_fg.sh);
-    if (aa_mode() != 4) {   /* (the mode can change while running: the swap chain stays) */
-        printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating until it is\n");
-        s_fg.said_aa = 1;
-    }
+    fg_fsr_on();
     return 0;
+}
+
+/* The start's: what RSX_FG asked and was not made is not tried again by fg_switch until RSX_FG changes. */
+static int fg_start(void)
+{
+    const int r = fg_start_run();
+    s_fgsw.failed = fg_engine() >= 1 && !s_fg.on ? fg_engine() : -1;
+    s_fgsw.retry = s_fgsw.failed >= 0 && s_fgsw.pre;   /* (missing files: tried again after the next setenv) */
+    s_fgsw.failed_gen = ps3_env_gen;
+    return r;
 }
 
 static u32 fg_dbg_flags(void)
@@ -690,6 +749,7 @@ typedef int         (*SlStateFn)(DesSlState*);
 typedef int         (*SlLatencyFn)(DesSlLatency*);
 typedef void        (*SlShutdownFn)(void);
 typedef const char* (*SlWhyFn)(void);
+typedef int         (*SlFeatureFn)(int);
 
 static struct {
     HMODULE      mod;
@@ -709,6 +769,7 @@ static struct {
     SlLatencyFn  latency;
     SlShutdownFn shutdown;
     SlWhyFn      why;
+    SlFeatureFn  feature;            /* (optional: des_sl_feature; NULL in an older bridge) */
     int          verbose;            /* RSX_SL_LOG: Streamline's own lines, all of them */
     void*        token;              /* this frame's */
     unsigned     index;              /* its number (+1 at every Present) */
@@ -1140,6 +1201,7 @@ static const char* sl_load(const wchar_t* dir)
             return what;
         }
     }
+    s_sl.feature = (SlFeatureFn)(void*)GetProcAddress(s_sl.mod, "des_sl_feature");
     if (s_sl.api() != DES_SL_API) {
         snprintf(what, sizeof what, "the bridge is version %d, not %d", s_sl.api(), DES_SL_API);
         sl_unload();
@@ -1155,6 +1217,14 @@ static int sl_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP
                    IDXGIFactory* factory, ID3D12CommandQueue* queue, IDXGISwapChain4** out)
 {
     (void)user;
+    fg_old_drop();
+    if (!s_fgsw.sl_feat && s_sl.feature) {   /* (DLSS-G was unloaded for a plain swap chain: the proxy makes ours now) */
+        if (!s_sl.feature(1)) {
+            printf("[FG] DLSS frame generation could not be loaded again (%s)\n", s_sl.why());
+            return -1;
+        }
+        s_fgsw.sl_feat = 1;
+    }
     const DXGI_SWAP_CHAIN_DESC1 d1 = *desc;   /* (the caller's are on its stack) */
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC f1 = *fs;
     void* f = factory;
@@ -1227,12 +1297,15 @@ static void sl_set(int mode, unsigned frames)
     s_sl.frames = frames;
 }
 
-/* RSX_FG=2, from fg_start (the swap chain stands): Streamline's files,
- * its start, the device, the swap chain through its proxy, Reflex. Any trouble
- * leaves the plain swap chain and RSX_FG off, with a line; -1 only when no
- * swap chain is left. */
-static int sl_start(void)
+/* RSX_FG=2: Streamline's files, its start and the device, once in a run (it is never shut down and started
+ * again). 1 when it is up (or was), else the reason said, 0 (the plain swap chain is as it was). */
+static int sl_prepare(void)
 {
+    if (s_sl.mod) return 1;
+    if (s_fgsw.sl_dead) {
+        printf("[FG] DLSS frame generation could not start earlier in this run, and Streamline cannot start twice: restart the game\n");
+        return 0;
+    }
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     if (!dev) return 0;
     wchar_t dir[FFX_PATH_MAX];
@@ -1272,6 +1345,20 @@ static int sl_start(void)
         printf("[FG] DLSS frame generation cannot run here (%s): off\n", s_sl.why());
         s_sl.shutdown();
         sl_unload();
+        s_fgsw.sl_dead = 1;
+        return 0;
+    }
+    s_fgsw.sl_feat = 1;   /* (loaded by the start) */
+    return 1;
+}
+
+/* RSX_FG=2, from fg_start (the swap chain stands): Streamline's files, its start, the device (sl_prepare), the
+ * swap chain through its proxy, Reflex (sl_begin). Any trouble leaves the plain swap chain and RSX_FG off, with a
+ * line; -1 only when no swap chain is left. */
+static int sl_start(void)
+{
+    if (!sl_prepare()) {
+        s_fgsw.pre = 1;
         return 0;
     }
     const int r = gpu_d3d12_swap_replace(s_rc_dev, s_rc_swap, sl_make, NULL);
@@ -1281,8 +1368,17 @@ static int sl_start(void)
         else printf("[FG] Streamline's swap chain was not made: DLSS frame generation off\n");
         s_sl.shutdown();
         sl_unload();
+        s_fgsw.sl_dead = 1;
         return r < 0 ? -1 : 0;
     }
+    sl_begin();
+    return 0;
+}
+
+/* The swap chain stands (made through Streamline's proxy): Reflex, the options, the first frame's token; the
+ * engine is on. */
+static void sl_begin(void)
+{
     int reflex = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex) */
     reflex = reflex < 2 ? 1 : 2;
     if (!s_sl.reflex(reflex, 0)) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
@@ -1305,7 +1401,6 @@ static int sl_start(void)
         printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating until it is\n");
         s_fg.said_aa = 1;
     }
-    return 0;
 }
 
 /* Row-major 4x4s, as SceneCam keeps them (column vectors): o = a * b. */
@@ -2019,6 +2114,168 @@ static void fg_resized(void)
     s_sl.pvalid = 0;
 }
 
+/* In an engine's swap chain make (gpu_d3d12_swap_replace has released the old swap chain): the engine going is
+ * done with. AMD's swap chain context ends only now (the proxy's last reference was the swap chain's), and
+ * DLSS-G's plugin unloads (Streamline's guide: only with the swap chain released). */
+static void fg_old_drop(void)
+{
+    s_fgsw.made = 1;
+    if (s_fgsw.old_sctx) {
+        s_ffx.destroy(&s_fgsw.old_sctx, NULL);
+        s_fgsw.old_sctx = NULL;
+    }
+    if (s_fgsw.old_kind == FG_DLSS && s_sl.mod && s_sl.feature && s_fgsw.sl_feat) {
+        if (s_sl.feature(0)) s_fgsw.sl_feat = 0;
+        else printf("[FG] DLSS frame generation did not unload (%s)\n", s_sl.why());
+    }
+    s_fgsw.old_kind = FG_NONE;
+}
+
+/* A make that makes none: the plain swap chain (gpu_d3d12_swap_replace builds it from the old description). */
+static int fg_plain_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs,
+                         IDXGIFactory* factory, ID3D12CommandQueue* queue, IDXGISwapChain4** out)
+{
+    (void)user; (void)hwnd; (void)desc; (void)fs; (void)factory; (void)queue; (void)out;
+    fg_old_drop();
+    return 1;
+}
+
+/* The engine's run state starts again, as at a fresh start (the lock not held): the frame numbers, the said
+ * flags, the counts, the amount's rule and the engine's frame state. What stays: the versions chosen, the table
+ * pool (it has no free), the made and shown counts the frame rate counter takes differences of. */
+static void fg_reset_run(void)
+{
+    const gpu_table_pool pool = s_fg.pool;
+    const int pool_fail = s_fg.pool_fail;
+    const uint64_t made_total = s_fg.made_total, shown_total = s_fg.shown_total;
+    memset(&s_fg.fw, 0, (size_t)((char*)(&s_fg + 1) - (char*)&s_fg.fw));
+    s_fg.pool = pool;
+    s_fg.pool_fail = pool_fail;
+    s_fg.made_total = made_total;
+    s_fg.shown_total = shown_total;
+    if (s_fgm.pace_timer) CloseHandle(s_fgm.pace_timer);
+    memset(&s_fgm, 0, sizeof s_fgm);
+    memset(&s_sl.token, 0, (size_t)((char*)(&s_sl + 1) - (char*)&s_sl.token));
+}
+
+static const char* fg_engine_name(int e) { return e == 2 ? "DLSS" : e == 1 ? "FSR 3.1" : "off"; }
+
+/* Between frames (swap_resize's top, on the render thread): RSX_FG, live, is another engine than the one that
+ * runs: the swap chain is made again for it (see "Switching while running"). A try that cannot be made says
+ * why, leaves what ran as it was, and is not made again until RSX_FG changes. */
+static void fg_switch(void)
+{
+    static int knob = -1;
+    PS3_KNOB(knob, fg_engine());
+    const int have = s_fg.on ? (s_fg.kind == FG_DLSS ? 2 : 1) : 0;
+    if (knob == have) {
+        s_fgsw.failed = -1;
+        return;
+    }
+    if (knob == s_fgsw.failed && !(s_fgsw.retry && s_fgsw.failed_gen != ps3_env_gen)) return;
+    if (s_swap_gone || s_device_lost || !s_rc_dev) return;
+    LARGE_INTEGER t0, t1, fq;
+    QueryPerformanceCounter(&t0);
+    if (knob >= 1) s_fg_asked = 1;
+    s_fgsw.retry = 0;
+    if (knob >= 1 && !rc_be_ffx) {
+        printf("[FG] frame generation needs D3D12 on Windows: not switched\n");
+        s_fgsw.failed = knob;
+        return;
+    }
+    /* the new engine's files first: a failure leaves everything as it was */
+    if ((knob == 1 && !fg_ffx_ready()) || (knob == 2 && !sl_prepare())) {
+        printf("[FG] not switched to %s: it cannot start here (tried again after the next change of a setting)\n",
+               fg_engine_name(knob));
+        s_fgsw.failed = knob;
+        s_fgsw.retry = 1;
+        s_fgsw.failed_gen = ps3_env_gen;
+        return;
+    }
+    /* quiet: generation off, the GPU idle, nothing of the swap chain's held */
+    fg_resizing();
+    wait_for_gpu();
+    if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
+    for (u32 i = 0; i < RC_SWAP_MAX; i++) s_rc_swap_image[i].id = 0;
+    if (s_excl_held) {   /* exclusive fullscreen is given up: exclusive_step takes it back on the new swap chain */
+        gpu_swap_exclusive(s_rc_dev, s_rc_swap, 0);
+        s_excl_held = 0;
+        s_excl_force = 1;
+        s_excl_tries = 0;
+    }
+    /* the engine that runs goes (its swap chain's context, and DLSS-G's plugin, in the replace) */
+    fg_lock();
+    const int old_kind = s_fg.on ? s_fg.kind : FG_NONE;
+    s_fg.on = 0;
+    s_fg.prepared = s_fg.pending = 0;
+    fg_ctx_drop();
+    if (GPU_VALID(s_fg.hl)) rc_grave_tex(&s_fg.hl);
+    s_fg.hl_rtv.id = 0;
+    s_fgsw.old_kind = old_kind;
+    s_fgsw.old_sctx = old_kind == FG_FSR ? s_fg.sctx : NULL;
+    if (old_kind == FG_FSR) s_fg.sctx = NULL;
+    if (old_kind == FG_DLSS) {
+        s_sl.options(0, 1, 0);
+        s_sl.mode = -1;   /* (the next try sends its own) */
+        s_sl.reflex(0, 0);   /* (Reflex only while DLSS frame generation runs) */
+        wait_for_gpu();
+    }
+    s_fgsw.made = 0;
+    const int r = gpu_d3d12_swap_replace(s_rc_dev, s_rc_swap, knob == 1 ? fg_make : knob == 2 ? sl_make : fg_plain_make, NULL);
+    for (u32 i = 0; i < RC_SWAP_MAX; i++) s_rc_swap_image[i].id = 0;
+    int ok = 0;
+    if (r < 0) {   /* no swap chain: nothing can be shown from here */
+        s_swap_gone = 1;
+        s_fgsw.old_kind = FG_NONE;
+        fg_unlock();
+        printf("[FG] the swap chain could not be made again while switching: nothing is presented from here\n");
+        device_lost_say("frame generation switch", (HRESULT)E_FAIL);
+        return;
+    }
+    if (r == 1 && !s_fgsw.made) {   /* the replace did not start: the old swap chain stands as it was */
+        s_fg.sctx = s_fgsw.old_sctx;
+        s_fgsw.old_sctx = NULL;
+        s_fg.on = old_kind != FG_NONE;
+        if (old_kind == FG_DLSS) s_sl.reflex(s_sl.rf_mode, s_sl.rf_limit);
+        s_fgsw.failed = knob;
+        s_fgsw.old_kind = FG_NONE;
+        fg_unlock();
+        printf("[FG] not switched to %s: the swap chain could not be replaced (exclusive fullscreen, or its description is unreadable)\n",
+               fg_engine_name(knob));
+        s_fg_asked = old_kind != FG_NONE;
+        return;
+    }
+    ffxContext sctx = s_fg.sctx;   /* (fg_make's) */
+    const u32 sw = s_fg.sw, sh = s_fg.sh;
+    fg_unlock();
+    fg_reset_run();
+    s_fg.kind = FG_NONE;
+    s_fg.sctx = sctx;
+    s_fg.sw = sw;
+    s_fg.sh = sh;
+    if (r == 0 && knob == 1) {
+        fg_fsr_on();
+        ok = 1;
+    } else if (r == 0 && knob == 2) {
+        sl_begin();
+        ok = 1;
+    } else if (knob >= 1) {   /* made none: a plain swap chain stands */
+        s_fgsw.failed = knob;
+        if (s_fg.sctx) s_ffx.destroy(&s_fg.sctx, NULL);
+        s_fg.sctx = NULL;
+        printf("[FG] not switched to %s: its swap chain was not made; a plain one stands\n", fg_engine_name(knob));
+    }
+    if (knob == 0) s_fg_asked = 0;
+    if (ok || knob == 0) s_fgsw.failed = -1;
+    swap_color_space(s_hdr.active);
+    if (swap_buffers_get() != 0) printf("[D3D12] swap chain buffers lost after switching frame generation\n");
+    rc_acquire();
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&fq);
+    if (ok || knob == 0)
+        printf("[FG] switched to %s (%.0f ms)\n", fg_engine_name(knob), (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart);
+}
+
 /* Before gpu_destroy: the GPU idle, generating off, the contexts gone, and
  * the swap chain released last (its last reference ends AMD's proxy). The
  * textures and the table pool go with the device. */
@@ -2027,18 +2284,24 @@ static void fg_stop(void)
     s_fg_asked = 0;
     if (s_fgm.pace_timer) CloseHandle(s_fgm.pace_timer);
     memset(&s_fgm, 0, sizeof s_fgm);
-    if (!s_fg.on && !s_fg.fctx && !s_fg.sctx) return;
-    if (s_fg.kind == FG_DLSS) {
-        sl_stop();
-        return;
+    if (s_fg.on || s_fg.fctx || s_fg.sctx) {   /* an engine's swap chain stands */
+        if (s_fg.kind == FG_DLSS) {
+            sl_stop();
+            return;
+        }
+        if (s_rc_dev) wait_for_gpu();
+        fg_lock();   /* (kept until the swap chain is gone: its destructor takes the context's mutex, as Present does) */
+        if (s_rc_dev) fg_ctx_drop();
+        if (s_fg.sctx) s_ffx.destroy(&s_fg.sctx, NULL);
+        if (s_rc_dev) gpu_d3d12_swap_release(s_rc_dev, s_rc_swap);
+        fg_unlock();
+        memset(&s_fg, 0, sizeof s_fg);
     }
-    if (s_rc_dev) wait_for_gpu();
-    fg_lock();   /* (kept until the swap chain is gone: its destructor takes the context's mutex, as Present does) */
-    if (s_rc_dev) fg_ctx_drop();
-    if (s_fg.sctx) s_ffx.destroy(&s_fg.sctx, NULL);
-    if (s_rc_dev) gpu_d3d12_swap_release(s_rc_dev, s_rc_swap);
-    fg_unlock();
-    memset(&s_fg, 0, sizeof s_fg);
+    if (s_sl.mod) {   /* (Streamline was started and the engine is another now, or none: it ends with the device still there) */
+        if (s_rc_dev) wait_for_gpu();
+        s_sl.shutdown();
+        sl_unload();
+    }
 }
 
 #else  /* !RC_FG_D3D12 */
@@ -2065,5 +2328,6 @@ static void fg_present_begin(int game_frame) { (void)game_frame; }
 static void fg_present_end(void) {}
 static void fg_resizing(void) {}
 static void fg_resized(void) {}
+static void fg_switch(void) {}
 
 #endif

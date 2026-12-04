@@ -183,14 +183,9 @@ static void ffx_msg(uint32_t type, const wchar_t* m)
     printf("[FSR] AMD %s: %s\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", u);
 }
 
-/* The DLLs, once: 1 when the four calls are there. */
-static int ffx_load(void)
+/* The DLLs' folder: RSX_FFX_DIR, or "ffx" beside the executable (no trailing slash; empty when there is none). */
+static void ffx_dir(wchar_t* dir)
 {
-    if (s_ffx.load < 0 && s_ffx.lgen != ps3_env_gen) s_ffx.load = 0;   /* a setenv since: look again */
-    if (s_ffx.load) return s_ffx.load > 0;
-    s_ffx.load = -1;
-    s_ffx.lgen = ps3_env_gen;
-    wchar_t dir[FFX_PATH_MAX];
     dir[0] = 0;
     const char* e = getenv("RSX_FFX_DIR");
     if (e && *e) {
@@ -206,6 +201,31 @@ static int ffx_load(void)
         }
     }
     for (size_t n = wcslen(dir); n > 1 && (dir[n - 1] == L'\\' || dir[n - 1] == L'/'); n--) dir[n - 1] = 0;
+}
+
+/* The frame generation DLL, when it is not loaded yet (RSX_FG). ffx_load has it loaded before the loader (the
+ * loader finds a module already there); a start with RSX_FG off loads the loader without it, and a later
+ * RSX_FG comes here (rsxc_fg.inc: fg_ffx_ready). */
+static void ffx_fg_load(void)
+{
+    if (s_ffx.fg_dll) return;
+    wchar_t dir[FFX_PATH_MAX], path[FFX_PATH_MAX];
+    ffx_dir(dir);
+    if (!dir[0]) return;
+    _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_FRAMEGEN);
+    path[FFX_PATH_MAX - 1] = 0;
+    s_ffx.fg_dll = LoadLibraryW(path);
+}
+
+/* The DLLs, once: 1 when the four calls are there. */
+static int ffx_load(void)
+{
+    if (s_ffx.load < 0 && s_ffx.lgen != ps3_env_gen) s_ffx.load = 0;   /* a setenv since: look again */
+    if (s_ffx.load) return s_ffx.load > 0;
+    s_ffx.load = -1;
+    s_ffx.lgen = ps3_env_gen;
+    wchar_t dir[FFX_PATH_MAX];
+    ffx_dir(dir);
     HMODULE ld = NULL;
     ffx_utf8(dir, s_ffx.dir_u8, sizeof s_ffx.dir_u8);
     if (dir[0]) {
@@ -213,11 +233,7 @@ static int ffx_load(void)
         _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_UPSCALER);
         path[FFX_PATH_MAX - 1] = 0;
         const HMODULE up = LoadLibraryW(path);   /* first: the loader then finds the module loaded */
-        if (up && s_ffx.fg_want && !s_ffx.fg_dll) {   /* (RSX_FG: the same, for frame generation) */
-            _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_FRAMEGEN);
-            path[FFX_PATH_MAX - 1] = 0;
-            s_ffx.fg_dll = LoadLibraryW(path);
-        }
+        if (up && s_ffx.fg_want) ffx_fg_load();   /* (RSX_FG: the same, for frame generation) */
         _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_LOADER);
         path[FFX_PATH_MAX - 1] = 0;
         if (up) ld = LoadLibraryW(path);
