@@ -329,6 +329,9 @@ static struct {
     float d[3][MV_STEP_N]; u32 nd;   /* this batch's matches' steps */
     u32 same, diff;                  /* its candidates with its c0-c3, and not */
     u32 turn[7];                     /* RSX_MV_LOG: the camera's turn a batch: <0.5, <1, <2, <4, <8, <25 degrees, a cut */
+    double t[2], lt;                 /* when each table's batch first had a camera, and the last batch's (perf_now) */
+    float pdeg, pstep;               /* the last batch's turn (degrees) and step (m), 0 after a cut or none */
+    u32 widened;                     /* RSX_MV_LOG: batches the rate-scaled cut let through (past 25 degrees or 2 m) */
     int cut;                         /* mv_pick: the camera cut since the last batch */
     u32 gap;                         /* batches with no scene since the last scene */
     float m[16]; int m_ok;           /* mv_pick: a far point's last place from this one's (mv_far) */
@@ -350,6 +353,7 @@ static void mv_cm_reset(void)   /* the scene being built is dropped */
 static void mv_cm_forget(void)   /* RSX_MV turned on or off: no scene before counts */
 {
     s_mv_cm.have[0] = s_mv_cm.have[1] = s_mv_cm.lok = 0;
+    s_mv_cm.pdeg = s_mv_cm.pstep = 0.0f;
     memset(s_mv_cm.step, 0, sizeof s_mv_cm.step);
     s_mv_cm.gap = 0;
     s_mv_cm.cut = s_mv_cm.m_ok = 0;   /* (no far-point matrix from before: RfJob's mv_far) */
@@ -361,7 +365,7 @@ static void mv_cm_note(const D3D12DrawRecord* dr, const rsx_state* st)
 {
     const float* c = &st->vertex_constants[0][0];
     float* const cam = s_mv_cm.cam[s_mv_cur];
-    if (!s_mv_cm.have[s_mv_cur]) { memcpy(cam, c, 64); s_mv_cm.have[s_mv_cur] = 1; s_mv_cm.same++; }
+    if (!s_mv_cm.have[s_mv_cur]) { memcpy(cam, c, 64); s_mv_cm.have[s_mv_cur] = 1; s_mv_cm.same++; s_mv_cm.t[s_mv_cur] = perf_now(); }
     else if (!memcmp(cam, c, 64)) s_mv_cm.same++;
     else s_mv_cm.diff++;
     if (dr->mv_prev == MV_SELF || dr->mv_prev == MV_NONE || dr->blend || s_mv_cm.nd >= MV_STEP_N) return;
@@ -418,7 +422,7 @@ static void mv_cm_pick(void)
         }
         s_mv_cm.now_ok = 1;
     }
-    if (!s_mv_cm.have[cu] || !s_mv_cm.lok) return;   /* no camera here, or none the batch before */
+    if (!s_mv_cm.have[cu] || !s_mv_cm.lok) { s_mv_cm.pdeg = s_mv_cm.pstep = 0.0f; return; }   /* no camera here, or none the batch before */
     float c[16], l[16];   /* the matrices, rows (c0-c3 are their columns) */
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++) {
@@ -433,9 +437,24 @@ static void mv_cm_pick(void)
     /* (matches with an older scene than the last batch measure more than a batch's step) */
     const float* st = (s_mv_cm.now_ok && !s_mv_cm.gap) ? s_mv_cm.now : s_mv_cm.step;
     const double sn = sqrt((double)st[0] * st[0] + (double)st[1] * st[1] + (double)st[2] * st[2]);
+    /* The cut is a rate, not a step: a base of 30 fps turns twice as far between two batches as one of 60 does
+     * (the limits above are a batch's at 60). The real time between the two batches' first draws, in 60ths of a
+     * second and rounded (1 at 60 fps whatever its jitter, so nothing changes there; 2 at 30), is the factor, up
+     * to 3. It applies only while the camera was already moving (the last batch turned 6 degrees or stepped
+     * 0.25 m): a shot change, a warp or a load starts from rest, and is caught as before. */
+    double cut_cos = MV_CUT_COS, cut_step = MV_CUT_STEP;
+    const double dtb = s_mv_cm.t[cu] - s_mv_cm.lt;
+    const int rate = dtb > 0.0 ? (dtb * 60.0 < 1.5 ? 1 : dtb * 60.0 < 2.5 ? 2 : 3) : 1;
+    if (rate > 1 && (s_mv_cm.pdeg >= 6.0f || s_mv_cm.pstep >= 0.25f)) {
+        cut_cos = cos(rate * 25.0 / 57.29578);
+        cut_step = MV_CUT_STEP * rate;
+    }
+    const int was_cut = co < MV_CUT_COS || sn > MV_CUT_STEP, is_cut = co < cut_cos || sn > cut_step;
+    if (was_cut && !is_cut) s_mv_cm.widened++;
     { const double deg = acos(co < -1.0 ? -1.0 : co > 1.0 ? 1.0 : co) * 57.29578;
-      s_mv_cm.turn[co < MV_CUT_COS || sn > MV_CUT_STEP ? 6 : deg < 0.5 ? 0 : deg < 1.0 ? 1 : deg < 2.0 ? 2 : deg < 4.0 ? 3 : deg < 8.0 ? 4 : 5]++; }
-    if (co < MV_CUT_COS || sn > MV_CUT_STEP) {
+      s_mv_cm.turn[is_cut ? 6 : deg < 0.5 ? 0 : deg < 1.0 ? 1 : deg < 2.0 ? 2 : deg < 4.0 ? 3 : deg < 8.0 ? 4 : 5]++;
+      s_mv_cm.pdeg = is_cut ? 0.0f : (float)deg; s_mv_cm.pstep = is_cut ? 0.0f : (float)sn; }
+    if (is_cut) {
         s_mv_cm.cut = 1; s_mv_cm.cuts++;
         static int lg = -1, said = 0;
         PS3_KNOB(lg, ps3_env_int("RSX_MV_LOG", 0));
@@ -613,7 +632,7 @@ static void mv_batch_end(void)
     MvTable* b = &s_mv_tab[s_mv_cur];
     const u32 me = ++s_mv_cm.bn;
     s_mv_cm.lok = s_mv_cm.have[s_mv_cur];   /* this batch's camera is the next one's last */
-    if (s_mv_cm.lok) memcpy(s_mv_cm.lcam, s_mv_cm.cam[s_mv_cur], sizeof s_mv_cm.lcam);
+    if (s_mv_cm.lok) { memcpy(s_mv_cm.lcam, s_mv_cm.cam[s_mv_cur], sizeof s_mv_cm.lcam); s_mv_cm.lt = s_mv_cm.t[s_mv_cur]; }
     if (b->nq >= MV_SCENE_MIN) {
         s_mv_cm.sn = me;
         mv_cm_scene();
@@ -650,9 +669,9 @@ static void mv_batch_end(void)
                         " are within 1 cm of its step, a %.3f step a scene, %u camera cuts, %u scenes after batches with no scene%c",
                         100.0 * s_mv_cm.same_s / s_mv_cm.scenes, 100.0 * s_mv_cm.within_s / s_mv_cm.scenes,
                         s_mv_cm.mag_s / s_mv_cm.scenes, s_mv_cm.cuts, s_mv_cm.gaps, 10);
-            fprintf(stderr, "[MV] camera turn a batch, degrees: <0.5 %u, <1 %u, <2 %u, <4 %u, <8 %u, <25 %u, a cut %u%c",
-                    s_mv_cm.turn[0], s_mv_cm.turn[1], s_mv_cm.turn[2], s_mv_cm.turn[3], s_mv_cm.turn[4], s_mv_cm.turn[5], s_mv_cm.turn[6], 10);
-            memset(s_mv_cm.turn, 0, sizeof s_mv_cm.turn);
+            fprintf(stderr, "[MV] camera turn a batch, degrees: <0.5 %u, <1 %u, <2 %u, <4 %u, <8 %u, <25 or more %u, a cut %u (%u let through by the rate)%c",
+                    s_mv_cm.turn[0], s_mv_cm.turn[1], s_mv_cm.turn[2], s_mv_cm.turn[3], s_mv_cm.turn[4], s_mv_cm.turn[5], s_mv_cm.turn[6], s_mv_cm.widened, 10);
+            memset(s_mv_cm.turn, 0, sizeof s_mv_cm.turn); s_mv_cm.widened = 0;
             s_mv_cm.scenes = s_mv_cm.cuts = s_mv_cm.gaps = 0; s_mv_cm.same_s = s_mv_cm.within_s = s_mv_cm.mag_s = 0.0;
             memset(&s_mv_st, 0, sizeof s_mv_st);
         }
