@@ -149,6 +149,28 @@ int main(void)
         assert(r.rate_mhz == was);
     }
 
+    /* the hold on the drawn rate with V-Sync on (unset, 1, even, vrr) only, never with it off */
+    assert(fg_auto_hold_us(144000, "0") == 0);
+    assert(fg_auto_hold_us(144000, NULL) == fg_auto_limit_us(144000) && fg_auto_limit_us(144000) > 0);
+    assert(fg_auto_hold_us(144000, "") > 0);
+    assert(fg_auto_hold_us(144000, "1") > 0);
+    assert(fg_auto_hold_us(144000, "even") > 0);
+    assert(fg_auto_hold_us(144000, "vrr") > 0);
+
+    /* a gap: more than 100 ms between two game frames (exactly 100 ms is not one); none before the first frame */
+    assert(fg_gap(1, 1 + FG_GAP_US + 1));
+    assert(!fg_gap(1, 1 + FG_GAP_US));
+    assert(!fg_gap(1, 1 + 16667));
+    assert(!fg_gap(0, 5000000));
+
+    /* DLSS frame generation stays on through 60 game frames without inputs in a row, not the 61st; the rule never
+     * turns it on */
+    assert(fg_noinput_keep(1, 0));
+    assert(fg_noinput_keep(1, FG_NOINPUT_KEEP - 1));
+    assert(!fg_noinput_keep(1, FG_NOINPUT_KEEP));
+    assert(!fg_noinput_keep(0, 0));
+    assert(FG_NOINPUT_KEEP == 60 && FG_GAP_US == 100000);
+
     printf("test_rsx_fg_auto: ok\n");
     return 0;
 }

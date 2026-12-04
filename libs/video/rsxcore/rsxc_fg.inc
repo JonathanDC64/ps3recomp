@@ -963,6 +963,8 @@ static void fgm_why(int expected, int no_inputs)
     if (!expected) {
         why = s_fgm.why;   /* (a repaint, or off: what was said stays) */
         if (!fg_wanted()) why = FG_WHY_NONE;
+        else if (fgm_menu_up()) why = FG_WHY_MENU;   /* (the menu opened while the game draws nothing: repaints only) */
+        else if (why == FG_WHY_MENU) why = FG_WHY_NO_INPUTS;   /* (it closed, and the game has not drawn since) */
     } else if (s_hdr.active) {
         why = FG_WHY_HDR;
     } else if (s_fgm.held < 2) {
