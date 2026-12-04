@@ -34,10 +34,14 @@ static int knob_present(void)   { static int v = -1; PS3_KNOB(v, ps3_env_int("RS
  * then 16x16 targets the title reads back) must keep its texel counts.
  * Each target keeps its guest size (w, h; what matching and
  * the guest's viewport use) and its host size (hw, hh; the resource). */
+static int up_on(void);            /* (rsxc_up.inc: RSX_UPSCALE) */
+static u32 up_scale_wanted(void);
 static u32 rsx_scale_wanted(void)
 {
     static int p = -1;
     PS3_KNOB(p, ps3_env_int("RSX_SCALE", 100));
+    const u32 up = up_scale_wanted();   /* RSX_UPSCALE: the scale it derives from the UI's size, else 0 */
+    if (up) return up;
     return (u32)(p < 50 ? 50 : p > 800 ? 800 : p);
 }
 static u32 s_scale_pct;   /* the scale the targets are at */

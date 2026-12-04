@@ -27,8 +27,9 @@ extern "C" {
 #endif
 
 /* The calls' version; bumped when a call or DesDlssEval changes. The renderer
- * refuses a bridge that says another number. */
-#define DES_DLSS_API 1
+ * refuses a bridge that says another number. 2: render and output sizes
+ * (DLSS below native: w x h in, out_w x out_h out) and a quality percent. */
+#define DES_DLSS_API 2
 
 /* des_dlss_create's flags. */
 #define DES_DLSS_HDR            1u   /* the colour is linear and may go above 1 (an FP16 scene) */
@@ -44,7 +45,8 @@ typedef struct DesDlssEval {
     void*    depth;    /* ID3D12Resource*: depth (any one-channel format), same state */
     void*    motion;   /* ID3D12Resource*: motion vectors, same state; stored * mv_x / mv_y is in pixels, pointing to the previous frame */
     void*    out;      /* ID3D12Resource*: the result, an unordered-access texture in UNORDERED_ACCESS */
-    unsigned w, h;     /* render size (here also the output size) */
+    unsigned w, h;     /* render size */
+    unsigned out_w, out_h;   /* output size (the size of out; the feature's) */
     float    jit_x, jit_y;   /* this frame's jitter, in render pixels */
     float    mv_x, mv_y;     /* the motion vectors' scale to pixels (never 0) */
     float    frame_ms;       /* time since the last frame, milliseconds */
@@ -60,10 +62,14 @@ int des_dlss_api(void);
  * run here (an RTX GPU and a driver that has it); 0: not (des_dlss_why says why). */
 int des_dlss_init(void* d3d12_device, const wchar_t* ngx_dir, const wchar_t* data_dir);
 
-/* Makes the feature for w x h, DLAA (the output as big as the input), on the
- * command list (an ID3D12GraphicsCommandList*), which records the work.
- * flags: DES_DLSS_*. 1: made. */
-int des_dlss_create(void* cmd_list, unsigned w, unsigned h, unsigned flags);
+/* Makes the feature for the render size w x h and the output size out_w x
+ * out_h, on the command list (an ID3D12GraphicsCommandList*), which records
+ * the work. pct: the render size as a percent of the output's, which picks
+ * DLSS's quality value: 100 DLAA (the sizes are equal), 67 and above Quality,
+ * 58 Balanced, 50 Performance, 33 Ultra Performance; another percent the
+ * nearest of those. flags: DES_DLSS_*. 1: made. */
+int des_dlss_create(void* cmd_list, unsigned w, unsigned h, unsigned out_w, unsigned out_h, unsigned pct,
+                    unsigned flags);
 
 /* One frame, recorded on e->cmd. 1: recorded. */
 int des_dlss_eval(const DesDlssEval* e);

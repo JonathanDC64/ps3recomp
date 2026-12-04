@@ -29,8 +29,16 @@
  * screen of T's kind, the title) splits at op 0, so all of it draws at the
  * UI's size; a run of them keeps T at T' with no split pass (ui_pick_2d).
  *
+ * RSX_UPSCALE (rsxc_up.inc) turns the split on by itself (window mode, or the
+ * fixed size when RSX_UI_RES gives one) and makes the render scale follow it.
+ * So does RSX_FG with RSX_AA=4 (rsxc_fg.inc): frame generation takes the
+ * HUD-less picture from T' at the split, before the HUD is drawn.
+ *
  * Not done yet (docs/194 item 13): the sprite-edge clamp and the mip bias
  * take the frame's scale, not the draw's target's; RSX_UI_BEFORE_FP. */
+
+static void up_ui_known(void);   /* (rsxc_up.inc: the UI size the display buffers are at) */
+static int fg_ui_wants(void);    /* (rsxc_fg.inc: RSX_FG's frame generation is running) */
 
 #define UI_RES_HOLD 10
 #define UI_RES_CAP  (3840u * 2160u)
@@ -53,8 +61,10 @@ static int ui_mode(void)
             s_ui_mode = 2; s_ui_fw = w; s_ui_fh = h;
         } else if (e && atoi(e) == 1)
             s_ui_mode = 1;
+        if (!s_ui_mode && up_on()) s_ui_mode = 1;   /* RSX_UPSCALE needs the split (rsxc_up.inc) */
     }
-    return s_ui_mode;
+    /* RSX_FG: the HUD-less picture for frame generation is T' at the split (not in the cache: it follows the swap chain's start) */
+    return s_ui_mode ? s_ui_mode : fg_ui_wants() ? 1 : 0;
 }
 static int ui_on(void) { return ui_mode() != 0; }
 static int knob_ui_log(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_UI_LOG", 1)); return v; }
@@ -133,6 +143,7 @@ static void ui_res_apply(void)
             }
         }
         was_on = ui_on();
+        up_ui_known();
         return;
     }
     if (ui_mode() == 1) {   /* a window size: only once it held */
@@ -163,6 +174,7 @@ static void ui_res_apply(void)
         abort();
     }
     blit_srvs_write();
+    up_ui_known();
 }
 
 /* Where this batch's split goes: T's slot and *before (the op it runs before),

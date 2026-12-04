@@ -52,6 +52,13 @@
  * batch's half (every slot written, see taa_run) and the out pass the AA
  * table. With RSX_AA other than 4 nothing here runs.
  *
+ * With RSX_UPSCALE (rsxc_up.inc) the render size is T's and the output size
+ * the UI's (the split's target T', rsxc_ui.inc): the context takes both
+ * (maxRenderSize, maxUpscaleSize; it is made again when either moves), out is
+ * made at the output size, and the dispatch gets renderSize and upscaleSize
+ * (the jitter's length is FSR's phase count, jit_apply). Pass 4 is then up_land,
+ * after the split, into T' (RGB), not into T.
+ *
  * RSX_FFX_DIR=<folder> (the DLLs' place); RSX_FFX_VERSION=<name prefix>;
  * RSX_FFX_SHARP=<0..1> (default 0.5; off or 0: no sharpening; FSR's RCAS pass);
  * RSX_FFX_JSIGN=-1 (tests: both jitter offsets flipped, if a picture shimmers);
@@ -98,11 +105,11 @@ static struct {
     uint64_t             ver_id;
     char                 ver_name[64];
     ffxContext           ctx;
-    u32                  cw, ch, cfl;         /* the context's size and flags */
-    int                  xfail;               /* a context could not be made for xw, xh, xfl: not again */
-    u32                  xw, xh, xfl;
-    int                  dfail;               /* a dispatch failed at dw x dh: TAA until the size changes */
-    u32                  dw, dh;
+    u32                  cw, ch, cow, coh, cfl;   /* the context's render size, output size and flags */
+    int                  xfail;               /* a context could not be made for xw, xh, xow, xoh, xfl: not again */
+    u32                  xw, xh, xow, xoh, xfl;
+    int                  dfail;               /* a dispatch failed at dw x dh (into dow x doh): TAA until the size changes */
+    u32                  dw, dh, dow, doh;
     /* the creation descriptions stay alive as long as the context does */
     struct ffxCreateContextDescUpscale        cd;
     struct ffxCreateContextDescUpscaleVersion vd;
@@ -110,13 +117,13 @@ static struct {
     struct ffxOverrideVersion                 ov;
     gpu_pipeline         lin, out[2];         /* out: RGBA8 and FP16 T */
     int                  pfail;
-    gpu_texture          tex[2];              /* lin (a target), out (a storage image) */
+    gpu_texture          tex[2];              /* lin (a target, the render size), out (a storage image, the output size) */
     gpu_view             lin_rtv;
     gpu_state            st[2];
-    u32                  tw, th;
+    u32                  tw, th, tow, toh;
     int                  tmade;
-    int                  lvalid;              /* the last FSR run's size and format are known */
-    u32                  lw, lh, lfmt;
+    int                  lvalid;              /* the last FSR run's sizes and format are known */
+    u32                  lw, lh, low, loh, lfmt;
     int                  t_valid;
     LARGE_INTEGER        t_last;
     int                  msgs;                /* AMD's messages printed */
@@ -309,19 +316,21 @@ static u32 ffx_ctx_flags(const SceneCam* sc, int fp16)
     return f;
 }
 
-/* The context for w x h and flags fl (made again when they change). 1 when it is there. */
-static int ffx_context(void* dev, u32 w, u32 h, u32 fl)
+/* The context for the render size w x h, the output size ow x oh (the same for
+ * native AA; the UI's with RSX_UPSCALE) and flags fl (made again when they
+ * change). 1 when it is there. */
+static int ffx_context(void* dev, u32 w, u32 h, u32 ow, u32 oh, u32 fl)
 {
     if (s_ffx.ctx) {
-        if (s_ffx.cw == w && s_ffx.ch == h && s_ffx.cfl == fl) return 1;
+        if (s_ffx.cw == w && s_ffx.ch == h && s_ffx.cow == ow && s_ffx.coh == oh && s_ffx.cfl == fl) return 1;
         ffx_idle();
         s_ffx.destroy(&s_ffx.ctx, NULL);
         s_ffx.ctx = NULL;
         s_ffx.lvalid = 0;
     }
-    if (s_ffx.xfail && s_ffx.xw == w && s_ffx.xh == h && s_ffx.xfl == fl) return 0;
+    if (s_ffx.xfail && s_ffx.xw == w && s_ffx.xh == h && s_ffx.xow == ow && s_ffx.xoh == oh && s_ffx.xfl == fl) return 0;
     s_ffx.xfail = 1;   /* until it is made */
-    s_ffx.xw = w; s_ffx.xh = h; s_ffx.xfl = fl;
+    s_ffx.xw = w; s_ffx.xh = h; s_ffx.xow = ow; s_ffx.xoh = oh; s_ffx.xfl = fl;
     memset(&s_ffx.cd, 0, sizeof s_ffx.cd);
     memset(&s_ffx.vd, 0, sizeof s_ffx.vd);
     memset(&s_ffx.bd, 0, sizeof s_ffx.bd);
@@ -329,8 +338,10 @@ static int ffx_context(void* dev, u32 w, u32 h, u32 fl)
     s_ffx.cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     s_ffx.cd.header.pNext = &s_ffx.vd.header;
     s_ffx.cd.flags = fl;
-    s_ffx.cd.maxRenderSize.width = s_ffx.cd.maxUpscaleSize.width = w;
-    s_ffx.cd.maxRenderSize.height = s_ffx.cd.maxUpscaleSize.height = h;
+    s_ffx.cd.maxRenderSize.width = w;
+    s_ffx.cd.maxRenderSize.height = h;
+    s_ffx.cd.maxUpscaleSize.width = ow;
+    s_ffx.cd.maxUpscaleSize.height = oh;
     s_ffx.cd.fpMessage = ffx_msg;
     s_ffx.vd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
     s_ffx.vd.header.pNext = &s_ffx.bd.header;
@@ -346,13 +357,13 @@ static int ffx_context(void* dev, u32 w, u32 h, u32 fl)
         static int said;
         if (!said) {
             said = 1;
-            printf("[FSR] the FidelityFX context could not be made (code %u) at %ux%u: TAA instead\n",
-                   (unsigned)rc, w, h);
+            printf("[FSR] the FidelityFX context could not be made (code %u) at %ux%u -> %ux%u: TAA instead\n",
+                   (unsigned)rc, w, h, ow, oh);
         }
         return 0;
     }
     s_ffx.ctx = ctx;
-    s_ffx.cw = w; s_ffx.ch = h; s_ffx.cfl = fl;
+    s_ffx.cw = w; s_ffx.ch = h; s_ffx.cow = ow; s_ffx.coh = oh; s_ffx.cfl = fl;
     s_ffx.xfail = 0;
     return 1;
 }
@@ -427,14 +438,15 @@ static int ffx_tex_make(int i, u32 w, u32 h)
     return 1;
 }
 
-/* lin and out at w x h (made again when the size changes). */
-static int ffx_targets(u32 w, u32 h)
+/* lin at w x h (the render size) and out at ow x oh (the output size; made
+ * again when a size changes). */
+static int ffx_targets(u32 w, u32 h, u32 ow, u32 oh)
 {
-    if (s_ffx.tw == w && s_ffx.th == h) return s_ffx.tmade;
-    s_ffx.tw = w; s_ffx.th = h;
+    if (s_ffx.tw == w && s_ffx.th == h && s_ffx.tow == ow && s_ffx.toh == oh) return s_ffx.tmade;
+    s_ffx.tw = w; s_ffx.th = h; s_ffx.tow = ow; s_ffx.toh = oh;
     s_ffx.lvalid = 0;
-    s_ffx.tmade = ffx_tex_make(0, w, h) && ffx_tex_make(1, w, h);
-    if (!s_ffx.tmade) printf("[FSR] no %ux%u targets: TAA instead\n", w, h);
+    s_ffx.tmade = ffx_tex_make(0, w, h) && ffx_tex_make(1, ow, oh);
+    if (!s_ffx.tmade) printf("[FSR] no %ux%u -> %ux%u targets: TAA instead\n", w, h, ow, oh);
     return s_ffx.tmade;
 }
 
@@ -511,8 +523,13 @@ static void ffx_count(int reset, int failed)
  * and jit this batch's jitter in T's pixels (RfJob's jit: positive x right,
  * positive y down, as rsxc_jit.inc moves the draws). Leaves T in
  * RENDER_TARGET, its depth and the velocity target as they were; the caller
- * binds the batch's state again. 1 when it ran (0: the caller runs TAA). */
-static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok)
+ * binds the batch's state again. 1 when it ran (0: the caller runs TAA).
+ * ow x oh: 0 for native AA (the output is T's size and the out pass writes
+ * into T), else the UI's size (RSX_UPSCALE): FSR upscales T's picture into
+ * s_ffx.tex[1] at that size, nothing is written into T, and s_up.pend is set
+ * for up_land to put it into T' after the split. */
+static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok,
+                   u32 ow, u32 oh)
 {
     (void)par;
     if (!rc_be_ffx || !ffx_load()) return 0;
@@ -524,10 +541,13 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
         !taa_ready() || !taa_targets(r->hw, r->hh))
         return 0;
     const u32 w = r->hw, h = r->hh;
-    if (s_ffx.dfail && (s_ffx.dw != w || s_ffx.dh != h)) s_ffx.dfail = 0;
+    const int up = ow && oh;   /* RSX_UPSCALE: the output at the UI's size, not into T */
+    const u32 uw = up ? ow : w, uh = up ? oh : h;
+    if (s_ffx.dfail && (s_ffx.dw != w || s_ffx.dh != h || s_ffx.dow != uw || s_ffx.doh != uh)) s_ffx.dfail = 0;
     if (s_ffx.dfail) return 0;
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
-    if (!dev || !ffx_version(dev) || !ffx_ready() || !ffx_targets(w, h) || !ffx_context(dev, w, h, ffx_ctx_flags(sc, fp16)))
+    if (!dev || !ffx_version(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh) ||
+        !ffx_context(dev, w, h, uw, uh, ffx_ctx_flags(sc, fp16)))
         return 0;
     if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
     void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
@@ -547,7 +567,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     gpu_cmd* const c = s_rc_cmd;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h;
     const int reset = !(s_taa.hok && mv_far && s_taa.by == 4 && s_ffx.lvalid && s_ffx.lw == w && s_ffx.lh == h &&
-                        s_ffx.lfmt == r->dxgi);
+                        s_ffx.low == uw && s_ffx.loh == uh && s_ffx.lfmt == r->dxgi);
     const u32 at3 = smaa_srv(), at1 = aa_srv();   /* (s_rf_par's: this batch's half) */
     const gpu_state zst = s_zeta[sc->z].st, vst = s_mvt.st;
     zeta_transition(sc->z, GPU_STATE_PIXEL_SHADER_RESOURCE);
@@ -596,7 +616,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
                        s_zeta[sc->z].st);
     dd.motionVectors = ffx_res(res_mot, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, w, h,
                                FFX_API_RESOURCE_USAGE_READ_ONLY, s_taa.st[0]);
-    dd.output = ffx_res(res_out, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, w, h, FFX_API_RESOURCE_USAGE_UAV,
+    dd.output = ffx_res(res_out, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, uw, uh, FFX_API_RESOURCE_USAGE_UAV,
                         s_ffx.st[1]);
     dd.jitterOffset.x = jo[0] * jsign;
     dd.jitterOffset.y = jo[1] * jsign;
@@ -605,8 +625,10 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     s_ffx.last_reset = reset;
     dd.motionVectorScale.x = (float)w;
     dd.motionVectorScale.y = (float)h;
-    dd.renderSize.width = dd.upscaleSize.width = w;
-    dd.renderSize.height = dd.upscaleSize.height = h;
+    dd.renderSize.width = w;
+    dd.renderSize.height = h;
+    dd.upscaleSize.width = uw;
+    dd.upscaleSize.height = uh;
     dd.enableSharpening = sharp > 0.0f;
     dd.sharpness = sharp;
     dd.frameTimeDelta = dt;
@@ -623,10 +645,10 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
         static int said;
         if (!said) {
             said = 1;
-            printf("[FSR] the FidelityFX dispatch failed (code %u) at %ux%u: TAA instead\n", (unsigned)rc, w, h);
+            printf("[FSR] the FidelityFX dispatch failed (code %u) at %ux%u -> %ux%u: TAA instead\n", (unsigned)rc, w, h, uw, uh);
         }
         s_ffx.dfail = 1;
-        s_ffx.dw = w; s_ffx.dh = h;
+        s_ffx.dw = w; s_ffx.dh = h; s_ffx.dow = uw; s_ffx.doh = uh;
         zeta_transition(sc->z, zst);
         if (vel) mvt_state(c, vst);
         s_ffx.lvalid = 0;
@@ -634,24 +656,58 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     }
     /* FSR set its own descriptor heap, compute root signature and pipeline. */
     gpu_cmd_set_table_pools(c, s_rc_srv_pool, s_rc_samp_pool);
-    /* 4. out, into T (RGB only) */
-    off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
-    taa_draw(c, r->rtv, w, h, s_taa.lay1, s_ffx.out[fp16], at1, k);
+    if (up) {   /* 4. out: later, into T' (up_land); T is left as it is */
+        s_up.pend = 1; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
+    } else {
+        /* 4. out, into T (RGB only) */
+        off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
+        taa_draw(c, r->rtv, w, h, s_taa.lay1, s_ffx.out[fp16], at1, k);
+    }
     zeta_transition(sc->z, zst);
     if (vel) mvt_state(c, vst);
     s_taa.hok = 1;
     s_taa.by = 4;
     s_ffx.lvalid = 1;
-    s_ffx.lw = w; s_ffx.lh = h; s_ffx.lfmt = r->dxgi;
+    s_ffx.lw = w; s_ffx.lh = h; s_ffx.low = uw; s_ffx.loh = uh; s_ffx.lfmt = r->dxgi;
     return 1;
+}
+
+/* RSX_UPSCALE, after the split (ui_split made T' and the slot t points at it):
+ * the upscaler's picture (s_ffx.tex[1], at the UI's size, in sRGB again for an
+ * RGBA8 T) into T''s RGB. The split's own scale of T stays under it as the
+ * fallback and gives T' its alpha (what the title keeps there, the depth of
+ * field's mask), which the pass leaves alone. Why here, and not at the AA
+ * op: T is untouched by the upscaler, and everything drawn into T up to the
+ * split went into what it upscaled (rf_vp_pass moves the upscaler's op to the
+ * split's). The caller binds the batch's state again. */
+static void up_land(gpu_cmd* c, int t)
+{
+    s_up.pend = 0;
+    OffRT* r = &s_d3d.off_rt[t];
+    if (!r->ui_in || r->hw != s_up.ow || r->hh != s_up.oh) {   /* (the split did not give the slot a T' of that size) */
+        static int said;
+        if (!said) { said = 1; printf("[UPSCALE] the split's target is not %ux%u: the plain scale stays\n", s_up.ow, s_up.oh); }
+        return;
+    }
+    gpu_cmd_set_table_pools(c, s_rc_srv_pool, s_rc_samp_pool);   /* (the split pass had its own) */
+    const u32 at1 = aa_srv();
+    srv_write(at1, s_ffx.tex[1], TAA_FMT, GPU_SWIZZLE_IDENTITY);
+    float k[32];
+    memset(k, 0, sizeof k);
+    k[19] = s_up.fp16 ? 1.0f : 0.0f;
+    off_rt_transition(t, GPU_STATE_RENDER_TARGET);
+    taa_draw(c, r->rtv, r->hw, r->hh, s_taa.lay1, s_ffx.out[s_up.fp16], at1, k);
 }
 
 #else  /* !_WIN32 */
 
-static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok)
+static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok,
+                   u32 ow, u32 oh)
 {
-    (void)sc; (void)par; (void)jit; (void)mv_m; (void)mv_far; (void)vel; (void)hok;
+    (void)sc; (void)par; (void)jit; (void)mv_m; (void)mv_far; (void)vel; (void)hok; (void)ow; (void)oh;
     return rc_be_ffx && 0;   /* (FidelityFX's D3D12 DLLs: Windows only) */
 }
+
+static void up_land(gpu_cmd* c, int t) { (void)c; (void)t; s_up.pend = 0; }
 
 #endif
