@@ -238,6 +238,30 @@ static void rf_vp_pass(RfJob* const j)
                 if (ui_t >= 0 || j->n >= AA_MIN_SCENE)   /* (not the one-op batches) */
                     ui_log(ui_t, ui_before, j->n);
             }
+            /* RSX_UPSCALE with FSR or DLSS (rsxc_up.inc): the upscaler takes
+             * T's picture at the render size and makes the UI-sized one in its
+             * own target, which up_land puts into T' right after the split.
+             * It runs where the split does, so that what is drawn into T
+             * between aa_pick's op and the split (the split is held past the
+             * depth-tested and MRT draws into T) is in what it upscales. A
+             * batch whose split does not come, or does not come on T, gets
+             * the title's native AA (TAA) at the render size and the plain
+             * scale, as RSX_UPSCALE with RSX_AA=3 does. */
+            u32 up_w = 0, up_h = 0;
+            int up_skip = 0;   /* FSR and DLSS are not asked this batch: TAA runs */
+            s_up.pend = 0;
+            if (taa && ui_t >= 0 && ui_t == aa_t && up_on() && aa_mode() >= 4) {
+                if (ui_before > aa_before) aa_before = ui_before;
+                up_w = s_d3d.host_w; up_h = s_d3d.host_h;
+            } else if (taa && up_on() && aa_mode() >= 4) {
+                up_skip = 1;   /* (not natively at the render size: that remakes their context every other batch) */
+                static int said;
+                if (!said) {
+                    said = 1;
+                    printf("[UPSCALE] no split on the scene's target in a batch: TAA at the render size, scaled plainly "
+                           "(said once)\n");
+                }
+            }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
              * frame, so a draw's binds look nothing up (today's took gh_base and
@@ -270,8 +294,8 @@ static void rf_vp_pass(RfJob* const j)
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if ((taa && ((aa_mode() == 4 && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
-                                 (aa_mode() == 5 && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
+                    if ((taa && ((aa_mode() == 4 && !up_skip && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
+                                 (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
                                  taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
                 }
@@ -306,14 +330,25 @@ static void rf_vp_pass(RfJob* const j)
                  * state: the VP pass's goes back as after a submit split, and
                  * the next draw binds its targets again (cur_rt -2). */
                 if (ui_t >= 0 && d >= ui_before) {
-                    if (ui_split(rc, ui_t)) {
+                    const int split_ok = ui_split(rc, ui_t);
+                    int redo = 0;
+                    if (!split_ok && s_up.pend && !s_d3d.off_rt[ui_t].ui_in) {
+                        /* RSX_UPSCALE: the split failed after the upscaler ran, and T is still
+                         * the raw render: TAA on it now, and the upscaler's history starts again */
+                        s_up.pend = 0;
+                        up_forget();
+                        redo = taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok);
+                    }
+                    if (split_ok || redo) {
+                        if (s_up.pend) up_land(rc, ui_t);   /* RSX_UPSCALE: the upscaler's picture into T' */
                         vp_pass_binds(rc, vpso, j);
                         vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
                         vf_lo = 0; vf_in = s_vf_cap;
-                        ui_done = ui_t;
+                        if (split_ok) ui_done = ui_t;
                         cur_rt = -2;
                     } else if (s_d3d.off_rt[ui_t].ui_in)
                         ui_done = ui_t;   /* already at T': a 2D frame after another */
+                    s_up.pend = 0;
                     ui_t = -1;
                 }
                 if (mb_done) {   /* the blur drew T in place of the title's draw */
@@ -1659,6 +1694,7 @@ static void render_frame(void)
       s_fl_store_ms = (double)(_w2.QuadPart - _w1.QuadPart) * 1000.0 / (double)_f.QuadPart; }
     rsx_scale_apply();
     ui_res_apply();              /* RSX_UI_RES: the display buffers at the UI's size (rsxc_ui.inc) */
+    up_batch();                  /* RSX_UPSCALE: its line (rsxc_up.inc) */
     hdr_batch_start();           /* the targets HDR promotes in this batch */
     rc_grave_release();          /* what the previous frame dropped (step C8a: the one grave) */
     rc_ring_release();           /* the rings it outgrew (step C2) */

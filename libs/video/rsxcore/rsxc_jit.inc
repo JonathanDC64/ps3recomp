@@ -35,6 +35,7 @@
 #define JIT_LOG_EVERY 300u
 
 static int taa_wants(void);   /* (rsxc_taa.inc: RSX_AA=3 turns the jitter on, 8 phases, unless RSX_JITTER is set) */
+static u32 up_phases(u32 w, u32 h);   /* (rsxc_up.inc: while upscaling with FSR or DLSS, FSR's phase count) */
 static int knob_jitter(void)
 {
     static int v = -1;
@@ -120,7 +121,10 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
           o[0] = on ? (float)a : 0.0f; o[1] = on ? (float)b : 0.0f;
       }
       else {
-          const u32 len = ph == 1 ? 8u : (u32)(ph > 64 ? 64 : ph < 2 ? 2 : ph);
+          u32 len = ph == 1 ? 8u : (u32)(ph > 64 ? 64 : ph < 2 ? 2 : ph);
+          { static const char* ej; PS3_KNOB(ej, getenv("RSX_JITTER"));
+            const u32 up = ej && *ej ? 0u : up_phases(thw, thh);   /* RSX_UPSCALE: FSR's length (rsxc_up.inc) */
+            if (up) len = up; }
           const u32 k = s_jit.i++ % len + 1u;   /* (point 0 is the centre: skipped) */
           o[0] = jit_halton(k, 2u) - 0.5f;
           o[1] = jit_halton(k, 3u) - 0.5f;
