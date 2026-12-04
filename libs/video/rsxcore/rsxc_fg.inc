@@ -808,7 +808,7 @@ static void fgm_update(void)
         const int mode = rc_display_mode_mhz(), meas = rc_display_refresh_mhz();
         const int refresh = mode <= 0 ? meas : meas > mode && meas <= mode + mode / 100 ? meas : mode;
         const int cap = fg_cap_mhz(getenv("DES_FPS"), getenv("DES_VSYNC"), refresh, mode);
-        int cand = fg_auto_multiplier(refresh, cap, most);
+        int cand = fg_auto_multiplier(refresh, cap, most, s_fgm.gate_on ? s_fgm.gate.rate_mhz : 0, s_fgm.held);
         s_fgm.refresh_mhz = refresh;
         s_fgm.cap_mhz = cap;
         s_fgm.pick = cand;

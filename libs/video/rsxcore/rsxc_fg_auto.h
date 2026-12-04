@@ -35,13 +35,24 @@ enum {
 /* The game's own frame rate: the PS3's vblank, 59.94 Hz, and its 30 fps mode flips every other one. */
 #define FG_PS3_VBLANK_MHZ 59940
 
-/* The multiplier Auto wants: 0 for none, else 2 up to `most` (the engine's: FSR 2, DLSS the GPU's most).
+/* Auto makes 3x or more only for a game that draws 45 fps or more: below that, at most 2x (a 30 fps cap: 2x,
+ * 60 shown, never 4x). A fixed amount (RSX_FG_MULT) still forces more. With a cap the cap is the drawn rate;
+ * with none the measured one. Once 3x or more is in force the rate has to fall under FG_AUTO_MULTI_KEEP_MHZ to
+ * leave it, so a game near 45 does not flap. */
+#define FG_AUTO_MULTI_MHZ      45000
+#define FG_AUTO_MULTI_KEEP_MHZ 42000
+
+/* The multiplier Auto wants: 0 for none, else 2 up to `most` (the engine's: FSR 2, DLSS the GPU's most; 2 when the
+ * game draws under 45 fps).
  * refresh_mhz: the display (0: not known, taken as 60 Hz). cap_mhz: the game's frame rate cap, 0 for none
- * (unlocked): uncapped takes 2x from 120 Hz, with the drawn rate held (fg_auto_limit_us). */
-static inline int fg_auto_multiplier(int refresh_mhz, int cap_mhz, int most)
+ * (unlocked): uncapped takes 2x from 120 Hz, with the drawn rate held (fg_auto_limit_us). drawn_mhz: the rate the
+ * game draws at when it has no cap (0: not known, no limit from it). prev: the multiplier in force now (0: none). */
+static inline int fg_auto_multiplier(int refresh_mhz, int cap_mhz, int most, int drawn_mhz, int prev)
 {
     const int64_t r = refresh_mhz > 0 ? refresh_mhz : 60000;
     if (most < 2) return 0;
+    const int rate = cap_mhz > 0 ? cap_mhz : drawn_mhz;
+    if (most > 2 && rate > 0 && rate < (prev >= 3 ? FG_AUTO_MULTI_KEEP_MHZ : FG_AUTO_MULTI_MHZ)) most = 2;
     if (cap_mhz <= 0) return r * FG_AUTO_SLACK_NUM >= 120000LL * FG_AUTO_SLACK_DEN ? 2 : 0;
     for (int m = most; m >= 2; m--)
         if ((int64_t)cap_mhz * m * FG_AUTO_SLACK_DEN <= r * FG_AUTO_SLACK_NUM) return m;
