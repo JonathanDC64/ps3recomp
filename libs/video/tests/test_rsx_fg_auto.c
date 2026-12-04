@@ -195,6 +195,44 @@ int main(void)
     assert(fg_auto_multiplier(144000, fg_cap_mhz("30", "even", 144000, 144000), 6, 0, 0) == 2);
     assert(fg_auto_multiplier(144000, fg_cap_mhz("30", "even", 144000, 144000), 4, 0, 0) == 2);
 
+    /* the 45 fps rule counts what the game DRAWS: with a cap the lower of the cap and the measured rate */
+    assert(fg_auto_multiplier(240000, 60000, 4, 40000, 0) == 2);   /* capped at 60 on 240 Hz, drawing 40: 2x, not 4x */
+    assert(fg_auto_multiplier(240000, 60000, 4, 58000, 0) == 4);   /* drawing 58: 4x */
+    assert(fg_auto_multiplier(240000, 60000, 4, 0, 0) == 4);       /* nothing measured yet: the cap stands for it */
+    assert(fg_auto_multiplier(240000, 60000, 4, 70000, 0) == 4);   /* (a measurement over the cap: the cap) */
+    assert(fg_auto_multiplier(180000, 60000, 4, 44000, 3) == 3);   /* in force: 44 is over the 42 to leave, stays */
+    assert(fg_auto_multiplier(180000, 60000, 4, 44000, 0) == 2);   /* not in force: 44 is under the 45 to enter */
+    assert(fg_auto_multiplier(180000, 60000, 4, 45000, 0) == 3);
+    assert(fg_auto_multiplier(180000, 60000, 4, 41000, 3) == 2);   /* under 42: back to 2x */
+    /* ... fed by 1 s windows of the scene frames drawn */
+    {
+        FgRate r;
+        memset(&r, 0, sizeof r);
+        double drawn = 0;
+        int64_t t = 0;
+        for (int i = 0; i < 25; i++) {   /* 2.5 s at 40 fps */
+            drawn += 4.0;
+            t += 100000;
+            fg_rate_step(&r, t, (uint64_t)drawn);
+        }
+        assert(r.rate_mhz > 38000 && r.rate_mhz < 42000);
+        assert(fg_auto_multiplier(240000, 60000, 4, r.rate_mhz, 0) == 2);
+        for (int i = 0; i < 26; i++) {   /* 2.6 s at 58 (windows end at 1.1 s, 2.1 s ...: the last two are 58) */
+            drawn += 5.8;
+            t += 100000;
+            fg_rate_step(&r, t, (uint64_t)drawn);
+        }
+        assert(r.rate_mhz > 56000 && r.rate_mhz < 60000);
+        assert(fg_auto_multiplier(240000, 60000, 4, r.rate_mhz, 2) == 4);
+        const int was = r.rate_mhz;
+        for (int i = 0; i < 20; i++) {   /* a pause (loading): under 8 frames a window, not judged, the rate stays */
+            drawn += 0.2;
+            t += 100000;
+            fg_rate_step(&r, t, (uint64_t)drawn);
+        }
+        assert(r.rate_mhz == was);
+    }
+
     gate_tests();
     printf("test_rsx_fg_auto: ok\n");
     return 0;

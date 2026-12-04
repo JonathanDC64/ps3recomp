@@ -35,10 +35,11 @@ enum {
 /* The game's own frame rate: the PS3's vblank, 59.94 Hz, and its 30 fps mode flips every other one. */
 #define FG_PS3_VBLANK_MHZ 59940
 
-/* Auto makes 3x or more only for a game that draws 45 fps or more: below that, at most 2x (a 30 fps cap: 2x,
- * 60 shown, never 4x). A fixed amount (RSX_FG_MULT) still forces more. With a cap the cap is the drawn rate;
- * with none the measured one. Once 3x or more is in force the rate has to fall under FG_AUTO_MULTI_KEEP_MHZ to
- * leave it, so a game near 45 does not flap. */
+/* Auto makes 3x or more only for a game that DRAWS 45 fps or more: below that, at most 2x (a 30 fps cap: 2x,
+ * 60 shown, never 4x). A fixed amount (RSX_FG_MULT) still forces more. The rate is the one measured (drawn_mhz);
+ * with a cap it is the lower of the cap and the measured one (a game under its cap draws less than the cap says),
+ * and the cap alone while nothing is measured yet. Once 3x or more is in force the rate has to fall under
+ * FG_AUTO_MULTI_KEEP_MHZ to leave it, so a game near 45 does not flap. */
 #define FG_AUTO_MULTI_MHZ      45000
 #define FG_AUTO_MULTI_KEEP_MHZ 42000
 
@@ -46,12 +47,13 @@ enum {
  * game draws under 45 fps).
  * refresh_mhz: the display (0: not known, taken as 60 Hz). cap_mhz: the game's frame rate cap, 0 for none
  * (unlocked): uncapped takes 2x from 120 Hz, with the drawn rate held (fg_auto_limit_us). drawn_mhz: the rate the
- * game draws at when it has no cap (0: not known, no limit from it). prev: the multiplier in force now (0: none). */
+ * game draws at, measured (0: not known: the cap stands for it, and with no cap there is no limit from it).
+ * prev: the multiplier in force now (0: none). */
 static inline int fg_auto_multiplier(int refresh_mhz, int cap_mhz, int most, int drawn_mhz, int prev)
 {
     const int64_t r = refresh_mhz > 0 ? refresh_mhz : 60000;
     if (most < 2) return 0;
-    const int rate = cap_mhz > 0 ? cap_mhz : drawn_mhz;
+    const int rate = cap_mhz > 0 ? (drawn_mhz > 0 && drawn_mhz < cap_mhz ? drawn_mhz : cap_mhz) : drawn_mhz;
     if (most > 2 && rate > 0 && rate < (prev >= 3 ? FG_AUTO_MULTI_KEEP_MHZ : FG_AUTO_MULTI_MHZ)) most = 2;
     if (cap_mhz <= 0) return r * FG_AUTO_SLACK_NUM >= 120000LL * FG_AUTO_SLACK_DEN ? 2 : 0;
     for (int m = most; m >= 2; m--)
@@ -99,6 +101,41 @@ static inline unsigned fg_auto_limit_us(int refresh_mhz)
 
 enum { FG_GATE_WATCH = 0, FG_GATE_GEN, FG_GATE_PROBE };
 
+/* One window of the drawn rate (the gate's and the capped rate's): 0 while it is open, else it ends: 1 with too few
+ * frames in it to judge (*rate_mhz 0), 2 with its rate in *rate_mhz. The next window begins at now. */
+static inline int fg_window_step(int64_t* t_win, uint64_t* n_win, int64_t now, uint64_t drawn, int64_t* rate_mhz)
+{
+    if (now - *t_win < FG_GATE_WIN_US) return 0;
+    const int64_t dt = now - *t_win;
+    const uint64_t n = drawn - *n_win;
+    const int enough = n >= FG_GATE_MIN_FRAMES;
+    *rate_mhz = enough ? (int64_t)n * 1000000000LL / dt : 0;
+    *t_win = now;
+    *n_win = drawn;
+    return enough ? 2 : 1;
+}
+
+/* With a frame rate cap: the rate the game really draws at (scene frames per second, windows of 1 s as the gate's;
+ * a window with too few frames is not judged and leaves the last rate). Zeroed to start. The state is the caller's. */
+typedef struct FgRate {
+    int      armed;
+    int64_t  t_win;
+    uint64_t n_win;
+    int      rate_mhz;       /* the last judged window's rate (mHz), 0 when none yet */
+} FgRate;
+
+static inline void fg_rate_step(FgRate* r, int64_t now, uint64_t drawn)
+{
+    if (!r->armed) {
+        r->armed = 1;
+        r->t_win = now;
+        r->n_win = drawn;
+        return;
+    }
+    int64_t rate = 0;
+    if (fg_window_step(&r->t_win, &r->n_win, now, drawn, &rate) == 2) r->rate_mhz = (int)rate;
+}
+
 typedef struct FgGate {
     int      state;
     int      armed;          /* the window below has begun (the settle is over) */
@@ -129,14 +166,11 @@ static inline int fg_gate_step(FgGate* g, int64_t now, uint64_t drawn, int refre
         g->n_win = drawn;
         return 0;
     }
-    if (now - g->t_win < FG_GATE_WIN_US) return 0;
-    const int64_t dt = now - g->t_win;
-    const uint64_t n = drawn - g->n_win;
-    const int enough = n >= FG_GATE_MIN_FRAMES;
-    const int64_t rate = enough ? (int64_t)n * 1000000000LL / dt : 0;   /* mHz */
+    int64_t rate = 0;   /* mHz */
+    const int win = fg_window_step(&g->t_win, &g->n_win, now, drawn, &rate);
+    if (!win) return 0;
+    const int enough = win == 2;
     g->rate_mhz = (int)rate;
-    g->t_win = now;
-    g->n_win = drawn;
     if (g->state == FG_GATE_WATCH) {
         g->low = enough && rate * 100 < r * FG_GATE_LOW_PCT ? g->low + 1 : 0;
         if (g->low >= 2) {

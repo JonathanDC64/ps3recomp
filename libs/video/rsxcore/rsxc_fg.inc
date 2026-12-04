@@ -101,7 +101,9 @@
  * number is made as it is. Auto (rsxc_fg_auto.h) takes the highest multiplier M with the
  * game's frame rate cap x M within the display's refresh (x 1.005), once that has held for 2 s
  * (at once when chosen, at the start, and when the engine's most changes), and none when 2x
- * does not fit; with no cap (DES_FPS=unlocked) 2x from a 120 Hz display, the drawn rate held
+ * does not fit; 3x and more only while the game DRAWS 45 fps or more (back to 2x under 42): the rate
+ * counted is the lower of the cap and the one measured (scene frames over windows of 1 s, as the gate's below);
+ * with no cap (DES_FPS=unlocked) 2x from a 120 Hz display, the drawn rate held
  * to (refresh - refresh^2 / 3600) / M: Reflex's frame limit with DLSS, our own wait before the
  * Present with FSR. The display is the one the window is on (read again twice a second); the cap
  * is the port's DES_FPS and DES_VSYNC from the shared environment, as its frame pacing applies
@@ -118,9 +120,10 @@
  * The order: the new engine's files checked first (a failure leaves everything as it was, one line, not tried
  * again until RSX_FG changes); generation off, the GPU idle, the overlay's views and the swap chain's images
  * dropped, exclusive fullscreen given up (exclusive_step takes it back); the running engine's contexts and
- * HUD-less picture gone (DLSS: DLSS-G off, Reflex off); gpu_d3d12_swap_replace releases the old swap chain and
- * makes the new one (a plain one for none), and in that call, between the two, the old engine's swap chain
- * context ends and DLSS-G's plugin unloads (fg_old_drop); the engine's run state starts again as at a fresh
+ * HUD-less picture gone (DLSS: DLSS-G off, Reflex off); AMD's swap chain context ends under the lock while its swap
+ * chain still stands, as fg_stop has it (the swap chain's destructor takes the context's mutex); then
+ * gpu_d3d12_swap_replace releases the old swap chain and makes the new one (a plain one for none), and in that call,
+ * between the two, DLSS-G's plugin unloads (fg_old_drop); the engine's run state starts again as at a fresh
  * start; the colour space, the images and the first image taken again. One line: "[FG] switched to <engine>
  * (<ms> ms)". The files of an engine are loaded when it is first asked for and stay loaded (Streamline is never
  * shut down and started again in a run); a run that never asks loads none of them.
@@ -234,8 +237,7 @@ static struct {
     int        pre;        /* the start's try ended in the files check (nothing was touched) */
     int        sl_dead;    /* Streamline started in this run and was shut down by a failure: it cannot start again */
     int        sl_feat;    /* the DLSS-G plugin is loaded (Streamline's start loads it; des_sl_feature) */
-    ffxContext old_sctx;   /* the engine going: its swap chain's context, to end once the swap chain is released */
-    int        old_kind;   /* ... and its kind (FG_*) */
+    int        old_kind;   /* the engine going (FG_*): DLSS-G's plugin unloads once its swap chain is released */
     int        made;       /* a make function ran in this replace: the old swap chain is gone */
 } s_fgsw = { -1 };
 
@@ -803,6 +805,7 @@ static struct {
     volatile int held;        /* the multiplier in force: 0 none, else 2 or more (Auto's settled pick, or the fixed one) */
     volatile int why;         /* FG_WHY_*: why no frames are made now (0: they are, or it is off) */
     int          valid;       /* the rule ran once */
+    FgRate       rate;        /* with a cap: the rate the game really draws at (the 45 fps rule counts that, not the cap) */
     int          knob;        /* RSX_FG_MULT as last read */
     int          most;        /* the engine's most multiplier when the rule last ran */
     int          cand;        /* Auto's value when it is not the one in force yet, and since when it has held */
@@ -861,6 +864,11 @@ static void fgm_update(void)
         s_fgm.held = most < 2 ? 0 : knob < most ? knob : most;
         s_fgm.cand = s_fgm.held;
         s_fgm.cap_mhz = -1;
+        s_fgm.gate_on = 0;   /* (Auto's state does not carry over: back to Auto, the gate and the rate start fresh) */
+        s_fgm.gate_last = 0;
+        s_fgm.reaches = 0;
+        s_fgm.pick = s_fgm.held;
+        memset(&s_fgm.rate, 0, sizeof s_fgm.rate);
         if (knob > most && most >= 2 && !s_sl.said_clamp++)
             printf("[FG] the most this engine makes is x%d: x%d runs as x%d\n", most, knob, most);
     } else {
@@ -869,15 +877,18 @@ static void fgm_update(void)
         const int mode = rc_display_mode_mhz(), meas = rc_display_refresh_mhz();
         const int refresh = mode <= 0 ? meas : meas > mode && meas <= mode + mode / 100 ? meas : mode;
         const int cap = fg_cap_mhz(getenv("DES_FPS"), getenv("DES_VSYNC"), refresh, mode);
-        int cand = fg_auto_multiplier(refresh, cap, most, s_fgm.gate_on ? s_fgm.gate.rate_mhz : 0, s_fgm.held);
+        const long long sec = now.QuadPart / fq.QuadPart;
+        const long long us = sec * 1000000LL + (now.QuadPart - sec * fq.QuadPart) * 1000000LL / fq.QuadPart;
+        if (cap > 0) fg_rate_step(&s_fgm.rate, us, s_fgm.scene);   /* (the rate the game really draws at: windows as the gate's) */
+        else memset(&s_fgm.rate, 0, sizeof s_fgm.rate);
+        const int drawn = cap > 0 ? s_fgm.rate.rate_mhz : s_fgm.gate_on ? s_fgm.gate.rate_mhz : 0;
+        int cand = fg_auto_multiplier(refresh, cap, most, drawn, s_fgm.held);
         s_fgm.refresh_mhz = refresh;
         s_fgm.cap_mhz = cap;
         s_fgm.pick = cand;
         s_fgm.reaches = 0;
         int edge = 0;   /* the gate's own change: at once, it is measured over seconds already */
         if (cap <= 0 && cand >= 2) {   /* no cap: frames only while the game does not reach the display's rate itself */
-            const long long sec = now.QuadPart / fq.QuadPart;
-            const long long us = sec * 1000000LL + (now.QuadPart - sec * fq.QuadPart) * 1000000LL / fq.QuadPart;
             if (!s_fgm.gate_on) memset(&s_fgm.gate, 0, sizeof s_fgm.gate);
             s_fgm.gate_on = 1;
             const int st0 = s_fgm.gate.state;
@@ -949,7 +960,7 @@ static void fgm_why(int expected, int no_inputs)
     } else if (s_hdr.active) {
         why = FG_WHY_HDR;
     } else if (s_fgm.held < 2) {
-        why = s_fgm.reaches ? FG_WHY_REACHES : FG_WHY_PAST_DISPLAY;
+        why = s_fgm.reaches ? FG_WHY_REACHES : s_fgm.knob >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;   /* (a fixed amount under 2: the engine makes none) */
     } else if (!s_fgm.front) {
         why = FG_WHY_NOT_FRONT;
     } else if (no_inputs) {
@@ -1043,7 +1054,15 @@ int rsxc_fg_auto_pick(void) { return s_fg.on && fg_wanted() ? s_fgm.held : 0; }
 
 /* Why no frames are made now (FG_WHY_*, rsxc_fg_auto.h): 2x past the display, HDR, the window not in front, no inputs
  * (menus, movies, loading), the engine not running here. 0: they are, or frame generation is off. */
-int rsxc_fg_why(void) { return s_fg_asked && !s_fg.on ? FG_WHY_ENGINE : s_fg.on && fg_wanted() ? s_fgm.why : FG_WHY_NONE; }
+int rsxc_fg_why(void)
+{
+    if (s_fg_asked && !s_fg.on) return FG_WHY_ENGINE;
+    if (!s_fg.on) return FG_WHY_NONE;
+    if (fg_wanted()) return s_fgm.why;
+    static int knob = -1;
+    PS3_KNOB(knob, fg_engine());
+    return knob >= 1 ? FG_WHY_ENGINE : FG_WHY_NONE;   /* (another engine than the running one is asked for and could not be made) */
+}
 
 /* The words for a code, plain (for the "why" line). */
 const char* rsxc_fg_why_text(int why)
@@ -1547,6 +1566,17 @@ static int mvs_knob(void)
     static int v = -1;
     PS3_KNOB(v, ps3_env_int("RSX_FG_MVSTAT", 0));
     return v;
+}
+
+/* At the stop (RSX_FG_MVSTAT or not: nothing then): the read-back buffers and the last frame's luma. */
+static void mvs_free(void)
+{
+    if (!s_mvs.prev && !GPU_VALID(s_mvs.rb[0]) && !GPU_VALID(s_mvs.rb[1])) return;
+    if (s_rc_dev) wait_for_gpu();
+    for (int i = 0; i < 2; i++)
+        if (s_rc_dev && GPU_VALID(s_mvs.rb[i])) gpu_buffer_destroy(s_rc_dev, s_mvs.rb[i], 0);
+    free(s_mvs.prev);
+    memset(&s_mvs, 0, sizeof s_mvs);
 }
 
 /* After sl_inputs gave the inputs (on the frame's recorder, the lock held). */
@@ -2115,15 +2145,11 @@ static void fg_resized(void)
 }
 
 /* In an engine's swap chain make (gpu_d3d12_swap_replace has released the old swap chain): the engine going is
- * done with. AMD's swap chain context ends only now (the proxy's last reference was the swap chain's), and
- * DLSS-G's plugin unloads (Streamline's guide: only with the swap chain released). */
+ * done with. DLSS-G's plugin unloads (Streamline's guide: only with the swap chain released). AMD's swap chain
+ * context was ended before the replace (fg_switch), as fg_stop does. */
 static void fg_old_drop(void)
 {
     s_fgsw.made = 1;
-    if (s_fgsw.old_sctx) {
-        s_ffx.destroy(&s_fgsw.old_sctx, NULL);
-        s_fgsw.old_sctx = NULL;
-    }
     if (s_fgsw.old_kind == FG_DLSS && s_sl.mod && s_sl.feature && s_fgsw.sl_feat) {
         if (s_sl.feature(0)) s_fgsw.sl_feat = 0;
         else printf("[FG] DLSS frame generation did not unload (%s)\n", s_sl.why());
@@ -2155,7 +2181,16 @@ static void fg_reset_run(void)
     s_fg.shown_total = shown_total;
     if (s_fgm.pace_timer) CloseHandle(s_fgm.pace_timer);
     memset(&s_fgm, 0, sizeof s_fgm);
+    const unsigned index = s_sl.index;   /* (Streamline is never shut down in a run: its frame numbers only go up) */
     memset(&s_sl.token, 0, (size_t)((char*)(&s_sl + 1) - (char*)&s_sl.token));
+    s_sl.index = index;
+}
+
+/* The switch dropped the swap chain's images: they and the first image are taken again. */
+static void fg_switch_retake(void)
+{
+    if (swap_buffers_get() != 0) printf("[D3D12] swap chain buffers lost after switching frame generation\n");
+    rc_acquire();
 }
 
 static const char* fg_engine_name(int e) { return e == 2 ? "DLSS" : e == 1 ? "FSR 3.1" : "off"; }
@@ -2203,7 +2238,14 @@ static void fg_switch(void)
         s_excl_force = 1;
         s_excl_tries = 0;
     }
-    /* the engine that runs goes (its swap chain's context, and DLSS-G's plugin, in the replace) */
+    if (gpu_swap_exclusive(s_rc_dev, s_rc_swap, -1)) {   /* the display could not be given up: the replace refuses it, and nothing is touched */
+        s_fgsw.failed = knob;
+        printf("[FG] not switched to %s: exclusive fullscreen could not be given up\n", fg_engine_name(knob));
+        fg_switch_retake();
+        return;
+    }
+    /* the engine that runs goes (AMD's swap chain context now, under the lock, with its swap chain still standing as
+     * fg_stop has it; DLSS-G's plugin in the replace) */
     fg_lock();
     const int old_kind = s_fg.on ? s_fg.kind : FG_NONE;
     s_fg.on = 0;
@@ -2212,8 +2254,8 @@ static void fg_switch(void)
     if (GPU_VALID(s_fg.hl)) rc_grave_tex(&s_fg.hl);
     s_fg.hl_rtv.id = 0;
     s_fgsw.old_kind = old_kind;
-    s_fgsw.old_sctx = old_kind == FG_FSR ? s_fg.sctx : NULL;
-    if (old_kind == FG_FSR) s_fg.sctx = NULL;
+    if (s_fg.sctx) s_ffx.destroy(&s_fg.sctx, NULL);
+    s_fg.sctx = NULL;
     if (old_kind == FG_DLSS) {
         s_sl.options(0, 1, 0);
         s_sl.mode = -1;   /* (the next try sends its own) */
@@ -2228,21 +2270,19 @@ static void fg_switch(void)
         s_swap_gone = 1;
         s_fgsw.old_kind = FG_NONE;
         fg_unlock();
-        printf("[FG] the swap chain could not be made again while switching: nothing is presented from here\n");
-        device_lost_say("frame generation switch", (HRESULT)E_FAIL);
+        printf("[FG] the swap chain could not be made again while switching: nothing is presented from here; the game needs a restart\n");
+        device_lost_mark((HRESULT)E_FAIL);   /* (the port's report says so; the line above is the cause) */
         return;
     }
-    if (r == 1 && !s_fgsw.made) {   /* the replace did not start: the old swap chain stands as it was */
-        s_fg.sctx = s_fgsw.old_sctx;
-        s_fgsw.old_sctx = NULL;
-        s_fg.on = old_kind != FG_NONE;
+    if (r == 1 && !s_fgsw.made) {   /* the replace did not start: the old swap chain stands (AMD's context is gone: no frames from it) */
+        s_fg.on = old_kind == FG_DLSS;
         if (old_kind == FG_DLSS) s_sl.reflex(s_sl.rf_mode, s_sl.rf_limit);
         s_fgsw.failed = knob;
         s_fgsw.old_kind = FG_NONE;
         fg_unlock();
-        printf("[FG] not switched to %s: the swap chain could not be replaced (exclusive fullscreen, or its description is unreadable)\n",
-               fg_engine_name(knob));
-        s_fg_asked = old_kind != FG_NONE;
+        printf("[FG] not switched to %s: the swap chain could not be replaced\n", fg_engine_name(knob));
+        s_fg_asked = s_fg.on;
+        fg_switch_retake();   /* (the images were dropped above: taken again, and the first image) */
         return;
     }
     ffxContext sctx = s_fg.sctx;   /* (fg_make's) */
@@ -2267,9 +2307,14 @@ static void fg_switch(void)
     }
     if (knob == 0) s_fg_asked = 0;
     if (ok || knob == 0) s_fgsw.failed = -1;
-    swap_color_space(s_hdr.active);
-    if (swap_buffers_get() != 0) printf("[D3D12] swap chain buffers lost after switching frame generation\n");
-    rc_acquire();
+    if (!swap_color_space(s_hdr.active) && s_hdr.active) {   /* the new swap chain refuses scRGB: RGBA8, as swap_resize has it */
+        printf("[D3D12] HDR: the new swap chain's scRGB colour space was refused; staying SDR\n");
+        s_hdr.failed = 1;
+        gpu_swap_resize(s_rc_dev, s_rc_swap, s_d3d.win_w, s_d3d.win_h, GPU_FORMAT_R8G8B8A8_UNORM);
+        swap_color_space(0);
+        s_hdr.active = 0;
+    }
+    fg_switch_retake();
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&fq);
     if (ok || knob == 0)
@@ -2284,6 +2329,7 @@ static void fg_stop(void)
     s_fg_asked = 0;
     if (s_fgm.pace_timer) CloseHandle(s_fgm.pace_timer);
     memset(&s_fgm, 0, sizeof s_fgm);
+    mvs_free();
     if (s_fg.on || s_fg.fctx || s_fg.sctx) {   /* an engine's swap chain stands */
         if (s_fg.kind == FG_DLSS) {
             sl_stop();

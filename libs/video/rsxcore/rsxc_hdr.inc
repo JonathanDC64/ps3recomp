@@ -682,12 +682,17 @@ static void check_device(const char* where)
     if (rr == S_OK) return;
     device_lost_say(where, rr);
 }
-static void device_lost_say(const char* where, HRESULT rr)
+/* The loss recorded (the port's report reads it): 1 when it is the first. */
+static int device_lost_mark(HRESULT rr)
 {
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
     InterlockedExchange64(&s_device_lost_qpc, q.QuadPart);
-    if (InterlockedCompareExchange(&s_device_lost, (LONG)rr, 0) != 0) return;
+    return InterlockedCompareExchange(&s_device_lost, (LONG)rr, 0) == 0;
+}
+static void device_lost_say(const char* where, HRESULT rr)
+{
+    if (!device_lost_mark(rr)) return;
     fprintf(stderr, "[D3D12] the graphics device was lost (seen at %s): %s, 0x%08lX. Nothing more can be"
             " drawn, so the picture stays as it is; the game needs a restart.%s%c", where,
             rc_be_lost_text((u32)rr), (unsigned long)rr, rc_be_lost_hint, 10);
