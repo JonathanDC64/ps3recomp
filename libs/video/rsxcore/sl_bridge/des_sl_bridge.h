@@ -1,5 +1,5 @@
 /*
- * des_sl_bridge.h: the calls between the renderer (rsxc_fg.inc, RSX_FG 2-4) and
+ * des_sl_bridge.h: the calls between the renderer (rsxc_fg.inc, RSX_FG=2) and
  * the Streamline bridge DLL (des_sl_bridge.dll, bridge_sl.cpp). This source is
  * ours (MIT). The bridge is compiled against NVIDIA's Streamline headers, which
  * are not in this repository: it is built on the player's PC (or a dev PC) from

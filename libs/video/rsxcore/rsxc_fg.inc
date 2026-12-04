@@ -60,16 +60,16 @@
  * (the frame generation first told not to generate, and the GPU waited for).
  * A resize of the window is the proxy's own (ResizeBuffers goes through it).
  *
- * RSX_FG=1 (on; live: 0 turns generating off, the swap chain stays AMD's);
+ * RSX_FG=1 (on; live: 0 turns generating off, the swap chain stays AMD's; the amount: RSX_FG_MULT below);
  * RSX_FG_VERSION=<name prefix>; RSX_FG_DEBUG=<bits> (1 tear lines, 2 reset
  * indicators, 4 debug view); RSX_FG_LOG=1 (every 600 presents: how many were
  * generated, why the others were not, and DXGI's own count of the frames
  * presented and refreshes in that time; the context's GPU memory once).
  * On rf_vp_pass's thread and the thread that presents.
  *
- * RSX_FG=2, 3 and 4: NVIDIA's DLSS frame generation (x2, x3, x4: RSX_FG - 1
- * made frames per rendered one, at most what the GPU makes; an RTX 40 makes
- * one), through Streamline, in the same places as the FSR one above. Nothing
+ * RSX_FG=2: NVIDIA's DLSS frame generation (x2 and more: RSX_FG_MULT below, at
+ * most what the GPU makes; an RTX 40 makes one made frame), through Streamline,
+ * in the same places as the FSR one above. Nothing
  * of NVIDIA's is linked or in the repository: the bridge DLL des_sl_bridge.dll
  * (sl_bridge/, ours; built on the PC that has the SDK) holds all of it, and
  * this code knows only sl_bridge/des_sl_bridge.h. The files (the bridge,
@@ -87,14 +87,28 @@
  * is no picture), and fg_present_begin sets the mode and
  * count when they change and the Present is made through the proxy. A
  * Present without inputs, with HDR on (the swap chain is scRGB, which it does
- * not take: one line, once), or with RSX_FG below 2 makes no frame. RSX_FG,
- * live: 0 or 1 turns generating off (the swap chain stays), 2 to 4 changes
- * the count. RSX_FG_REFLEX=1 (default: low latency) or 2 (with boost); Reflex
- * is never off, DLSS frame generation needs it. RSX_SL_LOG=1: Streamline's own
+ * not take: one line, once), or with RSX_FG off (live: 0) makes no frame. RSX_FG,
+ * live: 0 turns generating off (the swap chain stays; DLSS-G is kept ready,
+ * eRetainResourcesWhenOff). The engine (1 FSR 3.1, 2 DLSS) is the one the start
+ * picked: the swap chain is made once. RSX_FG_REFLEX=1 (default: low latency)
+ * or 2 (with boost), live; Reflex is never off, DLSS frame generation needs it.
+ * RSX_SL_LOG=1: Streamline's own
  * log lines (all of them); RSX_SL_LOGDIR=<folder>: its own sl.log there too.
  * RSX_FG_LOG=1 adds DLSS-G's status, the frames it presented per rendered one,
  * the rendered frames' spacing, the Presents the window was not in front for (DLSS-G makes
  * no frame then) and Reflex's latency to the line every 600 presents.
+ *
+ * RSX_FG_MULT, live: the amount. 0 Auto (the default) or 2, 3, 4...: shown frames per
+ * drawn one (FSR makes 2 at most; DLSS up to what the GPU says, rsx_fg_dlss_most). A fixed
+ * number is made as it is. Auto (rsxc_fg_auto.h) takes the highest multiplier M with the
+ * game's frame rate cap x M within the display's refresh (x 1.005), once that has held for 2 s
+ * (at once when chosen, at the start, and when the engine's most changes), and none when 2x
+ * does not fit; with no cap (DES_FPS=unlocked) 2x from a 120 Hz display, the drawn rate held
+ * to (refresh - refresh^2 / 3600) / M: Reflex's frame limit with DLSS, our own wait before the
+ * Present with FSR. The display is the one the window is on (read again twice a second); the cap
+ * is the port's DES_FPS and DES_VSYNC from the shared environment, as its frame pacing applies
+ * them. Getters for a menu: rsx_fg_dlss_most, rsx_fg_auto_pick, rsx_fg_why (a code) and
+ * rsx_fg_why_text. One line when Auto's pick changes.
  */
 
 #if defined(RC_FG_D3D12)
@@ -111,14 +125,19 @@
 #pragma clang diagnostic pop
 #endif
 
-/* Streamline's bridge (RSX_FG=2 to 4): the calls only; nothing of NVIDIA's */
+/* Streamline's bridge (RSX_FG=2): the calls only; nothing of NVIDIA's */
 #include "sl_bridge/des_sl_bridge.h"
 
 /* For the signature check of sl.interposer.dll (sl_signature): Windows' own headers; wintrust.dll
- * and crypt32.dll are looked up when the check runs (RSX_FG=2 to 4), never linked or loaded otherwise. */
+ * and crypt32.dll are looked up when the check runs (RSX_FG=2), never linked or loaded otherwise. */
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
+
+#include "rsxc_fg_auto.h"
+
+static int rc_display_refresh_mhz(void);   /* (rsxc_api.inc: the window's display) */
+static int rc_display_mode_mhz(void);
 
 #define FG_ST_PRESENTS 600u
 /* What the HUD-less target is left in between Presents: AMD reads it in pixel and compute shaders. */
@@ -126,11 +145,11 @@
 
 enum { FG_NONE, FG_FSR, FG_DLSS };   /* s_fg.kind: whose swap chain stands */
 
-static int sl_start(void);   /* (RSX_FG=2 to 4, below) */
+static int sl_start(void);   /* (RSX_FG=2, below) */
 
 static struct {
     int         on;                  /* AMD's (or Streamline's) swap chain stands in the window's place */
-    int         kind;                /* FG_FSR (RSX_FG=1) or FG_DLSS (2 to 4) */
+    int         kind;                /* FG_FSR (RSX_FG=1) or FG_DLSS (2) */
     ffxContext  sctx, fctx;          /* the swap chain's, the frame generation's */
     u32         sw, sh;              /* the swap chain's size when it was made */
     /* the creation descriptions (they stay as long as the contexts do) */
@@ -172,6 +191,7 @@ static struct {
     int         locked;              /* fg_present_begin holds it, until fg_present_end */
     int         said_aa, said_hdr, said_hl, said_cfg, said_prep;
     u32         presents, made, sk_fsr, sk_hl, sk_hdr, sk_off;   /* sk_hl: made from the whole picture */
+    u32         sk_mult;             /* skipped: Auto picked none (2x does not fit the display) */
     volatile uint64_t made_total;    /* every made frame since the start (rsx_fg_generated_count) */
     volatile uint64_t shown_total;   /* DXGI's presents since the start (rsx_fg_shown_count) */
     u32         sh_last;             /* DXGI's present count at the last sample */
@@ -180,6 +200,15 @@ static struct {
     int         st_valid;
     u32         lines;
 } s_fg;
+
+/* RSX_FG as set at the start: 0 off, 1 FSR 3.1, 2 DLSS (the swap chain is made for it; any higher value is DLSS). */
+static int fg_engine(void)
+{
+    const int v = ps3_env_int("RSX_FG", 0);
+    return v < 1 ? 0 : v > 2 ? 2 : v;
+}
+
+static int s_fg_asked;   /* RSX_FG asked for an engine at the start (and it is not stopped): the getters say "engine" when it is not on */
 
 /* The frames frame generation has made since the start: the game's frame rate
  * counter adds the change in this to its rendered frames for the presented
@@ -321,12 +350,13 @@ static int fg_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP
  * plain one) and RSX_FG off, with a line; -1 only when no swap chain is left. */
 static int fg_start(void)
 {
-    if (ps3_env_int("RSX_FG", 0) < 1) return 0;
+    if (fg_engine() < 1) return 0;
+    s_fg_asked = 1;
     if (!rc_be_ffx) {
         printf("[FG] frame generation needs D3D12 on Windows: off\n");
         return 0;
     }
-    if (ps3_env_int("RSX_FG", 0) >= 2) return sl_start();   /* (DLSS frame generation: its own files and swap chain) */
+    if (fg_engine() == 2) return sl_start();   /* (DLSS frame generation: its own files and swap chain) */
     s_ffx.fg_want = 1;
     if (!ffx_load()) {
         printf("[FG] no FidelityFX files: frame generation off\n");
@@ -395,24 +425,29 @@ static void fg_ctx_drop(void)
     s_fg.fctx = NULL;
 }
 
-/* RSX_FG, live: 0 turns generating off while the swap chain stays AMD's. */
-static int fg_live(void)
+/* RSX_FG, live: 1 when the engine the start made is wanted still; 0 turns generating off while the swap chain stays
+ * (AMD's or Streamline's). Another engine than the one made counts as off: the swap chain is the start's. */
+static int fg_wanted(void)
 {
     static int knob = -1;
-    PS3_KNOB(knob, ps3_env_int("RSX_FG", 0));
-    return knob;
+    PS3_KNOB(knob, fg_engine());
+    return knob == (s_fg.kind == FG_DLSS ? 2 : 1);
 }
+
+static int  fgm_held(void);               /* (the amount, below) */
+static void fgm_update(void);
+static void fgm_why(int expected, int no_inputs);
+static void fgm_pace(void);
 
 /* ui_mode (rsxc_ui.inc): the UI split is on while frame generation can run, as
  * RSX_UPSCALE has it: window mode, or RSX_UI_RES's fixed size when it gives one.
  * The HUD-less picture is T' at the split, at the display size, before any HUD
- * draw (fg_split). Not when the knob went to 0 while running (below 2 for DLSS's,
- * whose 1 is off too), or the AA is not the upscaler frame generation takes its
+ * draw (fg_split). Not when the knob went to 0 while running, or the AA is not the upscaler frame generation takes its
  * inputs from (FSR's: RSX_AA=4, the only mode that generates; DLSS's: 4 or 5). */
 static int fg_ui_wants(void)
 {
     if (!s_fg.on) return 0;
-    return s_fg.kind == FG_DLSS ? fg_live() >= 2 && (aa_mode() == 4 || aa_mode() == 5) : fg_live() >= 1 && aa_mode() == 4;
+    return fg_wanted() && (s_fg.kind == FG_DLSS ? aa_mode() == 4 || aa_mode() == 5 : aa_mode() == 4);
 }
 
 /* ffxConfigure for frame number s_fg.fid (the lock held): generate or not,
@@ -555,6 +590,7 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     if (!dev || !res_mot || !res_dep || !cmdl) return;
 
     fg_lock();
+    if (fg_wanted()) fgm_update();
     int fresh = 0;
     if (!fg_context(dev, sc, w, h, &fresh)) {
         fg_unlock();
@@ -570,9 +606,11 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     if (!s_fg.pending) s_fg.fid++;
     if (!s_fg.pending || fresh) {
         int gen = 1;
-        if (fg_live() < 1 || s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
+        if (!fg_wanted() || s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
             gen = 0;
             s_fg.sk_off++;
+        } else if (fgm_held() < 2) {   /* (Auto: 2x does not fit the display; counted at the present) */
+            gen = 0;
         }
         const int hl = gen && s_fg.hl_want;
         s_fg.pend_gen = fg_configure(gen, hl);
@@ -626,7 +664,7 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     s_fg.prepared = 1;
 }
 
-/* ---- DLSS frame generation (RSX_FG=2 to 4), through Streamline's bridge ---- */
+/* ---- DLSS frame generation (RSX_FG=2), through Streamline's bridge ---- */
 
 typedef int         (*SlApiFn)(void);
 typedef int         (*SlInitFn)(const wchar_t*, const wchar_t*, int, DesSlLog);
@@ -679,6 +717,8 @@ static struct {
     unsigned     max;                /* the most made frames per rendered one the GPU says (at least 1) */
     unsigned     tick, max_at, state_at;   /* presents counted, and when the state was last read */
     int          sleep_on;           /* Reflex's sleep (RSX_FG_SLEEP) */
+    int          rf_mode;            /* Reflex's mode and frame limit (us) as last set */
+    unsigned     rf_limit;
     int          said_opt, said_clamp, said_status, said_inp;
     unsigned     status;
     unsigned     presented;          /* DLSS-G's frames presented for the last rendered one, as last read */
@@ -687,6 +727,216 @@ static struct {
     u32          ft_n, nofocus;      /* (and the Presents since the line while the window was not the one in front: DLSS-G makes no frame then) */
     double       ft_sum, ft_sq, ft_max;
 } s_sl;
+
+/* ---- The amount of frames made (RSX_FG_MULT; the rules are in rsxc_fg_auto.h) ---- */
+
+static struct {
+    volatile int held;        /* the multiplier in force: 0 none, else 2 or more (Auto's settled pick, or the fixed one) */
+    volatile int why;         /* FG_WHY_*: why no frames are made now (0: they are, or it is off) */
+    int          valid;       /* the rule ran once */
+    int          knob;        /* RSX_FG_MULT as last read */
+    int          most;        /* the engine's most multiplier when the rule last ran */
+    int          cand;        /* Auto's value when it is not the one in force yet, and since when it has held */
+    LARGE_INTEGER cand_at, at;
+    int          front;       /* the window is the one in front (DLSS frame generation makes no frame otherwise) */
+    int          refresh_mhz, cap_mhz;
+    unsigned     keep_limit;  /* limit_us as kept across small changes of the display's rate */
+    unsigned     limit_us;    /* Auto with no cap: the frame time the frames shown are held to (0: none; the drawn ones take held of them) */
+    int          said;        /* what the last line said: held + 1, or 0 for nothing yet */
+    int          said_limit;
+    LARGE_INTEGER pace_last;  /* FSR's own hold (fgm_pace): the last game frame's Present */
+    int          pace_valid;
+    HANDLE       pace_timer;
+    int          pace_tried;
+} s_fgm;
+
+static int fgm_held(void) { return s_fgm.held; }
+
+static int fgm_knob(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_FG_MULT", 0));
+    return v < 0 ? 0 : v;
+}
+
+/* The engine's most multiplier: FSR 3.1 makes one frame, DLSS what Streamline says the GPU makes. */
+static int fgm_most(void)
+{
+    return s_fg.kind == FG_DLSS ? (int)s_sl.max + 1 : 2;
+}
+
+/* The rule, from swap_present (under the lock), about every 100 ms, and at once when the knob or the engine's most
+ * changes: sets held (Auto: the pick once it has held 2 s) and the hold on the drawn rate. */
+static void fgm_update(void)
+{
+    LARGE_INTEGER now, fq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fq);
+    const int knob = fgm_knob(), most = fgm_most();
+    const int changed = !s_fgm.valid || knob != s_fgm.knob || most != s_fgm.most;
+    if (!changed && now.QuadPart - s_fgm.at.QuadPart < fq.QuadPart / 10) return;
+    s_fgm.valid = 1;
+    s_fgm.at = now;
+    s_fgm.knob = knob;
+    s_fgm.most = most;
+    s_fgm.front = s_fg.kind != FG_DLSS || GetForegroundWindow() == (HWND)s_d3d.hwnd;
+    s_fgm.limit_us = 0;
+    if (knob >= 2) {   /* a fixed amount, as asked (the engine's most at the most) */
+        s_fgm.held = most < 2 ? 0 : knob < most ? knob : most;
+        s_fgm.cand = s_fgm.held;
+        s_fgm.cap_mhz = -1;
+        if (knob > most && most >= 2 && !s_sl.said_clamp++)
+            printf("[FG] the most this engine makes is x%d: x%d runs as x%d\n", most, knob, most);
+    } else {
+        /* The window's display: its mode (whole Hz, steady) unless its measured rate is a little over it (a 143.86 Hz
+         * mode that reads 143); the measured one alone reads low and wanders under frame generation. */
+        const int mode = rc_display_mode_mhz(), meas = rc_display_refresh_mhz();
+        const int refresh = mode <= 0 ? meas : meas > mode && meas <= mode + mode / 100 ? meas : mode;
+        const int cap = fg_cap_mhz(getenv("DES_FPS"), getenv("DES_VSYNC"), refresh, mode);
+        const int cand = fg_auto_multiplier(refresh, cap, most);
+        s_fgm.refresh_mhz = refresh;
+        s_fgm.cap_mhz = cap;
+        if (changed || cand == s_fgm.held) {   /* at once: chosen, the start, the engine's answer; or nothing to change */
+            s_fgm.held = cand;
+            s_fgm.cand = cand;
+            s_fgm.cand_at = now;
+        } else if (cand != s_fgm.cand) {       /* a new value: it has to hold */
+            s_fgm.cand = cand;
+            s_fgm.cand_at = now;
+        } else if (now.QuadPart - s_fgm.cand_at.QuadPart >= 2 * fq.QuadPart) {
+            s_fgm.held = cand;
+        }
+        if (cap <= 0 && s_fgm.held >= 2) {   /* (the display's rate reads a little differently from one time to the next: 0.5% is the same) */
+            const unsigned lim = fg_auto_limit_us(refresh), was = s_fgm.keep_limit;
+            if (!was || lim * 1000ull > was * 1005ull || lim * 1000ull < was * 995ull) s_fgm.keep_limit = lim;
+            s_fgm.limit_us = s_fgm.keep_limit;
+        } else {
+            s_fgm.keep_limit = 0;
+        }
+    }
+    const int said = s_fgm.held + 1 + (knob >= 2 ? 100 : 0);
+    if (said != s_fgm.said || s_fgm.limit_us != (unsigned)s_fgm.said_limit) {   /* (a quiet line: only when it changes) */
+        s_fgm.said = said;
+        s_fgm.said_limit = (int)s_fgm.limit_us;
+        char x[16];
+        snprintf(x, sizeof x, "x%d", s_fgm.held);
+        if (knob >= 2) {
+            printf("[FG] frame generation amount: %s (fixed)\n", s_fgm.held ? x : "none");
+        } else {
+            char cap[40], hold[64];
+            if (s_fgm.cap_mhz > 0) snprintf(cap, sizeof cap, "frame rate cap %.2f fps", s_fgm.cap_mhz / 1000.0);
+            else snprintf(cap, sizeof cap, "no frame rate cap");
+            hold[0] = 0;
+            if (s_fgm.limit_us) snprintf(hold, sizeof hold, ", drawn rate held to %.1f fps", 1.0e6 / ((double)s_fgm.limit_us * s_fgm.held));
+            printf("[FG] frame generation amount: Auto %s (display %.2f Hz, %s%s%s)\n", s_fgm.held ? x : "none",
+                   s_fgm.refresh_mhz / 1000.0, cap, hold, s_fgm.held ? "" : ": 2x does not fit the display");
+        }
+    }
+}
+
+/* FG_WHY_*: why frames are made or not now, from swap_present (the lock held). expected: this Present would make
+ * frames but for the reasons here: it is a game frame and generation is wanted. no_inputs: no depth and motion came
+ * for it. */
+static void fgm_why(int expected, int no_inputs)
+{
+    int why = FG_WHY_NONE;
+    if (!expected) {
+        why = s_fgm.why;   /* (a repaint, or off: what was said stays) */
+        if (!fg_wanted()) why = FG_WHY_NONE;
+    } else if (s_hdr.active) {
+        why = FG_WHY_HDR;
+    } else if (s_fgm.held < 2) {
+        why = FG_WHY_PAST_DISPLAY;
+    } else if (!s_fgm.front) {
+        why = FG_WHY_NOT_FRONT;
+    } else if (no_inputs) {
+        why = FG_WHY_NO_INPUTS;
+    }
+    s_fgm.why = why;
+}
+
+/* Reflex's mode (RSX_FG_REFLEX, live: 1 low latency, 2 with boost; never off) and its frame limit (Auto with no cap:
+ * the drawn rate held under the display), set when they change. The lock held. */
+static void sl_reflex_apply(void)
+{
+    static int knob = -1;
+    PS3_KNOB(knob, ps3_env_int("RSX_FG_REFLEX", 1));
+    const int mode = knob < 2 ? 1 : 2;
+    const unsigned limit = fgm_held() >= 2 ? s_fgm.limit_us : 0u;
+    if (mode == s_sl.rf_mode && limit == s_sl.rf_limit) return;
+    if (!s_sl.reflex(mode, limit)) {
+        if (!s_sl.said_opt++) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
+        return;
+    }
+    s_sl.rf_mode = mode;
+    s_sl.rf_limit = limit;
+}
+
+/* FSR 3.1's own hold on the drawn rate (Auto with no cap; DLSS has Reflex's): before a game frame's Present, a wait
+ * until the last one's time plus the frame time. Not under the lock: the render thread waits as a V-sync wait would. */
+static void fgm_pace(void)
+{
+    const unsigned us = s_fgm.limit_us;
+    if (s_fg.kind != FG_FSR || !us || fgm_held() < 2) {
+        s_fgm.pace_valid = 0;
+        return;
+    }
+    LARGE_INTEGER now, fq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fq);
+    const long long step = (long long)((double)us * fgm_held() * (double)fq.QuadPart / 1.0e6);   /* (held of the shown frames' time between two drawn) */
+    long long target = s_fgm.pace_last.QuadPart + step;
+    if (s_fgm.pace_valid && now.QuadPart < target) {
+        if (target - now.QuadPart > fq.QuadPart / 500) {   /* over 2 ms to go: a timer for all but the last 1.5 ms */
+            if (!s_fgm.pace_tried) {
+                s_fgm.pace_tried = 1;
+                s_fgm.pace_timer = CreateWaitableTimerExW(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+            }
+            const long long wait = target - now.QuadPart - fq.QuadPart * 3 / 2000;
+            if (s_fgm.pace_timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -(wait * 10000000LL / fq.QuadPart);
+                if (SetWaitableTimer(s_fgm.pace_timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(s_fgm.pace_timer, 100);
+            } else {
+                Sleep((DWORD)(wait * 1000LL / fq.QuadPart));
+            }
+        }
+        do {   /* the rest */
+            YieldProcessor();
+            QueryPerformanceCounter(&now);
+        } while (now.QuadPart < target);
+    } else {
+        target = now.QuadPart;   /* late (or the first): from now, no catching up */
+    }
+    s_fgm.pace_last.QuadPart = target > now.QuadPart ? target : now.QuadPart;
+    s_fgm.pace_valid = 1;
+}
+
+/* For a menu (the port declares them under _WIN32; 0 without RSX_FG or before its engine is on):
+ * The most DLSS frame generation makes on this GPU, as a multiplier (x2 on an RTX 40; Streamline says, so it is
+ * known once the engine started); 0 when DLSS frame generation is not running. */
+int rsx_fg_dlss_most(void) { return s_fg.on && s_fg.kind == FG_DLSS ? (int)s_sl.max + 1 : 0; }
+
+/* The multiplier in force now: Auto's pick (which has held 2 s) or the fixed one; 0 when none (no frames are made:
+ * rsx_fg_why says why). */
+int rsx_fg_auto_pick(void) { return s_fg.on && fg_wanted() ? s_fgm.held : 0; }
+
+/* Why no frames are made now (FG_WHY_*, rsxc_fg_auto.h): 2x past the display, HDR, the window not in front, no inputs
+ * (menus, movies, loading), the engine not running here. 0: they are, or frame generation is off. */
+int rsx_fg_why(void) { return s_fg_asked && !s_fg.on ? FG_WHY_ENGINE : s_fg.on && fg_wanted() ? s_fgm.why : FG_WHY_NONE; }
+
+/* The words for a code, plain (for the "why" line). */
+const char* rsx_fg_why_text(int why)
+{
+    switch (why) {
+    case FG_WHY_PAST_DISPLAY: return "the frame rate times two is past the display's refresh";
+    case FG_WHY_HDR:          return "HDR output is on";
+    case FG_WHY_NOT_FRONT:    return "the game window is not in front";
+    case FG_WHY_NO_INPUTS:    return "no game picture to make frames from (menu, movie or loading)";
+    case FG_WHY_ENGINE:       return "frame generation could not start here";
+    default:                  return "";
+    }
+}
 
 /* Streamline's lines: its errors, and all of them with RSX_SL_LOG=1 (its
  * warnings are many and harmless: plugins found twice, a note per state read). */
@@ -905,14 +1155,12 @@ static void sl_set(int mode, unsigned frames)
     s_sl.frames = frames;
 }
 
-/* RSX_FG=2 to 4, from fg_start (the swap chain stands): Streamline's files,
+/* RSX_FG=2, from fg_start (the swap chain stands): Streamline's files,
  * its start, the device, the swap chain through its proxy, Reflex. Any trouble
  * leaves the plain swap chain and RSX_FG off, with a line; -1 only when no
  * swap chain is left. */
 static int sl_start(void)
 {
-    int want = ps3_env_int("RSX_FG", 0);
-    if (want > 4) want = 4;
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     if (!dev) return 0;
     wchar_t dir[FFX_PATH_MAX];
@@ -966,10 +1214,12 @@ static int sl_start(void)
     int reflex = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex) */
     reflex = reflex < 2 ? 1 : 2;
     if (!s_sl.reflex(reflex, 0)) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
+    s_sl.rf_mode = reflex;
+    s_sl.rf_limit = 0;
     s_sl.sleep_on = ps3_env_int("RSX_FG_SLEEP", 1) != 0;
     s_sl.mode = -1;
     s_sl.max = 1;
-    sl_set(0, (unsigned)want - 1u);   /* (off until the inputs come) */
+    sl_set(0, 1);   /* (off until the inputs come; x2 until the amount is known: fgm_update) */
     s_sl.tick = 0;
     sl_next_token();
     sl_mark(DES_SL_SIM_START);
@@ -977,7 +1227,7 @@ static int sl_start(void)
     s_fg.kind = FG_DLSS;
     DesSlState st;
     sl_read_state(&st);
-    printf("[FG] DLSS frame generation x%d: Streamline swap chain made (%ux%u), Reflex %s, GPU allows up to x%u\n", want,
+    printf("[FG] DLSS frame generation: Streamline swap chain made (%ux%u), Reflex %s, GPU allows up to x%u\n",
            s_fg.sw, s_fg.sh, reflex == 2 ? "boost" : "on", s_sl.max + 1u);
     if (aa_mode() != 4 && aa_mode() != 5) {   /* (the mode can change while running: the swap chain stays) */
         printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating until it is\n");
@@ -1129,13 +1379,23 @@ static void sl_present_begin(int game_frame)
     s_fg.locked = 1;
     s_fg.presents++;
     s_sl.tick++;
-    const int live = fg_live();
+    const int wanted = fg_wanted();
+    if (wanted) {
+        if (fgm_knob() > fgm_most() && s_sl.tick - s_sl.state_at >= 60) {   /* (the GPU's most is known once it generates) */
+            DesSlState st;
+            sl_read_state(&st);
+        }
+        fgm_update();
+        sl_reflex_apply();
+    }
     int gen = 0;
     if (s_hdr.active) {
         s_fg.sk_hdr++;
         if (!s_fg.said_hdr++) printf("[FG] HDR output is scRGB; DLSS frame generation needs HDR10: off while HDR is on\n");
-    } else if (!game_frame || live < 2) {
+    } else if (!game_frame || !wanted) {
         s_fg.sk_off++;
+    } else if (fgm_held() < 2) {
+        s_fg.sk_mult++;   /* (Auto: 2x does not fit the display) */
     } else if (!s_sl.inputs) {
         s_fg.sk_fsr++;
         if (aa_mode() != 4 && aa_mode() != 5 && !s_fg.said_aa++)
@@ -1146,15 +1406,9 @@ static void sl_present_begin(int game_frame)
         gen = 1;
         if (!s_fg.hl_ok) s_fg.sk_hl++;   /* (made from the whole picture) */
     }
-    unsigned fr = live < 2 ? 1u : (unsigned)(live > 4 ? 3 : live - 1);
-    if (fr > s_sl.max && s_sl.tick - s_sl.state_at >= 60) {   /* (the GPU's most is known once it generates) */
-        DesSlState st;
-        sl_read_state(&st);
-    }
-    if (fr > s_sl.max) {
-        if (!s_sl.said_clamp++) printf("[FG] this GPU makes up to x%u: DLSS frame generation x%u runs as x%u\n", s_sl.max + 1u, fr + 1u, s_sl.max + 1u);
-        fr = s_sl.max;
-    }
+    fgm_why(game_frame && wanted, !s_sl.inputs);
+    unsigned fr = fgm_held() >= 2 ? (unsigned)fgm_held() - 1u : s_sl.frames ? s_sl.frames : 1u;   /* (no change of count while none) */
+    if (fr > s_sl.max) fr = s_sl.max;
     sl_set(gen ? 1 : 0, fr);
     if (gen) {
         s_fg.made++;
@@ -1226,14 +1480,14 @@ static void sl_present_end(void)
             if (!s_sl.latency(&lt)) memset(&lt, 0, sizeof lt);
             const double fm = s_sl.ft_n ? s_sl.ft_sum / s_sl.ft_n : 0.0;
             const double fv = s_sl.ft_n ? s_sl.ft_sq / s_sl.ft_n - fm * fm : 0.0;
-            printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no inputs %u, HDR %u, off %u%s, DLSS-G status 0x%x, "
+            printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no inputs %u, HDR %u, off %u, no amount %u%s, amount x%d (%s), DLSS-G status 0x%x, "
                    "frames presented per rendered %u, rendered frame time %.2f ms (sd %.2f, max %.2f), window not in front %u, Reflex latency %.1f ms (render %.1f ms)%c",
-                   s_fg.presents, s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, dx, have ? st.status : s_sl.status,
+                   s_fg.presents, s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, s_fg.sk_mult, dx, fgm_held(), s_fgm.why ? rsx_fg_why_text(s_fgm.why) : "making frames", have ? st.status : s_sl.status,
                    have ? st.presented : s_sl.presented, fm, fv > 0.0 ? sqrt(fv) : 0.0, s_sl.ft_max, s_sl.nofocus, lt.total_us / 1000.0, lt.gpu_us / 1000.0, 10);
         }
         s_sl.ft_n = s_sl.nofocus = 0;
         s_sl.ft_sum = s_sl.ft_sq = s_sl.ft_max = 0.0;
-        s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = 0;
+        s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = s_fg.sk_mult = 0;
     }
     sl_next_token();
     void* const tok = s_sl.token;
@@ -1365,7 +1619,7 @@ static void fg_split(int slot)
     if (dl) sl_hudless_give(1);
 }
 
-/* rf_tail, at the present (RSX_FG=2 to 4 only): a frame with inputs whose
+/* rf_tail, at the present (RSX_FG=2 only): a frame with inputs whose
  * HUD-less picture was not given (no split on an RGBA8 T in the batches) tells
  * Streamline the picture's rectangle alone, so it is made from the whole
  * picture. */
@@ -1385,9 +1639,13 @@ static void fg_present_begin(int game_frame)
         sl_present_begin(game_frame);
         return;
     }
+    if (game_frame) fgm_pace();   /* (Auto with no cap: the drawn rate held under the display, before the lock) */
     fg_lock();
     s_fg.locked = 1;
     s_fg.presents++;
+    const int wanted = fg_wanted();
+    if (wanted) fgm_update();
+    fgm_why(game_frame && wanted, !(s_fg.pending && s_fg.prepared));
     int gen = 0;
     if (s_fg.pending) {   /* fg_prepare took the frame number and configured it */
         s_fg.pending = 0;
@@ -1399,6 +1657,8 @@ static void fg_present_begin(int game_frame)
         } else if (s_fg.pend_gen) {
             if (s_hdr.active) {
                 s_fg.sk_hdr++;
+            } else if (fgm_held() < 2) {   /* (Auto: 2x does not fit the display) */
+                s_fg.sk_mult++;
             } else if (!s_fg.prepared || !s_fg.fctx) {   /* (the prepare failed, or the size changed since) */
                 s_fg.sk_fsr++;
             } else if (s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
@@ -1417,8 +1677,10 @@ static void fg_present_begin(int game_frame)
         if (s_hdr.active) {
             s_fg.sk_hdr++;
             if (!s_fg.said_hdr++) printf("[FG] HDR output: frame generation off (SDR only for now)\n");
-        } else if (!game_frame || fg_live() < 1) {
+        } else if (!game_frame || !wanted) {
             s_fg.sk_off++;
+        } else if (fgm_held() < 2) {
+            s_fg.sk_mult++;
         } else {
             s_fg.sk_fsr++;
             if (aa_mode() != 4 && !s_fg.said_aa++) printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating\n");
@@ -1451,8 +1713,14 @@ static void fg_present_end(void)
     if (s_fg.presents < FG_ST_PRESENTS) return;
     if (lg > 0 && s_fg.lines < 50) {
         s_fg.lines++;
-        char dx[96];
+        char dx[160];
         dx[0] = 0;
+        static LARGE_INTEGER t_line;   /* (the Presents' spacing since the last line) */
+        LARGE_INTEGER now, fq;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&fq);
+        const double ms = t_line.QuadPart ? (double)(now.QuadPart - t_line.QuadPart) * 1000.0 / (double)fq.QuadPart / s_fg.presents : 0.0;
+        t_line = now;
         gpu_present_stats st;
         memset(&st, 0, sizeof st);
         if (gpu_swap_stats(s_rc_dev, s_rc_swap, &st) == 0) {   /* (the proxy's own presents, and the display's refreshes) */
@@ -1463,10 +1731,10 @@ static void fg_present_end(void)
             s_fg.st_sync = st.sync_refresh_count;
             s_fg.st_valid = 1;
         }
-        printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no FSR %u, HDR %u, off %u%s%c", s_fg.presents,
-               s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, dx, 10);
+        printf("[FG] presents %u, generating %u (of them from the whole picture, no HUD-less: %u), skipped: no FSR %u, HDR %u, off %u, no amount %u%s, amount x%d (%s), Presents %.2f ms apart%c", s_fg.presents,
+               s_fg.made, s_fg.sk_hl, s_fg.sk_fsr, s_fg.sk_hdr, s_fg.sk_off, s_fg.sk_mult, dx, fgm_held(), s_fgm.why ? rsx_fg_why_text(s_fgm.why) : "making frames", ms, 10);
     }
-    s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = 0;
+    s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = s_fg.sk_mult = 0;
 }
 
 /* Before ResizeBuffers or a change of fullscreen state (HDR switches resize
@@ -1498,6 +1766,9 @@ static void fg_resized(void)
  * textures and the table pool go with the device. */
 static void fg_stop(void)
 {
+    s_fg_asked = 0;
+    if (s_fgm.pace_timer) CloseHandle(s_fgm.pace_timer);
+    memset(&s_fgm, 0, sizeof s_fgm);
     if (!s_fg.on && !s_fg.fctx && !s_fg.sctx) return;
     if (s_fg.kind == FG_DLSS) {
         sl_stop();

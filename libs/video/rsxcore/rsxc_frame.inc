@@ -1230,7 +1230,7 @@ static void rf_tail(RfJob* const j)
     if (j->present) {
         hold_frame(fi);
         blit_to_window(fi);
-        fg_tail();   /* (RSX_FG=2 to 4: the HUD-less rectangle alone, when no picture was given at a split) */
+        fg_tail();   /* (RSX_FG=2: the HUD-less rectangle alone, when no picture was given at a split) */
     }
 
     /* Close and execute */
