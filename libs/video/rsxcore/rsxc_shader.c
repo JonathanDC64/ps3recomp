@@ -252,6 +252,7 @@ static int s_fp_baked;
  * thread). */
 static rsxc_light_row* volatile s_lt_rows;
 static volatile u32 s_lt_n;
+static u8* s_lt_flags;   /* per row: 1 the receiver edit was made, 2 it was skipped or failed (a variant) */
 int rsxc_light_row_make(const uint8_t* ucode, uint32_t usz, int n, const uint32_t (*offs)[4], rsxc_light_row* out)
 {
     if (!ucode || !out || !offs || n < 1 || n > 4) return 0;
@@ -283,13 +284,21 @@ void rsxc_light_table_set(const rsxc_light_row* rows, uint32_t n)
         memcpy(t, rows, n * sizeof *t);
         qsort(t, n, sizeof *t, lt_cmp);
     }
-    /* (an old table is kept, never freed: a draw may still be reading it) */
-    s_lt_n = 0;
-    s_lt_rows = t;
+    if (s_lt_rows) {   /* once: the draw path reads it without a lock */
+        free(t);
+        fprintf(stderr, "[LIGHTSHADOWS] the light table is set already; this one is not used\n");
+        return;
+    }
+    u8* fl = n ? (u8*)calloc(n, 1) : NULL;
+    if (n && !fl) { free(t); return; }
+    for (u32 i = 0; i < n; i++)
+        if (t[i].n > 4) t[i].n = 4;
+    s_lt_flags = fl;
     s_lt_n = n;
+    s_lt_rows = t;
 }
-int rsxc_light_table_size(void) { return s_lt_rows ? (int)s_lt_n : 0; }
-int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4])
+/* The row of a hash, or -1. */
+static int lt_find(uint32_t hash)
 {
     const rsxc_light_row* r = s_lt_rows;
     u32 lo = 0, hi = r ? s_lt_n : 0;
@@ -297,9 +306,20 @@ int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4])
         const u32 mid = (lo + hi) / 2;
         if (r[mid].hash < hash) lo = mid + 1; else hi = mid;
     }
-    if (!r || lo >= s_lt_n || r[lo].hash != hash) return 0;
-    memcpy(k, r[lo].k, sizeof r[lo].k);
-    return r[lo].n;
+    return r && lo < s_lt_n && r[lo].hash == hash ? (int)lo : -1;
+}
+int rsxc_light_edited(uint32_t hash)
+{
+    const int i = lt_find(hash);
+    return i >= 0 && s_lt_flags[i] == 1;
+}
+int rsxc_light_table_size(void) { return s_lt_rows ? (int)s_lt_n : 0; }
+int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4])
+{
+    const int i = lt_find(hash);
+    if (i < 0) return 0;
+    memcpy(k, s_lt_rows[i].k, sizeof s_lt_rows[i].k);
+    return s_lt_rows[i].n;
 }
 
 /* The knob RSX_LIGHT_SHADOWS, 0-2 (rsxc_pl.inc); 0 while there is no table. */
@@ -334,17 +354,17 @@ static int str_insert(char* hlsl, size_t cap, char* at, const char* s)
     memcpy(at, s, sl);
     return 1;
 }
+static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n);
 static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 fp_addr)
 {
     if (!rsxc_light_table_size()) return 1;
     u8 k[4][4];
-    const int n = rsxc_light_lookup(rsx_fp_code_hash(ucode, RSX_FP_MAX_BYTES), k);
-    if (n <= 0) return 1;
-    const int on = rsxc_light_mode() != 0;
-    rsxc_pl_built[on] = 1;
-    if (!on) return 1;
+    const u32 h = rsx_fp_code_hash(ucode, RSX_FP_MAX_BYTES);
+    const int n = rsxc_light_lookup(h, k), row = lt_find(h);
+    if (n <= 0 || row < 0) return 1;
+    if (!rsxc_light_mode()) { rsxc_pl_built[0] = 1; return 1; }
     u32 at[FPCB_KMAX];
-    if (rsx_fp_const_offsets(ucode, RSX_FP_MAX_BYTES, at, FPCB_KMAX) > PL_ID_K) return 1;
+    if (rsx_fp_const_offsets(ucode, RSX_FP_MAX_BYTES, at, FPCB_KMAX) > PL_ID_K) { s_lt_flags[row] |= 2; return 1; }
     /* Unit 15 takes the atlas. A program with only 2D units declares them as
      * one array (rsx_fp_decompiler.c): it becomes 15 and a lone unit 15, when
      * the program does not use unit 15. */
@@ -355,8 +375,29 @@ static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 f
            : ((!strstr(hlsl, "Texture2D   rsx_tex15 : register(t15);") && !strstr(hlsl, "Texture2D rsx_tex15 : register(t15);"))
               || strstr(hlsl, "rsx_tex15.") || strstr(hlsl, "rsx_tex["))) {
         if (skipped < 4 && ++skipped) fprintf(stderr, "[LIGHTSHADOWS] fp=0x%X: unit 15 not free, no shadows\n", fp_addr);
+        s_lt_flags[row] |= 2;
         return 1;
     }
+    /* On a copy: a text that would not fit stays as it was (unshadowed). */
+    char* w = (char*)malloc(cap);
+    int ok = w != NULL;
+    if (ok) {
+        memcpy(w, hlsl, strlen(hlsl) + 1);
+        ok = fp_lightshadows_edit(w, cap, (const u8 (*)[4])k, n);
+        if (ok) memcpy(hlsl, w, strlen(w) + 1);
+    }
+    free(w);
+    s_lt_flags[row] |= ok ? 1 : 2;
+    if (ok) rsxc_pl_built[1] = 1;
+    static int said;
+    if (said < 2 && ++said)
+        fprintf(stderr, "[LIGHTSHADOWS] fp=0x%X: receiver edit, %d lights%s\n", fp_addr, n, ok ? "" : ": did not fit, no shadows");
+    return 1;
+}
+static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n)
+{
+    static const char arr[] = "Texture2D    rsx_tex[16] : register(t0);\n";
+    char* ad = strstr(hlsl, arr);
     if (ad) {
         strstr(ad, "[16]")[2] = '5';   /* rsx_tex[16] -> rsx_tex[15] */
         if (!str_insert(hlsl, cap, ad + sizeof arr - 1, "Texture2D   rsx_tex15 : register(t15);\n")) return 0;
@@ -391,7 +432,7 @@ static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 f
         "float pl_cube_vis(float3 p, float4 lp, float4 lc) {\n"
         "    int li = -1;\n"
         "    [unroll] for (int i = 0; i < %d; i++)\n"
-        "        if (li < 0 && fp_constants[%d + i].w > 0.0 && all(abs(lc - fp_constants[%d + i]) <= 1e-4)) li = i;\n"
+        "        if (li < 0 && fp_constants[%d + i].w > 0.0 && all(abs(float4(lp.xyz, lc.w) - fp_constants[%d + i]) <= 1e-3 * (1.0 + abs(fp_constants[%d + i])))) li = i;\n"
         "    if (li < 0) return 1.0;\n"
         "    const float end = lc.w;\n"
         "    const float3 v = p - lp.xyz;\n"
@@ -424,7 +465,7 @@ static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 f
         "        sum += lerp(lerp(lit[0], lit[1], t.x), lerp(lit[2], lit[3], t.x), t.y);\n"
         "    }\n"
         "    return lerp(1.0, sum / %d.0, %d.0 / 100.0);\n"
-        "}\n", PL_MAX_LIGHTS, PL_ID_K, PL_ID_K, npts, npts, off, sf, npts, st);
+        "}\n", PL_MAX_LIGHTS, PL_ID_K, PL_ID_K, PL_ID_K, npts, npts, off, sf, npts, st);
     char* m = strstr(hlsl, "main(PSInput input)");
     if (!m) return 0;
     char* line = m;
@@ -440,8 +481,6 @@ static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 f
                  "fp_constants[%u]), 1.0);\n", i, k[i][0], k[i][2]);
         if (!str_insert(hlsl, cap, nl + 1, v)) return 0;
     }
-    static int said;
-    if (said < 2 && ++said) fprintf(stderr, "[LIGHTSHADOWS] fp=0x%X: receiver edit, %d lights\n", fp_addr, n);
     return 1;
 }
 

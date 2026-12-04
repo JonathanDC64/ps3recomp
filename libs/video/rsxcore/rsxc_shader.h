@@ -126,15 +126,21 @@ int rsxc_fp_seen(int i, u32* ea, u32* len);
  *                        for each of its n lights (1-4), the ucode byte
  *                        offsets of those four inline constants. 0 when an
  *                        offset is not one of the program's constants.
- *  rsxc_light_table_set  the table (copied; a later call replaces it). With
- *                        none, the knob does nothing.
+ *  rsxc_light_table_set  the table (copied), once, before rendering starts;
+ *                        a later call is ignored. With none, the knob does
+ *                        nothing.
  *  rsxc_light_table_size / rsxc_light_lookup  its size; a program's row (n, or
- *                        0 when it has none). */
+ *                        0 when it has none).
+ *  rsxc_light_edited     1 when the program's text has the receiver edit (it
+ *                        is skipped for a program that uses unit 15 or more
+ *                        than 124 constants): only then do its draws get the
+ *                        atlas and the cubes' lights. */
 typedef struct rsxc_light_row { uint32_t hash; uint8_t n; uint8_t k[4][4]; } rsxc_light_row;
 int rsxc_light_row_make(const uint8_t* ucode, uint32_t usz, int n, const uint32_t (*offs)[4], rsxc_light_row* out);
 void rsxc_light_table_set(const rsxc_light_row* rows, uint32_t n);
 int rsxc_light_table_size(void);
 int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4]);
+int rsxc_light_edited(uint32_t hash);
 int rsxc_light_mode(void);    /* RSX_LIGHT_SHADOWS, 0-2; 0 without a table */
 extern int rsxc_pl_built[2];  /* a lit program was built without [0] / with [1] the edit */
 extern int rsxc_pl_spread;   /* the soft edge's points: 9, or 4 on integrated GPUs */

@@ -89,19 +89,24 @@ static int pl_lights_pick(int mode)
     return n;
 }
 
-/* The lit draws: the atlas at unit 15 and the cubes' lights at
- * fp_constants[124 + i] (zero for none: the light is left unshadowed). */
+/* The lit draws whose text has the edit: the atlas at unit 15 and the cubes'
+ * lights at fp_constants[124 + i], each its position and falloff end (the
+ * receiver finds its light's cube by them; zero for none: the light is left
+ * unshadowed). */
 static void pl_cube_bind_lit(u32 n)
 {
     const int ok = s_plc_have && s_plc_z >= 0 && GPU_VALID(s_zeta[s_plc_z].tex);
     const u32 par = (u32)s_d3d.vp_parity;
+    float tmp[PL_MAX_LIGHTS * 4];
+    memset(tmp, 0, sizeof tmp);
+    for (int l = 0; ok && l < s_plc_nlights; l++) {
+        memcpy(&tmp[l * 4], &s_plc_light[l][0], 12);
+        tmp[l * 4 + 3] = s_plc_light[l][7];
+    }
     for (u32 i = 0; i < s_plc_nlit; i++) {
         const u32 slot = s_plc_lit[i];
-        if (slot >= n || (slot >> VP_FPCB_CHUNK_SHIFT) >= s_fpcb_hi) continue;
+        if (slot >= n || (slot >> VP_FPCB_CHUNK_SHIFT) >= s_fpcb_hi || !rsxc_light_edited(s_plc_lit_h[i])) continue;
         float* ids = (float*)fpcb_ptr(slot, par) + (FPCB_K + PL_ID_K) * 4;
-        float tmp[PL_MAX_LIGHTS * 4];
-        memset(tmp, 0, sizeof tmp);
-        for (int l = 0; ok && l < s_plc_nlights; l++) memcpy(&tmp[l * 4], &s_plc_light[l][4], 16);
         memcpy(ids, tmp, sizeof tmp);
         if (ok)
             srv_write(draw_srv(slot) + 15u, s_zeta[s_plc_z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
@@ -123,9 +128,16 @@ static void pl_cube_prepare(const D3D12DrawRecord* draws, u32 n)
     s_plc_have = 0;
     s_plc_nlights = 0;
     const int mode = s_pl_m;
-    if (!mode) return;
-    if (!s_rf_thread_on()) pl_cube_build(draws, n, mode);
-    pl_cube_bind_lit(n);
+    if (mode) {
+        if (!s_rf_thread_on()) pl_cube_build(draws, n, mode);
+        pl_cube_bind_lit(n);
+    }
+    /* The batch's lists end here (pl_begin's slot test alone would miss a
+     * batch whose first draw's slot is past the last one's). */
+    s_pl_nl = 0;
+    s_plc_n = s_plc_lost = 0;
+    s_plc_nlit = 0;
+    s_pl_last_slot = ~0u;
 }
 
 static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
@@ -157,6 +169,7 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
             const PlCubeMesh* m = &s_plc_m[i];
             const D3D12DrawRecord* dr = m->rec < n ? &draws[m->rec] : NULL;
             if (!dr || !dr->is_vp || dr->is_clear || dr->uvc || !dr->pso.v || dr->pso_serial != s_rf_serial) continue;
+            if (dr->ctgt != 0 || !dr->zeta || dr->rt_w != 2048 || dr->rt_h != 2048) continue;   /* (still the shadow pass's) */
             const float dx = m->t[0] - L[0], dy = m->t[1] - L[1], dz = m->t[2] - L[2];
             if (dx * dx + dy * dy + dz * dz > (L[7] + 2.0f) * (L[7] + 2.0f)) continue;
             if (dx * dx + dz * dz < cut * cut) continue;
@@ -272,6 +285,8 @@ static void pl_cube_pass(const RfJob* j, gpu_cmd* rc)
     gpu_cmd_set_table_pools(rc, s_rc_srv_pool, s_rc_samp_pool);
     if (s_vf_cap) gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, 0, j->par));
     gpu_cmd_push_const1(rc, 5, 0, 0);
+    s_vp_topo_strip = 0;   /* (a new command list: set it, the last batch's value means nothing here) */
+    gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
     if (GPU_VALID(j->ib))
         gpu_cmd_set_ib(rc, gpu_buffer_addr(s_rc_dev, j->ib) + (u64)j->par * j->icap * 4, j->icap * 4,
                        GPU_FORMAT_R32_UINT);

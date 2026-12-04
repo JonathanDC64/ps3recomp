@@ -30,9 +30,10 @@ static u32 s_pl_nl, s_pl_last_slot = ~0u;
 typedef struct { u32 rec; int vs; u32 nv, ni; float t[3]; float c[RSX_MAX_VERTEX_CONSTANTS * 4]; } PlCubeMesh;
 static PlCubeMesh* s_plc_m;
 static u32 s_plc_n, s_plc_lost;
-/* This batch's point-lit draws (record numbers): rsxc_plcube.inc gives each
- * the atlas at unit 15 and the cubes' lights at fp_constants[124-127]. */
-static u32 s_plc_lit[MAX_DRAWS], s_plc_nlit;
+/* This batch's point-lit draws (record numbers, program hashes):
+ * rsxc_plcube.inc gives each whose text has the edit (rsxc_light_edited) the
+ * atlas at unit 15 and the cubes' lights at fp_constants[124-127]. */
+static u32 s_plc_lit[MAX_DRAWS], s_plc_lit_h[MAX_DRAWS], s_plc_nlit;
 
 /* 1 on an integrated GPU (gpu_adapter_info.integrated), read once. */
 static int pl_igpu(void)
@@ -142,9 +143,13 @@ static void pl_note(u32 foff)
     if (!s_pl_m) return;
     u32 usz = 0;
     u8 k4[4][4];
-    const int n = rsxc_light_lookup(fp_hash_at(foff, &usz), k4);
+    const u32 h = fp_hash_at(foff, &usz);
+    const int n = rsxc_light_lookup(h, k4);
     if (n <= 0) return;
-    if (s_plc_nlit < MAX_DRAWS) s_plc_lit[s_plc_nlit++] = s_pl_last_slot;
+    if (s_plc_nlit < MAX_DRAWS) {
+        s_plc_lit[s_plc_nlit] = s_pl_last_slot;
+        s_plc_lit_h[s_plc_nlit++] = h;
+    }
     extern uint8_t* vm_base;
     float k[FPCB_KMAX * 4];
     const int nk = rsx_fp_extract_consts(vm_base + foff, RSX_FP_MAX_BYTES, k, FPCB_KMAX);
