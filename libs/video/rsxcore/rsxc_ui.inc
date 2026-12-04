@@ -49,7 +49,7 @@ static int ui_mode(void)
         s_ui_mode = 0;
         const char* e = getenv("RSX_UI_RES");
         u32 w = 0, h = 0;
-        if (e && sscanf(e, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 && (u64)w * h <= 4ull * UI_RES_CAP) {
+        if (e && sscanf(e, "%ux%u", &w, &h) == 2 && w >= 64 && h >= 64 && w <= 16384 && h <= 16384) {
             s_ui_mode = 2; s_ui_fw = w; s_ui_fh = h;
         } else if (e && atoi(e) == 1)
             s_ui_mode = 1;
@@ -65,16 +65,19 @@ static void ui_display_dims(u32* w, u32* h)
     *w = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.width);
     *h = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.height);
     const int m = ui_mode();
-    if (m == 2) { *w = s_ui_fw; *h = s_ui_fh; return; }
-    if (m != 1) return;
-    /* blit_to_window's rectangle (rsxc_hdr.inc): the frame's shape in the window */
-    const u32 ww = s_d3d.win_w, wh = s_d3d.win_h;
-    if (!ww || !wh || !s_d3d.width || !s_d3d.height) { *w = s_d3d.host_w; *h = s_d3d.host_h; return; }
-    const float ar = rsx_aspect();
-    const float gh = (float)s_d3d.height, gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;
-    float k = (float)ww / gw;
-    if ((float)wh / gh < k) k = (float)wh / gh;
-    u32 vw = (u32)floorf(gw * k + 0.5f), vh = (u32)floorf(gh * k + 0.5f);
+    u32 vw, vh;
+    if (m == 2) { vw = s_ui_fw; vh = s_ui_fh; }   /* a fixed size: capped as the window's */
+    else if (m != 1) return;
+    else {
+        /* blit_to_window's rectangle (rsxc_hdr.inc): the frame's shape in the window */
+        const u32 ww = s_d3d.win_w, wh = s_d3d.win_h;
+        if (!ww || !wh || !s_d3d.width || !s_d3d.height) { *w = s_d3d.host_w; *h = s_d3d.host_h; return; }
+        const float ar = rsx_aspect();
+        const float gh = (float)s_d3d.height, gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;
+        float k = (float)ww / gw;
+        if ((float)wh / gh < k) k = (float)wh / gh;
+        vw = (u32)floorf(gw * k + 0.5f); vh = (u32)floorf(gh * k + 0.5f);
+    }
     if ((u64)vw * vh > UI_RES_CAP) {
         const float c = sqrtf((float)UI_RES_CAP / ((float)vw * (float)vh));
         vw = (u32)floorf((float)vw * c); vh = (u32)floorf((float)vh * c);
@@ -115,8 +118,9 @@ static void ui_swap(OffRT* r)
  * rsx_scale_apply does; the offscreen targets and depth surfaces stay. */
 static void ui_res_apply(void)
 {
-    static int was_on = 0;
-    if (!ui_on() && !was_on) return;
+    static int was_on = 0;   /* on since the last clean-up: T' can exist before a window size holds */
+    if (ui_on()) was_on = 1;
+    else if (!was_on) return;
     u32 w, h;
     ui_display_dims(&w, &h);
     if (w == s_d3d.host_w && h == s_d3d.host_h) {
