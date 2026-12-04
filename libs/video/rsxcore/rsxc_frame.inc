@@ -28,6 +28,9 @@ typedef struct RfJob {
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
     float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
     int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
+    float mv_cam[16];           /* RSX_MV: this batch's camera (its first candidate's c0-c3), the one mv_m is from ... */
+    int mv_cam_ok;              /* ... when it had a candidate */
+    u32 mv_bn, mv_sn;           /* RSX_MV: this batch's number, and the last scene's (its velocity's), s_mv_cm bn + 1, sn */
     float jit[2];               /* RSX_JITTER: the scene's offset this batch, T host pixels (0 0: none) */
 } RfJob;
 static RfJob s_rf_job;
@@ -176,21 +179,64 @@ static void rf_vp_pass(RfJob* const j)
             }
             /* RSX_UI_RES (rsxc_ui.inc): where the scene ends and the HUD,
              * drawn at the display buffers' size, begins. ui_done: the slot
-             * this batch moved to T' (the draws after it keep it there). */
+             * this batch moved to T' (the draws after it keep it there). The
+             * split comes at or after the AA pass, the motion blur and AO,
+             * which work on T at the render size: it is held back past them
+             * and logged below, once they are picked. */
             int ui_t = -1, ui_done = -1;
             u32 ui_before = 0;
-            if (ui_on() && j->present) {   /* (2D frames too: ui_pick_2d) */
+            if (ui_on() && j->present)   /* (2D frames too: ui_pick_2d) */
                 ui_t = ui_pick(draws, j->n, aa_t, aa_before, &ui_before);
+            /* RSX_AA=3, TAA (rsxc_taa.inc), 4, FSR (rsxc_ffx.inc), and 5, DLAA (rsxc_dlss.inc): the scene
+             * and its camera, on aa_pick's target. A presented scene it does not
+             * run on starts its history again. */
+            SceneCam taa_sc;
+            int taa = 0;
+            if (aa_t >= 0 && taa_wants()) {
+                int why = SC_RUN;
+                taa = scene_pick(draws, j->n, j->par, &taa_sc, &why) && taa_sc.t == aa_t;
+            }
+            int taa_hok = 0;
+            if (taa) taa_hok = taa_take();
+            else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
+            /* RSX_MBLUR: the draw its blur replaces (rsxc_mblur.inc), or ~0u. */
+            const u32 mb_at = mb_pick(draws, j->n, j->present);
+            /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
+             * for only while a pass or RSX_SCENE_LOG asks. RSX_AO: its pass,
+             * on the scene's target before op ao_before (rsxc_ao.inc). */
+            SceneCam scam;   /* (scene_pick's, when it ran) */
+            int ao_before = -1;
+            if (!knob_ao()) {
+                s_ao.log_valid = 0;
+                s_ao.hist_ok = 0;
+            }
+            if (!knob_cs()) s_cs.log_valid = 0;
+            s_cs.go = 0;
+            if ((knob_scene_log() > 0 || knob_ao() || knob_cs()) && j->present && j->n >= AA_MIN_SCENE) {
+                int why = SC_RUN;
+                const int ok = scene_pick(draws, j->n, j->par, &scam, &why);
+                if (knob_scene_log() > 0) scene_log(&scam, ok, why, j->n);
+                if (ok && (knob_ao() || knob_cs())) ao_before = ao_point(draws, j->n, &scam);
+                if (knob_ao()) {
+                    ao_log(draws, j->n, &scam, ao_before, !ok ? s_sc_why[why] : ao_before < 0 ? k_ao_no_point : NULL);
+                    if (ao_before < 0) s_ao.hist_ok = 0;   /* (the next AO'd scene is not the last's) */
+                }
+                /* RSX_CS: contact shadows at the same point (rsxc_cs.inc) */
+                if (knob_cs()) {
+                    if (ao_before >= 0) cs_begin(draws, j->n, &scam, ao_before, j->par);
+                    else cs_log(!ok ? s_sc_why[why] : k_ao_no_point);
+                }
+            }
+            /* RSX_UI_RES: not before what needs T at the render size, the blur
+             * (it draws as T's own pass) and AO. */
+            if (ui_on() && j->present) {
+                if (ui_t >= 0 && ui_before > 0) {   /* (a 2D frame splits at op 0) */
+                    if (ao_before >= 0 && ui_before < (u32)ao_before) ui_before = (u32)ao_before;
+                    if (mb_at != ~0u && ui_before <= mb_at) ui_before = mb_at + 1;
+                    if (ui_before >= j->n) ui_t = -1;
+                }
                 if (ui_t >= 0 || j->n >= AA_MIN_SCENE)   /* (not the one-op batches) */
                     ui_log(ui_t, ui_before, j->n);
-            }
-            /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
-             * for only while a pass or RSX_SCENE_LOG asks. */
-            if (knob_scene_log() > 0 && j->present && j->n >= AA_MIN_SCENE) {
-                SceneCam sc;
-                int why = SC_RUN;
-                const int ok = scene_pick(draws, j->n, j->par, &sc, &why);
-                scene_log(&sc, ok, why, j->n);
             }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
@@ -215,28 +261,45 @@ static void rf_vp_pass(RfJob* const j)
                  * goes back: its root signature, which drops every root
                  * argument (vf_buf's is set again here, the rest per draw
                  * below), its topology, and the targets bound now. */
+                int rebind = 0, mb_done = 0;
+                if (ao_before >= 0 && d >= (u32)ao_before) {   /* (before AA's: AA smooths its result) */
+                    const int ao_ran = knob_ao() &&
+                        ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
+                    rebind = ao_ran;
+                    if (cs_run(&scam, j->jit, ao_ran)) rebind = 1;
+                    ao_before = -1;
+                }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if (aa_run_rt(aa_t)) {
-                        gpu_cmd_set_layout(rc, s_d3d.vp_layout);
-                        if (s_vf_cap) {   /* the chunk bound before */
-                            gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
-                            vf_in = s_vf_cap;
-                        }
-                        gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
-                        s_vp_topo_strip = 0;
-                        gpu_pass ap;
-                        ap.nrt = 0;
-                        if (!cur_nocol) {
-                            ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
-                            for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
-                                ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
-                            if (cur_mv) ap.rt[ap.nrt++] = s_mvt.rtv;
-                        }
-                        ap.ds = cur_z < 0 ? s_rc_depth_dsv
-                              : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
-                        gpu_cmd_pass_begin(rc, &ap);
-                    }
+                    if ((taa && ((aa_mode() == 4 && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
+                                 (aa_mode() == 5 && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
+                                 taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
+                }
+                /* RSX_MBLUR: its passes in place of the title's blur (when they
+                 * cannot run, the title's draw goes ahead as before) */
+                if (d == mb_at) {
+                    mb_done = mb_run(dr, j->par, j->mv_m, j->mv_far, mv_clr);
+                    rebind |= mb_done;
+                }
+                if (rebind) {
+                    gpu_cmd_set_layout(rc, s_d3d.vp_layout);
+                    if (s_vf_cap) {   /* the chunk bound before */
+                        gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
+                        vf_in = s_vf_cap;
+                    }
+                    gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
+                    s_vp_topo_strip = 0;
+                    gpu_pass ap;
+                    ap.nrt = 0;
+                    if (!cur_nocol) {
+                        ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
+                        for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
+                            ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                        if (cur_mv) ap.rt[ap.nrt++] = s_mvt.rtv;
+                    }
+                    ap.ds = cur_z < 0 ? s_rc_depth_dsv
+                          : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
+                    gpu_cmd_pass_begin(rc, &ap);
                 }
                 /* RSX_UI_RES: T scaled into T' here, and the slot points at
                  * T' for the rest of the frame. The split pass bound its own
@@ -252,6 +315,11 @@ static void rf_vp_pass(RfJob* const j)
                     } else if (s_d3d.off_rt[ui_t].ui_in)
                         ui_done = ui_t;   /* already at T': a 2D frame after another */
                     ui_t = -1;
+                }
+                if (mb_done) {   /* the blur drew T in place of the title's draw */
+                    s_last_drawn_slot = off_rt_find(dr->rt_off);
+                    s_last_drawn_off = dr->rt_off;
+                    continue;
                 }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
@@ -507,7 +575,14 @@ static void rf_vp_pass(RfJob* const j)
                         dpso = look;
                     }
                 }
-                if (cur_mv && !dpso.v) continue;   /* RSX_MV: the fallback has no velocity half */
+                if (cur_mv && !dpso.v) {   /* RSX_MV: the fallback has no velocity half */
+                    static int said = 0;
+                    if (said < 8 && ++said)
+                        fprintf(stderr, "[MV] draw %u skipped: its fragment program has no pipeline with or"
+                                        " without the velocity half (frame %llu)%c",
+                                d, (unsigned long long)s_d3d.frame_count, 10);
+                    continue;
+                }
                 gpu_cmd_set_pipeline(rc, dpso.v ? dpso : vpso);
                 /* Per-draw viewport: the guest rect when sane, else the
                  * full target. Scissor tracks the same rect. */
@@ -844,6 +919,7 @@ static void rf_after1(RfJob* const j)
     s_d3d.vp_vb_offset = 0;
     s_vb_cursor = 0;
     s_d3d.draw_count = 0;
+    bd_reset();   /* (RSX_BLEND_DEPTH: the batch's notes) */
     s_d3d.vp_parity ^= 1;  /* next frame's records go to the other half */
     s_vf_off = 0;
     s_vf_lo = s_vf_end = 0;   /* the next frame's first descriptor finds its chunk (rc_arena_fit) */
@@ -1816,6 +1892,8 @@ rtt_dump_done:;
     double _pre0 = perf_on() ? perf_now() : 0.0;
     tcj_dispatch();
     s_psj_defer = psj_threads() > 0;
+    mvb_collect();
+    s_mvb_pass = 1;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     /* The port's images changed (rsx_texture_override.h): each texture of a shape it watches, and each holding
      * one of its images, asks again at its next bind. One read a frame; the walk only when they change. */
@@ -2136,6 +2214,7 @@ rtt_dump_done:;
                          if (s_perf_pso_miss != _pm0) s_perf_pmiss += _pt; }
     }
     s_psj_defer = 0;
+    s_mvb_pass = 0;
     psj_finish();
     /* RSX_MV: a twin whose pipeline failed on the build threads is drawn as
      * before (its own looked up now, here). */
@@ -2205,6 +2284,10 @@ rtt_dump_done:;
     j->ev = s_zq_ev;
     j->mv_far = s_mv_cm.m_ok;
     memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
+    j->mv_cam_ok = s_mv_cm.have[s_mv_cur];   /* (before this batch's mv_batch_end, in rf_after1) */
+    memcpy(j->mv_cam, s_mv_cm.cam[s_mv_cur], sizeof j->mv_cam);
+    j->mv_bn = s_mv_cm.bn + 1u;
+    j->mv_sn = s_mv_cm.sn;
     j->jit[0] = s_jit.px[0]; j->jit[1] = s_jit.px[1];
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */

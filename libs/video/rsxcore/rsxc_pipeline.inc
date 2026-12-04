@@ -582,8 +582,14 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.mv = mv != 0;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
+      /* RSX_SHADOW_SOFT: a soft-edge variant still building in the background
+       * (2), or one that failed, draws with the original program. Its fxv is
+       * 0: dr_fxv gives a shadow-sampling program the variant alone. */
+      if (hit && (key.fxv & FXV_PCF) && !hit->pso.v && hit->pending != 1)
+          return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                               d2c_mask, uvclamp, hdrv, 0u, mv);
       if (hit) {
-          if (hit->pending) s_psj_last = (int)(hit - s_d3d.vp_fp);
+          if (hit->pending == 1) s_psj_last = (int)(hit - s_d3d.vp_fp);   /* (2: a twin built in the background, mvb_add) */
           s_fp_vs4 = (int)hit->vs4;
           return hit->pso;
       } }
@@ -841,6 +847,32 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         }
         vsb = vm;
     }
+    /* RSX_SHADOW_SOFT: the variant is compiled and built in the background
+     * (mvb_add; its description now, the pixel shader its builder's), and
+     * this draw takes the original program meanwhile. Outside the pre-pass,
+     * or with no room, it is built here as before. */
+    if (key.fxv & FXV_PCF) {
+        const gpu_shader none = {0};
+        gpu_pipeline_desc qd;
+        vp_fp_desc(&qd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
+                   none, gsb, blend, nrt, rtfmt, cmask, cull, depth);
+        if (key.mv) { qd.rt_format[qd.nrt] = GPU_FORMAT_R16G16_FLOAT; qd.nrt++; }
+        gm_rec qr;
+        memset(&qr, 0, sizeof qr);
+        if (s_gm_on && !key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+            const VPVSEntry* const ve = &s_d3d.vp_vs[vs_idx];
+            qr.vs_key = key.vs4 ? ve->vs4_key : ve->vs_key;
+            qr.ps_key = rsxc_shader_key(1, hlsl);
+            qr.fetch = (key.vs4 || ve->fetch) ? 1u : 0u;
+            qr.clamp = key.vs4 ? 2u : GPU_VALID(gsb) ? 1u : 0u;
+            qr.blend = blend; qr.nrt = (u32)nrt; qr.rtfmt = (u32)rtfmt; qr.cmask = cmask & 0xFu;
+            qr.cull = cull; qr.depth = depth;
+            if (qr.vs_key && qr.ps_key) { qr.magic = GM_REC_MAGIC; qr.size = sizeof qr; }
+        }
+        if (mvb_add(&qd, none, &qr, &key, hlsl))
+            return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                 d2c_mask, uvclamp, hdrv, 0u, mv);
+    }
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
     if (!GPU_VALID(pb)) {
         static int _e2=0; if (_e2 < 16 && ++_e2)
@@ -878,6 +910,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
 
     /* In the draw pre-pass: built with the frame's other missing pipelines
      * (psj_finish), which has pb from here. */
+    if (key.mv && mvb_add(&pd, pb, &rec, &key, NULL)) return k_rc_no_pipe;
     if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);

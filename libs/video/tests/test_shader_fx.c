@@ -193,7 +193,7 @@ static void test_shapes(void)
     /* nothing asked */
     expect_untouched("fxv 0", k_fx_box_text, CAP, 0);
     expect_untouched("fxv 0, line", k_fx_line_text, CAP, 0);
-    expect_untouched("an unknown bit", k_fx_box_text, CAP, 0x08000000u | 200u);
+    expect_untouched("an unknown bit", k_fx_box_text, CAP, 0x10000000u | 200u);
     expect_untouched("all without box", k_fx_box_text, CAP, FXV_ALL | 200u);
     /* BOX: the scale at or below 100%, none, or past 800% */
     expect_untouched("box 100%", k_fx_box_text, CAP, FXV_BOX | 100u);
@@ -337,6 +337,45 @@ static void test_cap(void)
     }
 }
 
+/* FXV_PCF: each compare tap of a shadow receiver becomes rsx_pcf, with the step and the cells as literals; text
+ * without a compare tap, a scale or cells of 0, and a buffer too small leave it as it was. */
+static void test_pcf(void)
+{
+    char* b;
+    g_ctx = "pcf 100%";
+    CHECK(run(k_fx_pcf_text, CAP, FXV_PCF_MAKE(100, 2, 15), &b) == 2, "not both compare taps");
+    CHECK(count_of(b, "rsx_pcf(rsx_tex1, rsx_samp1, (input.tc1).xy, (input.tc1).z).xxxx") == 1, "the TEX form");
+    CHECK(count_of(b, "rsx_pcf(rsx_tex1, rsx_samp1, (input.tc2).xy / (input.tc2).w, ") == 1, "the TXP form");
+    CHECK(count_of(b, "float rsx_pcf(") == 1, "the helper not once");
+    CHECK(strstr(b, "float rsx_pcf(") < strstr(b, " main("), "the helper not before main");
+    CHECK(count_of(b, "ts * 1.500000") == 1, "the step at 1x is not 1.5 texels");
+    CHECK(count_of(b, "floor(uv * 2.0)") == 1, "the cells");
+    CHECK(count_of(b, "rsx_tex0.Sample(rsx_samp0,") == 1, "the colour tap changed");
+    free(b);
+    g_ctx = "pcf 400%";
+    CHECK(run(k_fx_pcf_text, CAP, FXV_PCF_MAKE(400, 2, 15), &b) == 2, "not both compare taps");
+    CHECK(count_of(b, "ts * 6.000000") == 1, "the step at 4x is not 6 texels (1.5 game texels)");
+    free(b);
+    g_ctx = "pcf 1 cell";
+    CHECK(run(k_fx_pcf_text, CAP, FXV_PCF_MAKE(200, 1, 10), &b) == 2, "not both compare taps");
+    CHECK(count_of(b, "ts * 2.000000") == 1 && count_of(b, "floor(uv * 1.0)") == 1, "step or cells");
+    free(b);
+    expect_untouched("pcf, no compare tap", k_fx_box_text, CAP, FXV_PCF_MAKE(100, 2, 15));
+    expect_untouched("pcf, no compare tap (line)", k_fx_line_text, CAP, FXV_PCF_MAKE(100, 2, 15));
+    expect_untouched("pcf, scale 0", k_fx_pcf_text, CAP, FXV_PCF_MAKE(0, 2, 15));
+    expect_untouched("pcf, cells 0", k_fx_pcf_text, CAP, FXV_PCF_MAKE(100, 0, 15));
+    expect_untouched("pcf, radius 0", k_fx_pcf_text, CAP, FXV_PCF_MAKE(100, 2, 0));
+    expect_untouched("pcf off, the receiver", k_fx_pcf_text, CAP, 0);
+    g_ctx = "pcf cap";
+    CHECK(run(k_fx_pcf_text, CAP, FXV_PCF_MAKE(100, 2, 15), &b) == 2, "not changed with room");
+    const u32 need = (u32)strlen(b) + 1;
+    free(b);
+    expect_untouched("pcf cap", k_fx_pcf_text, need - 1, FXV_PCF_MAKE(100, 2, 15));
+    g_ctx = "pcf cap";
+    CHECK(run(k_fx_pcf_text, need, FXV_PCF_MAKE(100, 2, 15), &b) == 2, "not changed with exactly the room");
+    free(b);
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++)
@@ -346,6 +385,7 @@ int main(int argc, char** argv)
     test_shapes();
     test_all();
     test_cap();
+    test_pcf();
     if (g_verbose) {
         char* b;
         run(k_fx_box_text, CAP, FXV_BOX | 200u, &b);

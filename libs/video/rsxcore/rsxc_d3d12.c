@@ -101,6 +101,12 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { return gpu_native(d, GP
  * pipeline library). */
 static const int rc_be_cache_files = 1;
 
+/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler runs on D3D12 only. */
+static const int rc_be_ffx = 1;
+
+/* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS, through its bridge DLL, runs on D3D12 only. */
+static const int rc_be_dlss = 1;
+
 /* The pipeline library's folder in the shader cache: <cache>/gpu/d3d12/
  * (pipelines.lib, pipelines.n, index.built: rsxc_psolib.inc). */
 static const char rc_be_lib_dir[] = "d3d12";
@@ -261,10 +267,13 @@ static int rc_be_pso_unrecord(const rc_be_pso_desc* rec, u32 nel, gpu_pipeline_d
     return 1;
 }
 
-/* No frames in flight by default (RSX_FRAMES_IN_FLIGHT, rsxc_sync.inc): the
- * GPU wait measured 0.2% of the render thread here (docs/67), and this route
- * has not been run with them. */
-static int rc_be_frames_in_flight(void) { return 0; }
+/* Frames in flight by default (RSX_FRAMES_IN_FLIGHT, rsxc_sync.inc), as on
+ * the Vulkan route: the GPU runs one batch while the next records. Without
+ * them each batch drained the GPU first, so recording and GPU time added up:
+ * on a slower GPU (an RX 560X laptop at 720p, 30 fps) about 11 ms of
+ * recording plus 22 ms of GPU work missed the 33.3 ms frame in heavy views,
+ * 28-29 fps. RSX_FRAMES_IN_FLIGHT=0 drains at each batch as before. */
+static int rc_be_frames_in_flight(void) { return 1; }
 
 #include "rsxc_core.inc"
 

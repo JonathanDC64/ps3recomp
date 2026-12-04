@@ -123,6 +123,7 @@ static void rc_backend_shutdown(void)
      * memory. */
     vpj_sync();
     wait_for_gpu();
+    dlss_shutdown();   /* (rsxc_dlss.inc: its feature and NGX, with the GPU idle and the device still there) */
     if (s_pso_lib_on) {
         if (ps3_env_int("PS3_PSO_WAIT", 0)) pso_builds_finish();   /* (step P3S) */
         InterlockedExchange(&s_pso_pre_abort, 1);

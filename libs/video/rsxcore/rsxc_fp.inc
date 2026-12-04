@@ -363,6 +363,153 @@ static void psj_finish(void)
     s_psj_fix_n = 0;
 }
 
+/* RSX_MV_BG (default 1, live; 0: as before): a missing motion-vector twin
+ * is built on a background thread instead of in the frame's batch. Its draws
+ * keep their plain pipeline meanwhile (no velocity of their own, as when a
+ * twin cannot be made) and take the twin from the first pre-pass after it is
+ * built. Nothing builds twins at the start (the pipeline index and the
+ * neutral manifest leave them out), so turning ambient occlusion or motion
+ * vectors on, or reaching a new area with them on, brought tens of twins in
+ * one frame at 20-47 ms each, and the frame waited for all of them. The
+ * twins' vertex shaders are never freed (the VS cache only grows), and each
+ * job owns its pixel shader, freed on the render thread (mvb_collect).
+ * RSX_SHADOW_SOFT's variants (FXV_PCF, dr_pcfv) take the same road, their
+ * text compiled there too (hlsl): with the knob turned on, every program that
+ * samples a shadow map wants its variant at once (about 200 in Boletaria, up
+ * to 185 ms each, the load and the first turns of the camera stalling for
+ * seconds). Until one is built its draws keep the original program
+ * (vp_get_fp_pso), the edges hard for those frames. */
+#define MVB_MAX 512
+typedef struct {
+    gpu_pipeline_desc pd;
+    gpu_shader ps;
+    gm_rec rec;
+    char* hlsl;                         /* RSX_SHADOW_SOFT: the text to compile first (pd.ps then), else NULL */
+    size_t hlsl_n;
+    int entry;                          /* its VPFPEntry, pending 2 until taken */
+    gpu_pipeline pso;
+    volatile LONG state;                /* 0 free, 1 queued, 2 building, 3 built */
+} MvbJob;
+static MvbJob s_mvb[MVB_MAX];
+static HANDLE s_mvb_sem;                /* one count per queued job */
+static int s_mvb_threads;               /* -1: none could start */
+static int s_mvb_pass;                  /* set during the draw pre-pass */
+
+static int mvb_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_MV_BG", 1));
+    return on;
+}
+
+static DWORD WINAPI mvb_worker(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(s_mvb_sem, INFINITE);
+        for (int i = 0; i < MVB_MAX; i++) {
+            MvbJob* j = &s_mvb[i];
+            if (j->state != 1 || InterlockedCompareExchange(&j->state, 2, 1) != 1) continue;
+            if (j->hlsl) {   /* (a soft-edge variant: its text first; none if it fails) */
+                j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
+                free(j->hlsl);
+                j->hlsl = NULL;
+                j->pd.ps = j->ps;
+                j->pso = GPU_VALID(j->ps) ? pso_create_cached(&j->pd, &j->rec) : k_rc_no_pipe;
+            } else
+                j->pso = pso_create_cached(&j->pd, &j->rec);
+            InterlockedExchange(&j->state, 3);
+            break;
+        }
+    }
+}
+
+/* vp_get_fp_pso in the pre-pass, on a twin's miss: the key goes into the
+ * cache as pending in the background (2) and the pipeline to the builders.
+ * 1 if queued (the caller returns none and the draw keeps its plain
+ * pipeline), 0 if not (the frame's batch builds it, as before). hlsl: a
+ * soft-edge variant's text, compiled by the builder (copied; pd.ps none and
+ * ps none), else NULL. */
+static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key,
+                   const char* hlsl)
+{
+    if (!s_mvb_pass || s_mvb_threads < 0 || !mvb_on()) return 0;
+    if (!s_mvb_threads) {
+        if (!s_mvb_sem && !(s_mvb_sem = CreateSemaphoreW(NULL, 0, MVB_MAX, NULL))) { s_mvb_threads = -1; return 0; }
+        const int want = psj_threads() > 1 ? 2 : 1;   /* below normal: the game's threads come first */
+        for (int t = 0; t < want; t++) {
+            HANDLE h = CreateThread(NULL, 0, mvb_worker, NULL, 0, NULL);
+            if (!h) break;
+            SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+            CloseHandle(h);
+            s_mvb_threads++;
+        }
+        if (!s_mvb_threads) { s_mvb_threads = -1; return 0; }
+    }
+    int slot = -1;
+    for (int i = 0; i < MVB_MAX; i++)
+        if (s_mvb[i].state == 0) { slot = i; break; }
+    if (slot < 0) return 0;
+    char* text = NULL;
+    const size_t tn = hlsl ? strlen(hlsl) : 0;
+    if (hlsl && !(text = (char*)malloc(tn + 1))) return 0;
+    if (text) memcpy(text, hlsl, tn + 1);
+    const int at = s_d3d.vp_fp_n;
+    VPFPEntry e = *key;
+    e.pso = k_rc_no_pipe; e.pending = 2;
+    vp_fp_insert(&e);
+    if (s_d3d.vp_fp_n != at + 1) { free(text); return 0; }   /* the cache could not grow */
+    MvbJob* j = &s_mvb[slot];
+    j->pd = *pd;
+    j->ps = ps;
+    j->rec = *rec;
+    j->hlsl = text;
+    j->hlsl_n = tn;
+    j->entry = at;
+    j->pso = k_rc_no_pipe;
+    InterlockedIncrement(&s_mvb_live);
+    InterlockedExchange(&j->state, 1);
+    ReleaseSemaphore(s_mvb_sem, 1, NULL);
+    if (text) {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_SHADOW_SOFT: the soft-edge variants build in the background; their draws keep "
+                   "the original shadow until then (RSX_MV_BG)%c", 10);
+    } else {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_MV: twins build in the background; their draws keep the plain pipeline until then (RSX_MV_BG)%c", 10);
+    }
+    return 1;
+}
+
+/* Before the draw pre-pass, on the render thread: the built twins into their
+ * cache entries (a failed one stays none, and its draws plain). */
+static void mvb_collect(void)
+{
+    if (!s_mvb_live) return;
+    int took = 0;
+    for (int i = 0; i < MVB_MAX; i++) {
+        MvbJob* j = &s_mvb[i];
+        if (j->state != 3) continue;
+        VPFPEntry* e = &s_d3d.vp_fp[j->entry];
+        e->pso = j->pso;
+        e->pending = 0;
+        if (!j->pso.v) {
+            static int said;
+            if (said < 16 && ++said)
+                printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
+                       (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original" : "motion-vector twin", 10);
+        }
+        sc_shader_drop(&j->ps);
+        InterlockedExchange(&j->state, 0);
+        InterlockedDecrement(&s_mvb_live);
+        took++;
+    }
+    { static int said;
+      if (took && said < 3 && ++said) printf("[D3D12] %d pipelines built in the background (RSX_MV_BG)%c", took, 10); }
+}
+
 /* The fragment programs' texts are rsxc_shader.c's (step C3a): the b1
  * binding, the variants list (fp_variants.txt), the program memo, the
  * sprite-edge clamp's pixel half and the HDR variants. These keep the names
@@ -738,8 +885,40 @@ static int fx_fp_named(int w, u32 fp)
  * scale rt_host_dim gives a target of the draw's guest viewport size):
  * FXV_BOX and s_eff in percent (at most 800) when it is above 100, else 0, as
  * the tap then reads one texel's worth of the destination's. */
+/* RSX_SHADOW_SOFT=1 (live, default 0; a port's "Shadow edges: Soft" row):
+ * soft shadow edges. A draw that samples a shadow map (dr_shadow_mask) gets
+ * the program's FXV_PCF variant (fx_pcf in rsxc_shader.c): each compare tap
+ * a rotated 9-tap filter whose step is RSX_SHADOW_SOFT_RADIUS (default 10)
+ * tenths of a guest texel, so the same piece of the world at every shadow
+ * resolution (RSX_SHADOW_SCALE, or the render scale the map follows without
+ * it); the taps stay in their cell of an atlas RSX_SHADOW_SOFT_CELLS (default
+ * 1, the whole map; the port names Demon's Souls's 2x2 of cascades) a side.
+ * The scale is the first shadow unit's surface's (tex_z, from the pre-pass);
+ * a draw with no depth surface bound on a shadow unit gets no variant.
+ * 0 with the knob off, so no variant and no text change. Integrated GPUs keep
+ * their atlas cap (RSX_SHADOW_MAX, zeta_shadow_pct), which bounds the step. */
+static u32 zeta_scale_pct(int slot);   /* rsxc_targets.inc */
+static u32 dr_pcfv(const D3D12DrawRecord* dr)
+{
+    static int on = 0, cells = 1, rad = 10;
+    PS3_KNOB(on, ps3_env_int("RSX_SHADOW_SOFT", 0) != 0);
+    if (!on || !dr->fp_addr) return 0;
+    const u32 m = dr_shadow_mask(dr);
+    if (!m) return 0;
+    PS3_KNOB(cells, ps3_env_int("RSX_SHADOW_SOFT_CELLS", 1));
+    PS3_KNOB(rad, ps3_env_int("RSX_SHADOW_SOFT_RADIUS", 10));
+    u32 pct = 0;   /* (tex_z: only the units the program samples, so stale state on another unit is no shadow) */
+    for (int u = 0; u < RSX_FP_UNITS; u++)
+        if (((m >> u) & 1u) && dr->tex_z[u] >= 0) { pct = zeta_scale_pct(dr->tex_z[u]); break; }
+    if (!pct) return 0;
+    if (pct < 25) pct = 25;
+    if (pct > 800) pct = 800;
+    return FXV_PCF_MAKE(pct, cells < 1 ? 1 : cells > 15 ? 15 : cells, rad < 1 ? 1 : rad > 255 ? 255 : rad);
+}
+
 static u32 dr_fxv(const D3D12DrawRecord* dr)
 {
+    { const u32 pv = dr_pcfv(dr); if (pv) return pv; }   /* (no shadow-sampling program is a post-chain one) */
     if (!rsx_fx_on() || !dr->fp_addr) return 0;
     const int line = fx_fp_named(FX_LINE, dr->fp_addr);
     const int spread = !line && fx_fp_named(FX_SPREAD, dr->fp_addr);

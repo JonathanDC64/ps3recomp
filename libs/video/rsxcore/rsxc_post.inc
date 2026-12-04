@@ -43,8 +43,11 @@ static u32 aa_srv(void) { return POST_SRV_AA + s_rf_par; }
 
 static int knob_aa(void)     { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_AA", 0)); return v; }
 static int knob_aa_log(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_AA_LOG", 1)); return v; }
-/* RSX_AA's filter: 1 FXAA, 2 SMAA, 0 none (any other value too). */
-static int aa_mode(void)     { const int m = knob_aa(); return m == 1 || m == 2 ? m : 0; }
+/* RSX_AA's filter: 1 FXAA, 2 SMAA, 3 TAA (rsxc_taa.inc; FXAA where it cannot
+ * run), 4 AMD's FSR 3.1 as native AA (rsxc_ffx.inc; TAA where it cannot run), 5 NVIDIA's
+ * DLSS as native AA, DLAA (rsxc_dlss.inc; TAA where it cannot run),
+ * 0 none (any other value too). */
+static int aa_mode(void)     { const int m = knob_aa(); return m >= 1 && m <= 5 ? m : 0; }
 static int aa_at_present_env(void)
 {
     const char* e = getenv("RSX_AA_AT");
@@ -577,7 +580,7 @@ static void aa_log(const D3D12DrawRecord* draws, u32 ndraws, int t, u32 before, 
     }
     if (t >= 0)
         printf("[AA] %s on T=0x%08X %ux%u before op %u of %u (after fp 0x%X, before fp 0x%X)\n",
-               aa_mode() == 2 ? "SMAA" : "FXAA",
+               aa_mode() == 5 ? "DLAA" : aa_mode() == 4 ? "FSR" : aa_mode() == 3 ? "TAA" : aa_mode() == 2 ? "SMAA" : "FXAA",
                s_d3d.off_rt[t].off, s_d3d.off_rt[t].w, s_d3d.off_rt[t].h, before, n, fa, fb);
     else
         printf("[AA] no pass: %s\n", s_aa_why[why]);

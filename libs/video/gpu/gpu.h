@@ -357,6 +357,7 @@ enum {
     GPU_USE_SAMPLED   = 1u << 8,    /* textures */
     GPU_USE_RT        = 1u << 9,    /* a colour target */
     GPU_USE_DS        = 1u << 10,   /* a depth-stencil target */
+    GPU_USE_STORAGE   = 1u << 11,   /* written by a compute shader or an outside library (D3D12's UAV, Vulkan's storage image) */
     GPU_USE_COPY_SRC  = 1u << 16,   /* both */
     GPU_USE_COPY_DST  = 1u << 17
 };
@@ -468,7 +469,7 @@ typedef struct gpu_sampler_desc {
  * ---- step VM ---- A table slot may start at any register (Vulkan too): its
  * entry 0 is that register (the menu's t0 and t1 are two slots). */
 enum { GPU_TABLE_TEX = 0, GPU_TABLE_SAMPLER = 1 };
-#define GPU_MAX_TABLE_REGIONS 4
+#define GPU_MAX_TABLE_REGIONS 5
 typedef struct gpu_table_region { uint32_t first, tables, size; } gpu_table_region;
 typedef struct gpu_table_pool_desc {
     uint32_t         kind;       /* GPU_TABLE_* */

@@ -509,6 +509,10 @@ static int image_info(gpu_vk_device* dd, const gpu_texture_desc* desc, const gpu
         if (!(o & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return 0;
         u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     }
+    if (desc->use & GPU_USE_STORAGE) {
+        if (!(o & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return 0;
+        u |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     if ((desc->use & GPU_USE_SAMPLED) && !(o & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return 0;
     if (!u) return 0;
     memset(ci, 0, sizeof *ci);

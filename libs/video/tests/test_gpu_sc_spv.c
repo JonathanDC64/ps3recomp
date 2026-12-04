@@ -1125,6 +1125,8 @@ static void test_fx_variants(void)
         { "fx line", k_fx_line_text, FXV_LINE },
         { "fx all 150%", k_fx_spread_text, FXV_BOX | FXV_ALL | 150u },
         { "fx all 200%", k_fx_spread_text, FXV_BOX | FXV_ALL | 200u },
+        { "pcf 100%, 2x2 cells", k_fx_pcf_text, FXV_PCF_MAKE(100, 2, 15) },
+        { "pcf 400%, 1 cell", k_fx_pcf_text, FXV_PCF_MAKE(400, 1, 15) },
     };
     char* v = (char*)malloc(TEXT_CAP);
     for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {

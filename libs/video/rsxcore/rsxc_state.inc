@@ -161,8 +161,12 @@ typedef struct {
     u32   pso_serial;
     /* RSX_MV (rsxc_mv.inc): mv 1 when bank vcb_slot + 1 holds the vertex
      * constants of this draw's match in the last scene (mv_prev, its kept
-     * bank there); mv_key its mesh (0: not a candidate), mv_first its first. */
+     * bank there); mv_key its mesh (0: not a candidate), mv_first its first,
+     * mv_res how far (m) the match was from where this one stood then;
+     * mv bit 1 its twin pipeline (mv_pick), bit 2 its match taken by a nearer
+     * draw (mv_claims). */
     u32   mv, mv_key, mv_first, mv_prev;
+    float mv_res;
     /* rsxc_scene.inc: this draw's perspective camera, its index + 1 in its
      * batch's list (s_sc_rec), or 0. */
     u32   cam;
@@ -242,7 +246,15 @@ static u32 s_draw_srv_sets = 2;
  * the AA source at POST_SRV_AA + half. (They were slots 21-27, one set.) */
 #define POST_SRV_SMAA (VP_TEX_SRV_BASE + VP_TEX_SLOTS)
 #define POST_SRV_AA   (POST_SRV_SMAA + 12)
-#define SRV_HEAP_SIZE (POST_SRV_AA + 2)
+/* RSX_AO's tables (rsxc_ao.inc), three 4-wide ones a half. */
+#define POST_SRV_AO   (POST_SRV_AA + 2)
+#define SRV_HEAP_SIZE (POST_SRV_AO + 24)
+/* RSX_MBLUR's tables (rsxc_mblur.inc), four 4-wide ones a half, past the
+ * heap's end: the pool grows by them only when RSX_MBLUR_FP is set at the
+ * start (s_mb_slots), so without it the pool is made as before. */
+#define POST_SRV_MB   SRV_HEAP_SIZE
+#define MB_SRV_SLOTS  32
+static int s_mb_slots;
 /* RSX_MV_VIEW's velocity target, a slot per half, in the spare slots between
  * the offscreen targets' and the windows (21-31). Its table region is made
  * only when RSX_MV_VIEW is set at the start (s_mv_view_slots), so without it
@@ -354,7 +366,7 @@ typedef struct {
     u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
     u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
-    int pending;            /* psj: in this frame's batch, pso not built yet */
+    int pending;            /* not built yet: 1 in this frame's batch (psj), 2 a twin in the background (mvb_add) */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */
 } VPFPEntry;
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more

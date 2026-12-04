@@ -35,6 +35,7 @@ static int           s_pso_lib_on;          /* the GPU layer has its library (ps
 static volatile LONG s_pso_lib_new;         /* pipelines stored since the last save */
 static volatile LONG s_pso_lib_saving;
 static volatile LONG s_pso_man_pending;     /* manifest records queued or being written */
+static volatile LONG s_mvb_live;            /* RSX_MV_BG: twins queued or built, not yet taken (rsxc_fp.inc) */
 static u32           s_pso_lib_quiet;       /* presents since the last store */
 static volatile LONG s_pso_lib_hits, s_pso_lib_live;   /* draws: loaded / compiled */
 static SRWLOCK       s_pso_man_lock = SRWLOCK_INIT;   /* the manifest's names and file (pso_manifest_write) */
@@ -802,7 +803,8 @@ static void pso_lib_tick(void)
     pso_builds_step();
     pso_index_tick();
     gm_tick();
-    if (!s_pso_lib_new || s_pso_lib_saving || s_pso_pre_live || s_gmb_live || s_pxb_live || s_pso_man_pending) return;
+    if (!s_pso_lib_new || s_pso_lib_saving || s_pso_pre_live || s_gmb_live || s_pxb_live || s_pso_man_pending ||
+        s_mvb_live) return;
     if (++s_pso_lib_quiet < 120 && s_pso_lib_new < 256) return;
     if (InterlockedCompareExchange(&s_pso_lib_saving, 1, 0) == 0) {
         HANDLE t = CreateThread(NULL, 0, pso_lib_save_thread, NULL, 0, NULL);

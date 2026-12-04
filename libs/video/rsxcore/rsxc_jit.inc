@@ -34,7 +34,13 @@
 
 #define JIT_LOG_EVERY 300u
 
-static int knob_jitter(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_JITTER", 0)); return v; }
+static int taa_wants(void);   /* (rsxc_taa.inc: RSX_AA=3 turns the jitter on, 8 phases, unless RSX_JITTER is set) */
+static int knob_jitter(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, getenv("RSX_JITTER") && *getenv("RSX_JITTER") ? ps3_env_int("RSX_JITTER", 0) : taa_wants() ? 8 : 0);
+    return v;
+}
 
 static struct {
     u32   i;                 /* sequence points taken */
