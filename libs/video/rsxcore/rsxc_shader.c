@@ -17,6 +17,7 @@
  */
 #if defined(PS3RECOMP_RSX_HAL)
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1301,6 +1302,29 @@ int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
 }
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
+/* The camera cut test, apart from the state so a unit test can run it (libs/video/tests/test_mv_cut.c;
+ * rsxc_mv.inc's mv_cm_pick calls it).
+ * co: the cosine of the camera's turn since the last batch, sn: its step (m); pdeg, pstep: the last batch's turn
+ * (degrees) and step, 0 after a cut or none; rate: 1 for a base of 60 fps or more, 2 for 30 (the limits at 25
+ * degrees and 2 m are a batch's at 60: a base of 30 turns twice as far in one batch), at most 3.
+ * At rate 1 the limits are those two. At more, they are scaled by the rate, but only while the camera was already
+ * moving (the last batch turned 6 degrees or stepped 0.25 m) and this batch's turn and step are about what a
+ * continuing move gives: at most twice the last one's plus 6 degrees, plus 0.5 m. A stick turn ramps up over
+ * several batches; a shot change, a warp or a load starts from rest or jumps in one, and is caught as before.
+ * Returns 1 for a cut; *widened is set to 1 if the unscaled limits would have called it one. */
+int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened)
+{
+    const int was = co < RSXC_MV_CUT_COS || sn > RSXC_MV_CUT_STEP;
+    int cut = was;
+    if (was && rate > 1 && (pdeg >= 6.0 || pstep >= 0.25)) {
+        const double deg = acos(co < -1.0 ? -1.0 : co > 1.0 ? 1.0 : co) * 57.29578;
+        if (deg <= 2.0 * pdeg + 6.0 && sn <= 2.0 * pstep + 0.5)
+            cut = co < cos((rate > 3 ? 3 : rate) * 25.0 / 57.29578) || sn > RSXC_MV_CUT_STEP * (rate > 3 ? 3 : rate);
+    }
+    if (widened) *widened = was && !cut;
+    return cut;
+}
+
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch) { return vs_inject_uvclamp(hlsl, cap, fetch); }
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4) { return vs_inject_mv(hlsl, cap, bank_f4); }
 int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended) { return fp_inject_mv(hlsl, cap, blended); }

@@ -319,8 +319,8 @@ static u32 mv_keep(const rsx_state* st)
  * with no match is drawn as if it stood still: its "last" constants are its
  * own with the last scene's c0-c3 and its place moved by the step. */
 #define MV_STEP_N     1024u
-#define MV_CUT_COS    0.9063f   /* a camera cut: it turned more than 25 degrees in a scene ... */
-#define MV_CUT_STEP   2.0f      /* ... or moved more than 2 m */
+#define MV_CUT_COS    RSXC_MV_CUT_COS   /* a camera cut: it turned more than 25 degrees in a scene ... */
+#define MV_CUT_STEP   RSXC_MV_CUT_STEP  /* ... or moved more than 2 m (rsxc_mv_cut, rsxc_shader.c, has the test) */
 static struct {
     float cam[2][16]; int have[2];   /* per table: its batch's c0-c3 (its first candidate's) */
     float lcam[16]; int lok;         /* the last batch's c0-c3, when it had a candidate */
@@ -437,20 +437,13 @@ static void mv_cm_pick(void)
     /* (matches with an older scene than the last batch measure more than a batch's step) */
     const float* st = (s_mv_cm.now_ok && !s_mv_cm.gap) ? s_mv_cm.now : s_mv_cm.step;
     const double sn = sqrt((double)st[0] * st[0] + (double)st[1] * st[1] + (double)st[2] * st[2]);
-    /* The cut is a rate, not a step: a base of 30 fps turns twice as far between two batches as one of 60 does
-     * (the limits above are a batch's at 60). The real time between the two batches' first draws, in 60ths of a
-     * second and rounded (1 at 60 fps whatever its jitter, so nothing changes there; 2 at 30), is the factor, up
-     * to 3. It applies only while the camera was already moving (the last batch turned 6 degrees or stepped
-     * 0.25 m): a shot change, a warp or a load starts from rest, and is caught as before. */
-    double cut_cos = MV_CUT_COS, cut_step = MV_CUT_STEP;
+    /* rate: the real time between the two batches' first draws, in 60ths of a second, rounded (1 at 60 fps
+     * whatever its jitter, 2 at 30, at most 3). rsxc_mv_cut says what it does to the cut test. */
     const double dtb = s_mv_cm.t[cu] - s_mv_cm.lt;
     const int rate = dtb > 0.0 ? (dtb * 60.0 < 1.5 ? 1 : dtb * 60.0 < 2.5 ? 2 : 3) : 1;
-    if (rate > 1 && (s_mv_cm.pdeg >= 6.0f || s_mv_cm.pstep >= 0.25f)) {
-        cut_cos = cos(rate * 25.0 / 57.29578);
-        cut_step = MV_CUT_STEP * rate;
-    }
-    const int was_cut = co < MV_CUT_COS || sn > MV_CUT_STEP, is_cut = co < cut_cos || sn > cut_step;
-    if (was_cut && !is_cut) s_mv_cm.widened++;
+    int widened = 0;
+    const int is_cut = rsxc_mv_cut(co, sn, s_mv_cm.pdeg, s_mv_cm.pstep, rate, &widened);
+    s_mv_cm.widened += (u32)widened;
     { const double deg = acos(co < -1.0 ? -1.0 : co > 1.0 ? 1.0 : co) * 57.29578;
       s_mv_cm.turn[is_cut ? 6 : deg < 0.5 ? 0 : deg < 1.0 ? 1 : deg < 2.0 ? 2 : deg < 4.0 ? 3 : deg < 8.0 ? 4 : 5]++;
       s_mv_cm.pdeg = is_cut ? 0.0f : (float)deg; s_mv_cm.pstep = is_cut ? 0.0f : (float)sn; }

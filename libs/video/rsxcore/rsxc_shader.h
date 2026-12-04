@@ -112,6 +112,12 @@ int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch);
  * target 1. 0 leaves the text as it was. */
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4);
 int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended);
+/* RSX_MV's camera cut test (rsxc_mv.inc's mv_cm_pick; the unit test is libs/video/tests/test_mv_cut.c): the limits
+ * at 60 fps are 25 degrees and 2 m a batch. rsxc_mv_cut (rsxc_shader.c) says what a rate of 2 (a base of 30 fps) does
+ * to them. 1 for a cut; *widened is set if the plain limits would have cut where it did not. */
+#define RSXC_MV_CUT_COS  0.9063f
+#define RSXC_MV_CUT_STEP 2.0f
+int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);
