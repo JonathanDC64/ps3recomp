@@ -205,7 +205,19 @@ typedef struct {
     u32                   gen;         /* bumped when the target is dropped: a queued write-back of the old one
                                         * is not stored (WbCopy) */
     int                   wb_queued;   /* write-back copies of this target recorded, not stored yet */
+    /* RSX_UI_RES (rsxc_ui.inc): T', this target at the display buffers' size, and whether the fields
+     * above (tex, rtv, hw, hh, st) hold T' now (ui_in; the ui_ ones then hold the target's own) */
+    gpu_texture           ui_tex;
+    gpu_view              ui_rtv;
+    u32                   ui_hw, ui_hh, ui_dxgi;
+    gpu_state             ui_st;
+    int                   ui_in;
 } OffRT;
+/* A slot's own host size (the render scale's), also while it points at T'
+ * (ui_in: hw/hh are T''s then). For what a batch decides before its draws
+ * swap T back: the jitter, the effects variants, the scene's size. */
+static inline u32 off_rt_own_hw(const OffRT* r) { return r->ui_in ? r->ui_hw : r->hw; }
+static inline u32 off_rt_own_hh(const OffRT* r) { return r->ui_in ? r->ui_hh : r->hh; }
 #define MAX_OFF_RTS  16  /* demosaic double-buffers its 6-surface pass chain */
 #define RT_SRV_BASE  5   /* SRV heap slots 5..20 hold offscreen-RT SRVs */
 /* Per-draw SRV windows: each VP draw gets RSX_FP_UNITS consecutive descriptors

@@ -22,6 +22,7 @@
 #include "rsxc_zpass.inc"
 #include "rsxc_diag.inc"
 #include "rsxc_post.inc"
+#include "rsxc_ui.inc"
 #include "rsxc_mvpass.inc"
 #include "rsxc_ao.inc"
 #include "rsxc_taa.inc"

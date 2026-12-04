@@ -927,7 +927,7 @@ static u32 dr_fxv(const D3D12DrawRecord* dr)
     if (k < 0 || k >= MAX_OFF_RTS || !GPU_VALID(s_d3d.off_rt[k].tex)) return 0;
     const OffRT* r = &s_d3d.off_rt[k];
     if (!r->w || !r->h || (!line && (!dr->vp_w || !dr->vp_h))) return 0;
-    const u32 pct = (u32)(((u64)r->hw * 100 + r->w / 2) / r->w);
+    const u32 pct = (u32)(((u64)off_rt_own_hw(r) * 100 + r->w / 2) / r->w);
     if (pct <= 100) return 0;
     if (line) return FXV_LINE;
     if (spread) return FXV_BOX | FXV_ALL | (pct > 800 ? 800u : pct);
