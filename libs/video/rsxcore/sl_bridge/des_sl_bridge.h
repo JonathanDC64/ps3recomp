@@ -72,6 +72,13 @@ int des_sl_device(void* d3d12_device, const void* luid, unsigned luid_size);
  * native one is still needed. 1: done. */
 int des_sl_upgrade(void** iface);
 
+/* Loads (1) or unloads (0) the DLSS frame generation plugin (slSetFeatureLoaded) while Streamline stays started:
+ * for a swap chain that is made again, when frame generation is switched on or off with no restart. The swap chain
+ * is released before, and made again after, in both directions; unloaded, the DXGI factory proxy makes plain swap
+ * chains. Optional for the renderer (a bridge without it is still version DES_SL_API: the swap chain is made
+ * again with the plugin loaded). 1: done. */
+int des_sl_feature(int loaded);
+
 /* slGetNativeInterface: the native interface behind a proxy (a reference
  * taken). 1: done. */
 int des_sl_native(void* proxy, void** native);

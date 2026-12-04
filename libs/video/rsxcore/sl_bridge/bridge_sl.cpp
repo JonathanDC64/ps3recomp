@@ -49,6 +49,7 @@ static PFun_slShutdown*             p_shutdown;
 static PFun_slSetD3DDevice*         p_set_device;
 static PFun_slIsFeatureSupported*   p_supported;
 static PFun_slIsFeatureLoaded*      p_loaded;
+static PFun_slSetFeatureLoaded*     p_set_loaded;   /* (optional: des_sl_feature) */
 static PFun_slUpgradeInterface*     p_upgrade;
 static PFun_slGetNativeInterface*   p_native;
 static PFun_slGetNewFrameToken*     p_frame;
@@ -111,7 +112,7 @@ static void sl_log(sl::LogType type, const char* msg)
 
 static void clear_fns()
 {
-    p_init = 0; p_shutdown = 0; p_set_device = 0; p_supported = 0; p_loaded = 0;
+    p_init = 0; p_shutdown = 0; p_set_device = 0; p_supported = 0; p_loaded = 0; p_set_loaded = 0;
     p_upgrade = 0; p_native = 0; p_frame = 0; p_constants = 0; p_tag = 0; p_feature = 0;
     p_dlssg_set = 0; p_dlssg_get = 0; p_reflex_set = 0; p_reflex_sleep = 0; p_reflex_get = 0;
     p_marker = 0;
@@ -161,6 +162,7 @@ EXPORT int des_sl_init(const wchar_t* dir, const wchar_t* log_dir, int verbose, 
     p_set_device = find<PFun_slSetD3DDevice>("slSetD3DDevice");
     p_supported = find<PFun_slIsFeatureSupported>("slIsFeatureSupported");
     p_loaded = find<PFun_slIsFeatureLoaded>("slIsFeatureLoaded");
+    p_set_loaded = find<PFun_slSetFeatureLoaded>("slSetFeatureLoaded");
     p_upgrade = find<PFun_slUpgradeInterface>("slUpgradeInterface");
     p_native = find<PFun_slGetNativeInterface>("slGetNativeInterface");
     p_frame = find<PFun_slGetNewFrameToken>("slGetNewFrameToken");
@@ -236,6 +238,31 @@ EXPORT int des_sl_device(void* d3d12_device, const void* luid, unsigned luid_siz
     sl::ViewportHandle vp(0u);
     r = p_dlssg_get(vp, st, &def);
     g_maxframes = (r == sl::Result::eOk && st.numFramesToGenerateMax >= 1) ? st.numFramesToGenerateMax : 1;
+    return 1;
+}
+
+/* Loads or unloads the DLSS frame generation plugin (slSetFeatureLoaded), for a swap chain that is made again
+ * (Streamline's guide, "how to avoid unnecessary overhead when DLSS-G is turned off"): unloaded, the DXGI factory
+ * proxy makes plain swap chains; loaded, proxy ones. The plugin's calls are looked up again when it is loaded. */
+EXPORT int des_sl_feature(int loaded)
+{
+    if (!g_up || !p_set_loaded) { why_only("this Streamline cannot load or unload a feature"); return 0; }
+    g_opt_set = 0;
+    if (!loaded) {
+        p_dlssg_set = 0;
+        p_dlssg_get = 0;
+    }
+    sl::Result r = p_set_loaded(sl::kFeatureDLSS_G, loaded != 0);
+    if (r != sl::Result::eOk) { why_res(loaded ? "DLSS frame generation did not load" : "DLSS frame generation did not unload", r); return 0; }
+    if (loaded) {
+        if (p_feature(sl::kFeatureDLSS_G, "slDLSSGSetOptions", (void*&)p_dlssg_set) != sl::Result::eOk || !p_dlssg_set ||
+            p_feature(sl::kFeatureDLSS_G, "slDLSSGGetState", (void*&)p_dlssg_get) != sl::Result::eOk || !p_dlssg_get) {
+            p_dlssg_set = 0;
+            p_dlssg_get = 0;
+            why_only("Streamline has no DLSS frame generation calls");
+            return 0;
+        }
+    }
     return 1;
 }
 
