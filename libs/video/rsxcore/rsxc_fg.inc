@@ -56,6 +56,31 @@
  * generated, why the others were not, and DXGI's own count of the frames
  * presented and refreshes in that time; the context's GPU memory once).
  * On rf_vp_pass's thread and the thread that presents.
+ *
+ * RSX_FG=2, 3 and 4: NVIDIA's DLSS frame generation (x2, x3, x4: RSX_FG - 1
+ * made frames per rendered one, at most what the GPU makes; an RTX 40 makes
+ * one), through Streamline, in the same places as the FSR one above. Nothing
+ * of NVIDIA's is linked or in the repository: the bridge DLL des_sl_bridge.dll
+ * (sl_bridge/, ours; built on the PC that has the SDK) holds all of it, and
+ * this code knows only sl_bridge/des_sl_bridge.h. The files (the bridge,
+ * sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll,
+ * nvngx_dlssg.dll) are in RSX_SL_DIR, or the folder "streamline" beside the
+ * executable. The order (sl_start): the bridge loaded, Streamline started, the
+ * device told, the swap chain made through Streamline's DXGI factory proxy
+ * (gpu_d3d12_swap_replace, as above), Reflex set. Per frame: a frame token (at
+ * the start and after each Present), Reflex's sleep (RSX_FG_SLEEP=0: not),
+ * the markers, then at the AA split (RSX_AA=4 or 5: the same inputs the
+ * upscaler has) sl_inputs gives the constants, the depth and the motion
+ * vectors, at the present fg_hudless gives the HUD-less picture (the same
+ * target as above) and its rectangle, and fg_present_begin sets the mode and
+ * count when they change and the Present is made through the proxy. A
+ * Present without inputs, with HDR on (the swap chain is scRGB, which it does
+ * not take: one line, once), or with RSX_FG below 2 makes no frame. RSX_FG,
+ * live: 0 or 1 turns generating off (the swap chain stays), 2 to 4 changes
+ * the count. RSX_FG_REFLEX=1 (default: low latency) or 2 (with boost); Reflex
+ * is never off, DLSS frame generation needs it. RSX_SL_LOG=1: Streamline's own
+ * log lines. RSX_FG_LOG=1 adds DLSS-G's status, the frames it presented per
+ * rendered one and Reflex's latency to the line every 600 presents.
  */
 
 #if defined(RC_FG_D3D12)
@@ -72,12 +97,20 @@
 #pragma clang diagnostic pop
 #endif
 
+/* Streamline's bridge (RSX_FG=2 to 4): the calls only; nothing of NVIDIA's */
+#include "sl_bridge/des_sl_bridge.h"
+
 #define FG_ST_PRESENTS 600u
 /* What the HUD-less target is left in between Presents: AMD reads it in pixel and compute shaders. */
 #define FG_HL_STATE ((gpu_state)(GPU_STATE_PIXEL_SHADER_RESOURCE | GPU_STATE_NON_PIXEL_SHADER_RESOURCE))
 
+enum { FG_NONE, FG_FSR, FG_DLSS };   /* s_fg.kind: whose swap chain stands */
+
+static int sl_start(void);   /* (RSX_FG=2 to 4, below) */
+
 static struct {
-    int         on;                  /* AMD's swap chain stands in the window's place */
+    int         on;                  /* AMD's (or Streamline's) swap chain stands in the window's place */
+    int         kind;                /* FG_FSR (RSX_FG=1) or FG_DLSS (2 to 4) */
     ffxContext  sctx, fctx;          /* the swap chain's, the frame generation's */
     u32         sw, sh;              /* the swap chain's size when it was made */
     /* the creation descriptions (they stay as long as the contexts do) */
@@ -243,6 +276,7 @@ static int fg_start(void)
         printf("[FG] frame generation needs D3D12 on Windows: off\n");
         return 0;
     }
+    if (ps3_env_int("RSX_FG", 0) >= 2) return sl_start();   /* (DLSS frame generation: its own files and swap chain) */
     s_ffx.fg_want = 1;
     if (!ffx_load()) {
         printf("[FG] no FidelityFX files: frame generation off\n");
@@ -268,6 +302,7 @@ static int fg_start(void)
         return 0;
     }
     s_fg.on = 1;
+    s_fg.kind = FG_FSR;
     printf("[FG] FSR 3.1 frame generation x2: AMD's swap chain made (%ux%u)\n", s_fg.sw, s_fg.sh);
     if (aa_mode() != 4) {   /* (the mode can change while running: the swap chain stays) */
         printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating until it is\n");
@@ -565,10 +600,526 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
     s_fg.prepared = 1;
 }
 
-/* rf_vp_pass: ffx_run's answer, passed on; the prepare is recorded when it ran. */
+/* ---- DLSS frame generation (RSX_FG=2 to 4), through Streamline's bridge ---- */
+
+typedef int         (*SlApiFn)(void);
+typedef int         (*SlInitFn)(const wchar_t*, const wchar_t*, int, DesSlLog);
+typedef int         (*SlDeviceFn)(void*, const void*, unsigned);
+typedef int         (*SlUpgradeFn)(void**);
+typedef int         (*SlNativeFn)(void*, void**);
+typedef int         (*SlReflexFn)(int, unsigned);
+typedef void*       (*SlFrameFn)(unsigned);
+typedef void        (*SlSleepFn)(void*);
+typedef void        (*SlMarkerFn)(void*, int);
+typedef int         (*SlInputsFn)(void*, const DesSlInputs*);
+typedef int         (*SlHudlessFn)(void*, void*, void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
+typedef int         (*SlOptionsFn)(int, unsigned, unsigned);
+typedef int         (*SlStateFn)(DesSlState*);
+typedef int         (*SlLatencyFn)(DesSlLatency*);
+typedef void        (*SlShutdownFn)(void);
+typedef const char* (*SlWhyFn)(void);
+
+static struct {
+    HMODULE      mod;
+    SlApiFn      api;
+    SlInitFn     init;
+    SlDeviceFn   device;
+    SlUpgradeFn  upgrade;
+    SlNativeFn   native;
+    SlReflexFn   reflex;
+    SlFrameFn    frame;
+    SlSleepFn    sleep;
+    SlMarkerFn   marker;
+    SlInputsFn   inputs_fn;
+    SlHudlessFn  hudless;
+    SlOptionsFn  options;
+    SlStateFn    state;
+    SlLatencyFn  latency;
+    SlShutdownFn shutdown;
+    SlWhyFn      why;
+    int          verbose;            /* RSX_SL_LOG: Streamline's own lines, all of them */
+    void*        token;              /* this frame's */
+    unsigned     index;              /* its number (+1 at every Present) */
+    unsigned     marks;              /* the markers given for this token (bit = marker) */
+    unsigned     given;              /* the token (index) that has its inputs */
+    int          inputs;             /* the Present that follows has inputs (sl_inputs) */
+    u32          iww, iwh;           /* the window's size when they were given */
+    u32          rw, rh;             /* the render size of the last inputs, 0 when none */
+    int          pvalid;             /* pm and pmi are the last inputs' camera */
+    float        pm[16], pmi[16];    /* the last inputs' clip transform and its inverse (SceneCam's m and mi) */
+    int          mode;               /* what des_sl_options was last given (-1: nothing yet) */
+    unsigned     frames;
+    unsigned     max;                /* the most made frames per rendered one the GPU says (at least 1) */
+    unsigned     tick, max_at, state_at;   /* presents counted, and when the state was last read */
+    int          sleep_on;           /* Reflex's sleep (RSX_FG_SLEEP) */
+    int          said_opt, said_clamp, said_status, said_inp;
+    unsigned     status;
+} s_sl;
+
+/* Streamline's lines: its errors, and all of them with RSX_SL_LOG=1 (its
+ * warnings are many and harmless: plugins found twice, a note per state read). */
+static void sl_log(int level, const char* msg)
+{
+    if (!msg || !*msg || (level < 2 && !s_sl.verbose)) return;
+    const size_t n = strlen(msg);
+    printf("[SL] %s%s", msg, msg[n - 1] == '\n' ? "" : "\n");
+}
+
+/* The folder of the bridge and Streamline's files, in dir. */
+static void sl_dir(wchar_t* dir)
+{
+    dir[0] = 0;
+    const char* e = getenv("RSX_SL_DIR");
+    if (e && *e) {
+        if (MultiByteToWideChar(CP_UTF8, 0, e, -1, dir, FFX_PATH_MAX) <= 0) dir[0] = 0;
+    } else {
+        wchar_t exe[FFX_PATH_MAX];
+        const DWORD n = GetModuleFileNameW(NULL, exe, FFX_PATH_MAX);
+        wchar_t* sl = n > 0 && n < FFX_PATH_MAX ? wcsrchr(exe, L'\\') : NULL;
+        if (sl) {
+            *sl = 0;
+            _snwprintf(dir, FFX_PATH_MAX, L"%ls\\streamline", exe);
+            dir[FFX_PATH_MAX - 1] = 0;
+        }
+    }
+    for (size_t n = wcslen(dir); n > 1 && (dir[n - 1] == L'\\' || dir[n - 1] == L'/'); n--) dir[n - 1] = 0;
+}
+
+static void sl_unload(void)
+{
+    if (s_sl.mod) FreeLibrary(s_sl.mod);
+    memset(&s_sl, 0, sizeof s_sl);
+}
+
+/* The bridge loaded and its calls looked up: NULL, or what was missing. */
+static const char* sl_load(const wchar_t* dir)
+{
+    static char what[96];
+    wchar_t path[FFX_PATH_MAX];
+    _snwprintf(path, FFX_PATH_MAX, L"%ls\\des_sl_bridge.dll", dir);
+    path[FFX_PATH_MAX - 1] = 0;
+    s_sl.mod = LoadLibraryW(path);
+    if (!s_sl.mod) {
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
+            return "des_sl_bridge.dll cannot be loaded: it needs the Microsoft Visual C++ 2015-2022 runtime (x64)";
+        return "no des_sl_bridge.dll";
+    }
+    const struct { const char* name; void** slot; } fn[] = {
+        {"des_sl_api", (void**)&s_sl.api},           {"des_sl_init", (void**)&s_sl.init},
+        {"des_sl_device", (void**)&s_sl.device},     {"des_sl_upgrade", (void**)&s_sl.upgrade},
+        {"des_sl_native", (void**)&s_sl.native},     {"des_sl_reflex", (void**)&s_sl.reflex},
+        {"des_sl_frame", (void**)&s_sl.frame},       {"des_sl_sleep", (void**)&s_sl.sleep},
+        {"des_sl_marker", (void**)&s_sl.marker},     {"des_sl_inputs", (void**)&s_sl.inputs_fn},
+        {"des_sl_hudless", (void**)&s_sl.hudless},   {"des_sl_options", (void**)&s_sl.options},
+        {"des_sl_state", (void**)&s_sl.state},       {"des_sl_latency", (void**)&s_sl.latency},
+        {"des_sl_shutdown", (void**)&s_sl.shutdown}, {"des_sl_why", (void**)&s_sl.why},
+    };
+    for (size_t i = 0; i < sizeof fn / sizeof fn[0]; i++) {
+        *fn[i].slot = (void*)GetProcAddress(s_sl.mod, fn[i].name);
+        if (!*fn[i].slot) {
+            snprintf(what, sizeof what, "the bridge has no %s", fn[i].name);
+            sl_unload();
+            return what;
+        }
+    }
+    if (s_sl.api() != DES_SL_API) {
+        snprintf(what, sizeof what, "the bridge is version %d, not %d", s_sl.api(), DES_SL_API);
+        sl_unload();
+        return what;
+    }
+    return NULL;
+}
+
+/* The swap chain through Streamline's factory proxy (gpu_d3d12_swap_replace's
+ * make): the native factory's reference goes to the proxy, which makes the
+ * swap chain for the window and the description the old one had. */
+static int sl_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs,
+                   IDXGIFactory* factory, ID3D12CommandQueue* queue, IDXGISwapChain4** out)
+{
+    (void)user;
+    const DXGI_SWAP_CHAIN_DESC1 d1 = *desc;   /* (the caller's are on its stack) */
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC f1 = *fs;
+    void* f = factory;
+    factory->lpVtbl->AddRef(factory);   /* (the proxy owns the one it is given; the caller still has its own) */
+    if (!s_sl.upgrade(&f) || !f) {
+        factory->lpVtbl->Release(factory);
+        printf("[FG] Streamline's DXGI factory could not be made (%s)\n", s_sl.why());
+        return -1;
+    }
+    IDXGIFactory* const proxy = (IDXGIFactory*)f;
+    IDXGIFactory2* f2 = NULL;
+    IDXGISwapChain1* sc1 = NULL;
+    HRESULT hr = proxy->lpVtbl->QueryInterface(proxy, &IID_IDXGIFactory2, (void**)&f2);
+    if (SUCCEEDED(hr))
+        hr = f2->lpVtbl->CreateSwapChainForHwnd(f2, (IUnknown*)queue, hwnd, &d1, &f1, NULL, &sc1);
+    if (SUCCEEDED(hr))
+        hr = sc1->lpVtbl->QueryInterface(sc1, &IID_IDXGISwapChain4, (void**)out);
+    if (sc1) sc1->lpVtbl->Release(sc1);
+    if (f2) f2->lpVtbl->Release(f2);
+    proxy->lpVtbl->Release(proxy);
+    if (FAILED(hr) || !*out) {
+        printf("[FG] Streamline's swap chain could not be made (0x%08lX)\n", (unsigned long)hr);
+        *out = NULL;
+        return -1;
+    }
+    s_fg.sw = d1.Width;
+    s_fg.sh = d1.Height;
+    return 0;
+}
+
+/* The frame's markers, each once per token (the lock held). */
+static void sl_mark(int m)
+{
+    if (!s_sl.token || (s_sl.marks & (1u << m))) return;
+    s_sl.marks |= 1u << m;
+    s_sl.marker(s_sl.token, m);
+}
+
+/* The next frame's token, with no markers given yet (the lock held). */
+static void sl_next_token(void)
+{
+    s_sl.token = s_sl.frame(++s_sl.index);
+    s_sl.marks = 0;
+}
+
+/* What DLSS frame generation says now (the lock held); the most made frames
+ * it allows is kept. 1 when the bridge answered. */
+static int sl_read_state(DesSlState* st)
+{
+    memset(st, 0, sizeof *st);
+    st->size = sizeof *st;
+    if (!s_sl.state(st)) return 0;
+    if (st->max_frames) s_sl.max = st->max_frames;
+    s_sl.state_at = s_sl.tick;
+    s_sl.status = st->status;
+    if (st->status && !s_sl.said_status++) printf("[FG] DLSS frame generation status 0x%x\n", st->status);
+    return 1;
+}
+
+/* DLSS frame generation's mode and count, when they are not what was set. */
+static void sl_set(int mode, unsigned frames)
+{
+    if (s_sl.mode == mode && s_sl.frames == frames) return;
+    if (!s_sl.options(mode, frames, 1)) {   /* (kept as it was: asked again at the next present) */
+        if (!s_sl.said_opt++) printf("[FG] DLSS frame generation could not be set (%s)\n", s_sl.why());
+        return;
+    }
+    s_sl.mode = mode;
+    s_sl.frames = frames;
+}
+
+/* RSX_FG=2 to 4, from fg_start (the swap chain stands): Streamline's files,
+ * its start, the device, the swap chain through its proxy, Reflex. Any trouble
+ * leaves the plain swap chain and RSX_FG off, with a line; -1 only when no
+ * swap chain is left. */
+static int sl_start(void)
+{
+    int want = ps3_env_int("RSX_FG", 0);
+    if (want > 4) want = 4;
+    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    if (!dev) return 0;
+    wchar_t dir[FFX_PATH_MAX];
+    char u8[FFX_PATH_MAX * 3];
+    sl_dir(dir);
+    ffx_utf8(dir, u8, sizeof u8);
+    const char* const miss = sl_load(dir);
+    if (miss) {
+        printf("[FG] no Streamline files in %s (%s): DLSS frame generation off\n", u8, miss);
+        return 0;
+    }
+    s_sl.verbose = ps3_env_int("RSX_SL_LOG", 0) > 0;
+    if (!s_sl.init(dir, NULL, s_sl.verbose, sl_log)) {
+        printf("[FG] Streamline did not start (%s): DLSS frame generation off\n", s_sl.why());
+        sl_unload();
+        return 0;
+    }
+    LUID luid;
+    ID3D12Device* const d12 = (ID3D12Device*)dev;
+    d12->lpVtbl->GetAdapterLuid(d12, &luid);
+    if (!s_sl.device(dev, &luid, (unsigned)sizeof luid)) {
+        printf("[FG] DLSS frame generation cannot run here (%s): off\n", s_sl.why());
+        s_sl.shutdown();
+        sl_unload();
+        return 0;
+    }
+    const int r = gpu_d3d12_swap_replace(s_rc_dev, s_rc_swap, sl_make, NULL);
+    for (u32 i = 0; i < RC_SWAP_MAX; i++) s_rc_swap_image[i].id = 0;   /* (new images: taken by swap_buffers_get) */
+    if (r != 0) {
+        if (r < 0) printf("[FG] the swap chain could not be made again\n");
+        else printf("[FG] Streamline's swap chain was not made: DLSS frame generation off\n");
+        s_sl.shutdown();
+        sl_unload();
+        return r < 0 ? -1 : 0;
+    }
+    int reflex = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex) */
+    reflex = reflex < 2 ? 1 : 2;
+    if (!s_sl.reflex(reflex, 0)) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
+    s_sl.sleep_on = ps3_env_int("RSX_FG_SLEEP", 1) != 0;
+    s_sl.mode = -1;
+    s_sl.max = 1;
+    sl_set(0, (unsigned)want - 1u);   /* (off until the inputs come) */
+    s_sl.tick = 0;
+    sl_next_token();
+    sl_mark(DES_SL_SIM_START);
+    s_fg.on = 1;
+    s_fg.kind = FG_DLSS;
+    DesSlState st;
+    sl_read_state(&st);
+    printf("[FG] DLSS frame generation x%d: Streamline swap chain made (%ux%u), Reflex %s, GPU allows up to x%u\n", want,
+           s_fg.sw, s_fg.sh, reflex == 2 ? "boost" : "on", s_sl.max + 1u);
+    if (aa_mode() != 4 && aa_mode() != 5) {   /* (the mode can change while running: the swap chain stays) */
+        printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating until it is\n");
+        s_fg.said_aa = 1;
+    }
+    return 0;
+}
+
+/* Row-major 4x4s, as SceneCam keeps them (column vectors): o = a * b. */
+static void sl_m4mul(float* o, const float* a, const float* b)
+{
+    float t[16];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; k++) s += a[r * 4 + k] * b[k * 4 + c];
+            t[r * 4 + c] = s;
+        }
+    memcpy(o, t, sizeof t);
+}
+
+/* ... and as Streamline wants them (for row vectors): the transpose. */
+static void sl_m4t(float* o, const float* a)
+{
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) o[c * 4 + r] = a[r * 4 + c];
+}
+
+static void sl_m4id(float* o)
+{
+    memset(o, 0, 16 * sizeof *o);
+    o[0] = o[5] = o[10] = o[15] = 1.0f;
+}
+
+/* At the AA split, after the upscaler ran (rf_vp_pass's thread; jo and reset
+ * are what it got): the frame's constants, depth and motion vectors for
+ * DLSS frame generation, on the frame's recorder, and T's copy for the
+ * HUD-less picture. Once per token: a second split in the frame (another
+ * batch) leaves the first one's. */
+static void sl_inputs(const SceneCam* sc, const float* jo, int reset)
+{
+    if (s_hdr.active || !s_sl.token || s_sl.given == s_sl.index) return;   /* (HDR: counted at the present) */
+    OffRT* const r = &s_d3d.off_rt[sc->t];
+    const u32 w = r->hw, h = r->hh;
+    void* const res_mot = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_taa.tex[0].id);
+    void* const res_dep = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_zeta[sc->z].tex.id);
+    void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
+    if (!res_mot || !res_dep || !cmdl || !(sc->fx > 0.0f) || !(sc->fy > 0.0f)) return;
+
+    /* The lens as a projection (view space: x right, y up, z forward; stored
+     * depth zk[1] - zk[0] / z, as scene_pick has it), and its inverse. */
+    float v2c[16], c2v[16], c2p[16], p2c[16];
+    memset(v2c, 0, sizeof v2c);
+    v2c[0] = sc->fx; v2c[2] = sc->cx;
+    v2c[5] = sc->fy; v2c[6] = sc->cy;
+    v2c[10] = sc->zk[1]; v2c[11] = -sc->zk[0];
+    v2c[14] = 1.0f;
+    double inv[16];
+    if (!mv_inv4(v2c, inv)) return;
+    for (int i = 0; i < 16; i++) c2v[i] = (float)inv[i];
+
+    fg_lock();
+    int rs = reset || !s_sl.pvalid || s_sl.rw != w || s_sl.rh != h;
+    if (rs) {
+        sl_m4id(c2p);
+        sl_m4id(p2c);
+    } else {
+        sl_m4mul(c2p, s_sl.pm, sc->mi);    /* this frame's clip -> a place -> the last frame's clip */
+        sl_m4mul(p2c, sc->m, s_sl.pmi);    /* and back */
+    }
+    memcpy(s_sl.pm, sc->m, sizeof s_sl.pm);
+    memcpy(s_sl.pmi, sc->mi, sizeof s_sl.pmi);
+    s_sl.pvalid = 1;
+    s_sl.rw = w;
+    s_sl.rh = h;
+
+    s_fg.snap_ok = fg_snap(sc->t);   /* (T's copy, for the HUD-less picture) */
+    DesSlInputs in;
+    memset(&in, 0, sizeof in);
+    in.size = sizeof in;
+    in.cmd = cmdl;
+    in.depth = res_dep;
+    in.depth_state = (unsigned)s_zeta[sc->z].st;   /* (gpu_state's values are D3D12's) */
+    in.motion = res_mot;
+    in.motion_state = (unsigned)s_taa.st[0];
+    in.rw = w;
+    in.rh = h;
+    sl_m4t(in.view_to_clip, v2c);
+    sl_m4t(in.clip_to_view, c2v);
+    sl_m4t(in.clip_to_prev_clip, c2p);
+    sl_m4t(in.prev_clip_to_clip, p2c);
+    in.jit_x = jo[0];
+    in.jit_y = jo[1];
+    in.mv_x = 1.0f;   /* the stored vectors are UV deltas: 1 is the whole screen */
+    in.mv_y = 1.0f;
+    memcpy(in.pos, sc->pos, sizeof in.pos);
+    memcpy(in.fwd, sc->fwd, sizeof in.fwd);
+    fg_perp(sc->m + 0, sc->fwd, in.right);
+    fg_perp(sc->m + 4, sc->fwd, in.up);
+    in.znear = sc->znear;
+    in.zfar = sc->zfar > 0.0f ? sc->zfar : 1.0e9f;
+    in.fov_v = 2.0f * atanf(1.0f / sc->fy);
+    in.aspect = sc->fy / sc->fx;
+    in.depth_inverted = 0;
+    in.reset = rs;
+    sl_mark(DES_SL_SIM_START);   /* (if the inputs came before the present thread got it in, after its sleep) */
+    sl_mark(DES_SL_SIM_END);
+    sl_mark(DES_SL_RENDER_START);
+    const int ok = s_sl.inputs_fn(s_sl.token, &in);
+    if (ok) {
+        s_sl.inputs = 1;
+        s_sl.given = s_sl.index;
+        s_sl.iww = s_d3d.win_w;
+        s_sl.iwh = s_d3d.win_h;
+    } else if (!s_sl.said_inp++) {
+        printf("[FG] DLSS frame generation inputs were refused (%s): no generated frame for it\n", s_sl.why());
+    }
+    fg_unlock();
+    /* Streamline may have set its own descriptor heaps on the list. */
+    gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
+}
+
+/* fg_hudless, once the HUD-less picture is drawn (have) or cannot be: the
+ * picture and its rectangle in the window's buffer, or the rectangle alone. */
+static void sl_hudless_give(int have)
+{
+    void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
+    void* const res = have ? gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_fg.hl.id) : NULL;
+    if (!cmdl) return;
+    const gpu_viewport vp = blit_viewport();   /* (the picture's place in the window: where the frame is scaled to) */
+    fg_lock();
+    s_sl.hudless(s_sl.token, cmdl, res, res ? (unsigned)FG_HL_STATE : 0u, (unsigned)vp.x, (unsigned)vp.y,
+                 (unsigned)vp.width, (unsigned)vp.height, s_d3d.win_w, s_d3d.win_h);
+    fg_unlock();
+    gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
+}
+
+/* swap_present, before the Present (the lock taken, until fg_present_end):
+ * generation on or off for it, and the markers. */
+static void sl_present_begin(int game_frame)
+{
+    fg_lock();
+    s_fg.locked = 1;
+    s_fg.presents++;
+    s_sl.tick++;
+    const int live = fg_live();
+    int gen = 0;
+    if (s_hdr.active) {
+        s_fg.sk_hdr++;
+        if (!s_fg.said_hdr++) printf("[FG] HDR output is scRGB; DLSS frame generation needs HDR10: off while HDR is on\n");
+    } else if (!game_frame || live < 2) {
+        s_fg.sk_off++;
+    } else if (!s_sl.inputs) {
+        s_fg.sk_fsr++;
+        if (aa_mode() != 4 && aa_mode() != 5 && !s_fg.said_aa++)
+            printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating\n");
+    } else if (s_sl.iww != s_d3d.win_w || s_sl.iwh != s_d3d.win_h) {
+        s_fg.sk_off++;
+    } else {
+        gen = 1;
+        if (!s_fg.hl_ok) s_fg.sk_hl++;   /* (made from the whole picture) */
+    }
+    unsigned fr = live < 2 ? 1u : (unsigned)(live > 4 ? 3 : live - 1);
+    if (fr > s_sl.max && s_sl.tick - s_sl.state_at >= 60) {   /* (the GPU's most is known once it generates) */
+        DesSlState st;
+        sl_read_state(&st);
+    }
+    if (fr > s_sl.max) {
+        if (!s_sl.said_clamp++) printf("[FG] this GPU makes up to x%u: DLSS frame generation x%u runs as x%u\n", s_sl.max + 1u, fr + 1u, s_sl.max + 1u);
+        fr = s_sl.max;
+    }
+    sl_set(gen ? 1 : 0, fr);
+    if (gen) s_fg.made++;
+    sl_mark(DES_SL_SIM_START);
+    sl_mark(DES_SL_SIM_END);   /* (a Present with no inputs: the markers it did not get) */
+    sl_mark(DES_SL_RENDER_START);
+    sl_mark(DES_SL_RENDER_END);
+    sl_mark(DES_SL_PRESENT_START);
+    s_sl.inputs = 0;
+    s_fg.hl_ok = 0;
+}
+
+/* swap_present, after the Present, with the lock held: the end marker, the
+ * counts, the next frame's token; then the lock goes and Reflex sleeps. */
+static void sl_present_end(void)
+{
+    sl_mark(DES_SL_PRESENT_END);
+    DesSlState st;
+    int have = 0;
+    if (s_sl.tick - s_sl.state_at >= 16 && (s_sl.status == 0 || s_fg.presents >= FG_ST_PRESENTS)) have = sl_read_state(&st);
+    if (s_fg.presents >= FG_ST_PRESENTS) {
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        if (lg > 0 && s_fg.lines < 50) {
+            s_fg.lines++;
+            char dx[96];
+            dx[0] = 0;
+            gpu_present_stats ps;
+            memset(&ps, 0, sizeof ps);
+            if (gpu_swap_stats(s_rc_dev, s_rc_swap, &ps) == 0) {   /* (the proxy's own presents, and the display's refreshes) */
+                if (s_fg.st_valid)
+                    snprintf(dx, sizeof dx, ", DXGI presents +%u, refreshes +%u", (unsigned)(ps.present_count - s_fg.st_present),
+                             (unsigned)(ps.sync_refresh_count - s_fg.st_sync));
+                s_fg.st_present = ps.present_count;
+                s_fg.st_sync = ps.sync_refresh_count;
+                s_fg.st_valid = 1;
+            }
+            DesSlLatency lt;
+            memset(&lt, 0, sizeof lt);
+            lt.size = sizeof lt;
+            if (!s_sl.latency(&lt)) memset(&lt, 0, sizeof lt);
+            printf("[FG] presents %u, generating %u, skipped: no inputs %u, no HUD-less %u, HDR %u, off %u%s, DLSS-G status 0x%x, "
+                   "frames presented per rendered %u, Reflex latency %.1f ms (render %.1f ms)%c", s_fg.presents, s_fg.made,
+                   s_fg.sk_fsr, s_fg.sk_hl, s_fg.sk_hdr, s_fg.sk_off, dx, have ? st.status : s_sl.status,
+                   have ? st.presented : 0u, lt.total_us / 1000.0, lt.gpu_us / 1000.0, 10);
+        }
+        s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = 0;
+    }
+    sl_next_token();
+    void* const tok = s_sl.token;
+    fg_unlock();
+    if (s_sl.sleep_on && tok) s_sl.sleep(tok);   /* (Reflex's pacing: outside the lock, it may wait) */
+    fg_lock();
+    sl_mark(DES_SL_SIM_START);
+    fg_unlock();
+}
+
+/* fg_stop, before gpu_destroy: generation off with the GPU idle, the swap
+ * chain released (the proxy's last reference), then Streamline ends with the
+ * device still there. */
+static void sl_stop(void)
+{
+    if (s_rc_dev) wait_for_gpu();
+    fg_lock();
+    s_sl.options(0, 1, 0);
+    if (s_rc_dev) {
+        wait_for_gpu();
+        gpu_d3d12_swap_release(s_rc_dev, s_rc_swap);
+    }
+    fg_unlock();
+    s_sl.shutdown();
+    sl_unload();
+    memset(&s_fg, 0, sizeof s_fg);
+}
+
+/* rf_vp_pass: the upscaler's answer, passed on. FSR's frame generation
+ * prepares after FSR (RSX_AA=4) only; DLSS's takes the inputs after either
+ * upscaler. */
 static int fg_ran(int ran, const SceneCam* sc)
 {
-    if (ran && s_fg.on) fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset);
+    if (ran && s_fg.on) {
+        if (s_fg.kind == FG_DLSS) sl_inputs(sc, s_ffx.last_jit, s_ffx.last_reset);
+        else if (aa_mode() == 4) fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset);
+    }
     return ran;
 }
 
@@ -626,14 +1177,19 @@ static int fg_hl_make(void)
 static void fg_hudless(void)
 {
     s_fg.hl_ok = 0;
-    if (!s_fg.on || !s_fg.prepared || !s_rc_have_image || s_hdr.active) return;
+    const int dl = s_fg.kind == FG_DLSS;   /* (DLSS: sl_inputs gave the frame's inputs; it is told the picture, or that there is none) */
+    if (!s_fg.on || !(dl ? s_sl.inputs : s_fg.prepared) || !s_rc_have_image || s_hdr.active) return;
     if (!s_fg.snap_ok || !GPU_VALID(s_fg.snap) || s_fg.snap_w != s_d3d.host_w || s_fg.snap_h != s_d3d.host_h) {
         if (!s_fg.said_hl++)
             printf("[FG] no HUD-less picture (T is %ux%u, RGBA8 needed, the display buffers %ux%u): the generated frame is made from the whole picture\n",
                    s_fg.snap_w, s_fg.snap_h, s_d3d.host_w, s_d3d.host_h);
+        if (dl) sl_hudless_give(0);
         return;
     }
-    if (!fg_hl_make()) return;
+    if (!fg_hl_make()) {
+        if (dl) sl_hudless_give(0);
+        return;
+    }
     if (s_fg.pool_snap != s_fg.snap.id) {   /* the copy is another texture: the table follows */
         if (s_fg.pool_snap) ffx_idle();     /* (frames in flight may be sampling the old one) */
         gpu_view_desc fr;
@@ -649,6 +1205,7 @@ static void fg_hudless(void)
     gpu_cmd_barrier(c, s_fg.hl, GPU_STATE_RENDER_TARGET, FG_HL_STATE);
     s_fg.hl_st = FG_HL_STATE;
     s_fg.hl_ok = 1;
+    if (dl) sl_hudless_give(1);
 }
 
 /* swap_present, before the Present: AMD's context told what this Present is
@@ -657,6 +1214,10 @@ static void fg_hudless(void)
 static void fg_present_begin(int game_frame)
 {
     if (!s_fg.on) return;
+    if (s_fg.kind == FG_DLSS) {
+        sl_present_begin(game_frame);
+        return;
+    }
     fg_lock();
     s_fg.locked = 1;
     s_fg.presents++;
@@ -707,6 +1268,10 @@ static void fg_present_end(void)
 {
     if (!s_fg.locked) return;
     s_fg.locked = 0;
+    if (s_fg.kind == FG_DLSS) {
+        sl_present_end();
+        return;
+    }
     fg_unlock();
     static int lg = -1;
     PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
@@ -731,14 +1296,28 @@ static void fg_present_end(void)
     s_fg.presents = s_fg.made = s_fg.sk_fsr = s_fg.sk_hl = s_fg.sk_hdr = s_fg.sk_off = 0;
 }
 
+/* Before ResizeBuffers or a change of fullscreen state (HDR switches resize
+ * too): DLSS frame generation off first, or the resize can hang on its
+ * presenting thread. The next present turns it on again. */
+static void fg_resizing(void)
+{
+    if (!s_fg.on || s_fg.kind != FG_DLSS || s_sl.mode == 0) return;
+    fg_lock();
+    sl_set(0, s_sl.frames);
+    fg_unlock();
+}
+
 /* swap_resize, once the buffers have their new size (the proxy took the
  * ResizeBuffers itself): what was prepared was for the old size, and the
  * context and the HUD-less target are made again at the next prepare. */
+
 static void fg_resized(void)
 {
     if (!s_fg.on) return;
     s_fg.prepared = 0;
     s_fg.hl_ok = 0;
+    s_sl.inputs = 0;   /* (DLSS: the inputs were for the old size, and its history starts again) */
+    s_sl.pvalid = 0;
 }
 
 /* Before gpu_destroy: the GPU idle, generating off, the contexts gone, and
@@ -747,6 +1326,10 @@ static void fg_resized(void)
 static void fg_stop(void)
 {
     if (!s_fg.on && !s_fg.fctx && !s_fg.sctx) return;
+    if (s_fg.kind == FG_DLSS) {
+        sl_stop();
+        return;
+    }
     if (s_rc_dev) wait_for_gpu();
     fg_lock();   /* (kept until the swap chain is gone: its destructor takes the context's mutex, as Present does) */
     if (s_rc_dev) fg_ctx_drop();
@@ -773,6 +1356,7 @@ static int fg_start(void)
 }
 static void fg_present_begin(int game_frame) { (void)game_frame; }
 static void fg_present_end(void) {}
+static void fg_resizing(void) {}
 static void fg_resized(void) {}
 
 #endif

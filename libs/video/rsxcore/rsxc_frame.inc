@@ -271,7 +271,7 @@ static void rf_vp_pass(RfJob* const j)
                 }
                 if (aa_t >= 0 && d >= aa_before) {
                     if ((taa && ((aa_mode() == 4 && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc)) ||
-                                 (aa_mode() == 5 && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
+                                 (aa_mode() == 5 && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc)) ||
                                  taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
                 }

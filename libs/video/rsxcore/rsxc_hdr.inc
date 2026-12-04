@@ -758,6 +758,7 @@ static void exclusive_step(void)
         if (held) return;
         if (s_excl_wait > 0) { s_excl_wait--; return; }
         if (window_hidden() || GetForegroundWindow() != s_d3d.hwnd) return;
+        fg_resizing();   /* (DLSS frame generation off before SetFullscreenState) */
         wait_for_gpu();
         if (gpu_swap_exclusive(s_rc_dev, s_rc_swap, 1)) {
             s_excl_held = 1;
@@ -771,7 +772,10 @@ static void exclusive_step(void)
         return;
     }
     /* Leaving: the display first, then the window (fullscreen_set clears s_excl_then when it gets there). */
-    if (held) wait_for_gpu();
+    if (held) {
+        fg_resizing();
+        wait_for_gpu();
+    }
     gpu_swap_exclusive(s_rc_dev, s_rc_swap, 0);
     if (held) {
         s_excl_held = 0;
@@ -802,6 +806,7 @@ static void swap_resize(void)
     if (!w || !h) { w = s_d3d.win_w; h = s_d3d.win_h; }
     const int hdr = hdr_want();   /* and its format follows RSX_HDR (see HDR output) */
     if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active && !force) return;
+    fg_resizing();   /* (DLSS frame generation off before ResizeBuffers) */
     wait_for_gpu();
     if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
     /* The buffers are the swap chain's (borrowed): the resize drops them and

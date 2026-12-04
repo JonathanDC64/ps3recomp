@@ -73,7 +73,7 @@ file(GLOB_RECURSE HLE_SOURCES CONFIGURE_DEPENDS
     "runtime/diag/*.c"      # yz_frontier_trace, used by the live draw engine
 )
 # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
-list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/|/dlss_bridge/")   # (the DLSS bridge is its own DLL: libs/video/rsxcore/dlss_bridge/build_bridge.cmake)
+list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/|/dlss_bridge/|/sl_bridge/")   # (the DLSS and Streamline bridges are their own DLLs: libs/video/rsxcore/dlss_bridge/build_bridge.cmake, sl_bridge/build_sl_bridge.cmake)
 # Exclude sceNpCommerce.c: it is a pure duplicate of sceNpCommerce2.c (defines the
 # same sceNpCommerce2* symbols, no v1 API of its own). MSVC lib only warned
 # (LNK4006) but lld-link errors on the duplicate symbols when linking an exe.
@@ -999,6 +999,25 @@ if(WIN32 AND PS3RECOMP_DLSS_SDK)
         COMMAND "${CMAKE_COMMAND}" "-DSDK=${PS3RECOMP_DLSS_SDK}" "-DOUT=${CMAKE_BINARY_DIR}/dlss"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsxcore/dlss_bridge/build_bridge.cmake"
         COMMENT "Building des_dlss_bridge.dll"
+        VERBATIM)
+endif()
+
+# The Streamline bridge (RSX_FG 2-4, DLSS frame generation + Reflex,
+# libs/video/rsxcore/rsxc_fg.inc), for dev PCs: des_sl_bridge.dll, ours, built
+# against NVIDIA's Streamline headers, which are theirs and are only read from
+# the folder given (include/; nothing of it is copied into this tree). Absent
+# unless the folder is given, and never in CI:
+#   cmake -DPS3RECOMP_SL_SDK=<Streamline SDK folder> ...
+#   cmake --build build --target des_sl_bridge
+# The DLL lands in <build>/streamline/. NVIDIA's own DLLs (sl.interposer.dll and
+# the plugins, from the SDK's bin/x64) are not built here: they go in a folder
+# of their own, which the renderer hands to the bridge. The build is
+# build_sl_bridge.cmake, the same a player's setup runs.
+if(WIN32 AND PS3RECOMP_SL_SDK)
+    add_custom_target(des_sl_bridge
+        COMMAND "${CMAKE_COMMAND}" "-DSDK=${PS3RECOMP_SL_SDK}" "-DOUT=${CMAKE_BINARY_DIR}/streamline"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsxcore/sl_bridge/build_sl_bridge.cmake"
+        COMMENT "Building des_sl_bridge.dll"
         VERBATIM)
 endif()
 

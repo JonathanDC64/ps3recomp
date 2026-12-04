@@ -320,6 +320,9 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     e.mv_x = (float)w; e.mv_y = (float)h;
     e.frame_ms = dt;
     e.reset = reset;
+    s_ffx.last_jit[0] = e.jit_x;   /* (RSX_FG=2 to 4's inputs get the same: rsxc_fg.inc) */
+    s_ffx.last_jit[1] = e.jit_y;
+    s_ffx.last_reset = reset;
     const int ok = s_dl.eval(&e);
     s_dl.used = 1;
     s_dl.ufence = rc_last_frame_fence();
