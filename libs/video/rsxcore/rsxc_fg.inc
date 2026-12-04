@@ -25,11 +25,14 @@
  * wants). At the present fg_hudless scales that copy into a window-sized
  * target exactly as the frame itself is scaled (blit_draw), so the generated
  * frame can tell the HUD from the scene and leave the HUD where it is.
- * fg_present_begin tells AMD's context what to do with this Present
- * (ffxConfigure: enabled or not, the HUD-less target, the picture's rectangle
- * in the window, the frame number), and the Present is made under the lock
- * that the context's other calls take (AMD's Present runs the generation
- * through our callback, fg_cb, and the context is not thread-safe).
+ * AMD's context is told what to do with each Present (ffxConfigure: enabled
+ * or not, the HUD-less target, the picture's rectangle in the window, the
+ * frame number), once per frame number. fg_prepare takes the next number and
+ * configures it before the prepare dispatch (AMD: configure, then prepare);
+ * fg_present_begin does the same for a Present that has no prepare waiting.
+ * The Present is made under the lock that the context's other calls take
+ * (AMD's Present runs the generation through our callback, fg_cb, and the
+ * context is not thread-safe).
  * Every Present, a repaint's too, moves the frame number by one: a made frame
  * only follows a game frame that was prepared (the repaint of the overlay
  * and a frame whose scene did not run FSR are shown as they are).
@@ -81,6 +84,8 @@ static struct {
     struct ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 sd;
     struct ffxCreateContextDescFrameGenerationSwapChainVersionDX12 svd;
     struct ffxOverrideVersion          sov;
+    DXGI_SWAP_CHAIN_DESC1              sdesc;   /* the descriptions sd points at while the swap chain is made */
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC    sfs;
     struct ffxCreateContextDescFrameGeneration        cd;
     struct ffxCreateContextDescFrameGenerationVersion vd;
     struct ffxCreateContextDescFrameGenerationHudless hd;
@@ -93,8 +98,10 @@ static struct {
     u32         fw, fh, fmw, fmh, ffl;   /* the context's display size, largest render size and flags */
     int         xfail;               /* a context could not be made for xw x xh, xmw x xmh, xfl: not again */
     u32         xw, xh, xmw, xmh, xfl;
-    uint64_t    fid;                 /* the frame number of the last Present */
+    uint64_t    fid;                 /* the frame number of the last Present, or of the prepare waiting */
     int         prepared;            /* a prepare was recorded for the next Present */
+    int         pending;             /* fid was taken by fg_prepare, configured and prepared: the next Present uses it */
+    int         pend_gen, pend_hl;   /* it was configured to generate, with the HUD-less target */
     int         snap_ok;             /* snap holds this frame's T */
     gpu_texture snap, hl;            /* T's copy (T's size, RGBA8), the HUD-less target (window size, RGBA8) */
     gpu_state   snap_st, hl_st;
@@ -189,6 +196,8 @@ static int fg_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP
                    IDXGIFactory* factory, ID3D12CommandQueue* queue, IDXGISwapChain4** out)
 {
     (void)user;
+    s_fg.sdesc = *desc;   /* (the caller's are on its stack, and gone after) */
+    s_fg.sfs = *fs;
     memset(&s_fg.sd, 0, sizeof s_fg.sd);
     memset(&s_fg.svd, 0, sizeof s_fg.svd);
     memset(&s_fg.sov, 0, sizeof s_fg.sov);
@@ -196,8 +205,8 @@ static int fg_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP
     s_fg.sd.header.pNext = &s_fg.svd.header;
     s_fg.sd.swapchain = out;
     s_fg.sd.hwnd = hwnd;
-    s_fg.sd.desc = desc;
-    s_fg.sd.fullscreenDesc = fs;
+    s_fg.sd.desc = &s_fg.sdesc;
+    s_fg.sd.fullscreenDesc = &s_fg.sfs;
     s_fg.sd.dxgiFactory = factory;
     s_fg.sd.gameQueue = queue;
     s_fg.svd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
@@ -209,6 +218,10 @@ static int fg_make(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc, DXGI_SWAP
     }
     ffxContext ctx = NULL;
     const ffxReturnCode_t rc = s_ffx.create(&ctx, &s_fg.sd.header, NULL);
+    s_fg.sd.swapchain = NULL;   /* (the caller's local, and its factory: not kept) */
+    s_fg.sd.desc = NULL;
+    s_fg.sd.fullscreenDesc = NULL;
+    s_fg.sd.dxgiFactory = NULL;
     if (rc != FFX_API_RETURN_OK || !ctx || !*out) {
         printf("[FG] AMD's swap chain could not be made (code %u)\n", (unsigned)rc);
         if (ctx) s_ffx.destroy(&ctx, NULL);
@@ -256,6 +269,10 @@ static int fg_start(void)
     }
     s_fg.on = 1;
     printf("[FG] FSR 3.1 frame generation x2: AMD's swap chain made (%ux%u)\n", s_fg.sw, s_fg.sh);
+    if (aa_mode() != 4) {   /* (the mode can change while running: the swap chain stays) */
+        printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating until it is\n");
+        s_fg.said_aa = 1;
+    }
     return 0;
 }
 
@@ -291,6 +308,59 @@ static void fg_ctx_drop(void)
     ffx_idle();
     s_ffx.destroy(&s_fg.fctx, NULL);
     s_fg.fctx = NULL;
+}
+
+/* RSX_FG, live: 0 turns generating off while the swap chain stays AMD's. */
+static int fg_live(void)
+{
+    static int knob = -1;
+    PS3_KNOB(knob, ps3_env_int("RSX_FG", 0));
+    return knob;
+}
+
+/* ffxConfigure for frame number s_fg.fid (the lock held): generate or not,
+ * with the HUD-less target when hl. Once per frame number, but for the rare
+ * cases that turn generation off for one that was configured on. 1 when
+ * generation is on for it (not when the call failed). */
+static int fg_configure(int gen, int hl)
+{
+    void* const swp = gpu_native(s_rc_dev, GPU_NATIVE_SWAPCHAIN, s_rc_swap.id);
+    if (!s_fg.fctx || !swp) return 0;
+    struct ffxConfigureDescFrameGeneration cf;
+    memset(&cf, 0, sizeof cf);
+    cf.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+    cf.swapChain = swp;
+    cf.frameGenerationCallback = fg_cb;
+    cf.frameGenerationEnabled = gen ? true : false;
+    cf.allowAsyncWorkloads = false;
+    if (gen && hl) {
+        void* const res = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_fg.hl.id);
+        cf.HUDLessColor = ffx_res(res, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, s_fg.hl_w, s_fg.hl_h,
+                                  FFX_API_RESOURCE_USAGE_READ_ONLY, FG_HL_STATE);
+        cf.HUDLessColor.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+    }
+    cf.flags = fg_dbg_flags();
+    cf.onlyPresentGenerated = false;
+    const gpu_viewport vp = blit_viewport();
+    cf.generationRect.left = (int32_t)vp.x;
+    cf.generationRect.top = (int32_t)vp.y;
+    cf.generationRect.width = (int32_t)vp.width;
+    cf.generationRect.height = (int32_t)vp.height;
+    cf.frameID = s_fg.fid;
+    const ffxReturnCode_t rc = s_ffx.configure(&s_fg.fctx, &cf.header);
+    if (rc != FFX_API_RETURN_OK) {
+        if (!s_fg.said_cfg++) printf("[FG] configuring frame generation failed (code %u)\n", (unsigned)rc);
+        return 0;
+    }
+    return gen ? 1 : 0;
+}
+
+/* The HUD-less target is there and holds this frame's scene as fg_hudless
+ * will draw it (the same conditions), for the window's size. */
+static int fg_hl_ready(void)
+{
+    return s_fg.snap_ok && GPU_VALID(s_fg.snap) && s_fg.snap_w == s_d3d.host_w && s_fg.snap_h == s_d3d.host_h &&
+           GPU_VALID(s_fg.hl) && s_fg.hl_w == s_d3d.win_w && s_fg.hl_h == s_d3d.win_h;
 }
 
 /* The context for the window's size and T's (made again when they or the
@@ -406,10 +476,10 @@ static void fg_perp(const float* v, const float* f, float* out)
 }
 
 /* After ffx_run ran at the split (the arguments are its own): the frame
- * generation context for this size, T's copy and AMD's prepare, on the
- * frame's recorder. Leaves T as it was and the batch's descriptor heaps set
- * again; fg_prepared is set for the Present that follows. jo and reset are
- * what FSR got. */
+ * generation context for this size, T's copy, the frame number's ffxConfigure
+ * and AMD's prepare, on the frame's recorder. Leaves T as it was and the
+ * batch's descriptor heaps set again; pending and prepared are set for the
+ * Present that follows. jo and reset are what FSR got. */
 static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
 {
     s_fg.prepared = 0;
@@ -432,6 +502,23 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
     gpu_cmd* const c = s_rc_cmd;
     s_fg.snap_ok = fg_snap(sc->t);
 
+    /* The frame number of the Present that follows, and its ffxConfigure (AMD:
+     * configure, then prepare). A second prepare before that Present (another
+     * batch) keeps the number, and configures only a context that is new. */
+    if (!s_fg.pending) s_fg.fid++;
+    if (!s_fg.pending || fresh) {
+        int gen = 1;
+        if (fg_live() < 1 || s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
+            gen = 0;
+            s_fg.sk_off++;
+        }
+        const int hl = gen && fg_hl_ready();
+        if (gen && !hl) s_fg.sk_hl++;
+        s_fg.pend_gen = fg_configure(gen, hl);
+        s_fg.pend_hl = s_fg.pend_gen && hl;
+    }
+    s_fg.pending = 1;
+
     LARGE_INTEGER now, fq;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&fq);
@@ -444,7 +531,7 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset)
     struct ffxDispatchDescFrameGenerationPrepareV2 pd;
     memset(&pd, 0, sizeof pd);
     pd.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-    pd.frameID = s_fg.fid + 1;   /* (the Present that follows takes it) */
+    pd.frameID = s_fg.fid;   /* (the Present that follows takes it) */
     pd.flags = fg_dbg_flags();
     pd.commandList = cmdl;
     pd.renderSize.width = w;
@@ -570,60 +657,46 @@ static void fg_hudless(void)
 static void fg_present_begin(int game_frame)
 {
     if (!s_fg.on) return;
-    static int knob = -1;
-    PS3_KNOB(knob, ps3_env_int("RSX_FG", 0));
     fg_lock();
     s_fg.locked = 1;
-    s_fg.fid++;
     s_fg.presents++;
-    int gen = 1;
-    if (s_hdr.active) {
-        gen = 0;
-        s_fg.sk_hdr++;
-        if (!s_fg.said_hdr++) printf("[FG] HDR output: frame generation off (SDR only for now)\n");
-    } else if (!game_frame || knob < 1) {
-        gen = 0;
-        s_fg.sk_off++;
-    } else if (!s_fg.prepared || !s_fg.fctx) {
-        gen = 0;
-        s_fg.sk_fsr++;
-        if (aa_mode() != 4 && !s_fg.said_aa++) printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating\n");
-    } else if (s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
-        gen = 0;
-        s_fg.sk_off++;
-    }
-    void* const swp = gpu_native(s_rc_dev, GPU_NATIVE_SWAPCHAIN, s_rc_swap.id);
-    if (s_fg.fctx && swp) {
-        struct ffxConfigureDescFrameGeneration cf;
-        memset(&cf, 0, sizeof cf);
-        cf.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
-        cf.swapChain = swp;
-        cf.frameGenerationCallback = fg_cb;
-        cf.frameGenerationEnabled = gen ? true : false;
-        cf.allowAsyncWorkloads = false;
-        if (gen && s_fg.hl_ok) {
-            void* const res = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_fg.hl.id);
-            cf.HUDLessColor = ffx_res(res, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, s_fg.hl_w, s_fg.hl_h,
-                                      FFX_API_RESOURCE_USAGE_READ_ONLY, FG_HL_STATE);
-            cf.HUDLessColor.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
-        } else if (gen) {
-            s_fg.sk_hl++;
+    int gen = 0;
+    if (s_fg.pending) {   /* fg_prepare took the frame number and configured it */
+        s_fg.pending = 0;
+        if (!game_frame) {
+            /* The rare case: a repaint comes while a prepare waits. The repaint
+             * takes that frame number, and generation for it is off. */
+            s_fg.sk_off++;
+            if (s_fg.pend_gen) fg_configure(0, 0);
+        } else if (s_fg.pend_gen) {
+            if (s_hdr.active) {
+                s_fg.sk_hdr++;
+            } else if (!s_fg.prepared || !s_fg.fctx) {   /* (the prepare failed, or the size changed since) */
+                s_fg.sk_fsr++;
+            } else if (s_fg.fw != s_d3d.win_w || s_fg.fh != s_d3d.win_h) {
+                s_fg.sk_off++;
+            } else if (s_fg.pend_hl && !s_fg.hl_ok) {   /* (the target was not drawn) */
+                s_fg.sk_hl++;
+            } else {
+                gen = 1;
+            }
+            if (!gen) fg_configure(0, 0);   /* (the same frame number, generation off) */
         }
-        cf.flags = fg_dbg_flags();
-        cf.onlyPresentGenerated = false;
-        const gpu_viewport vp = blit_viewport();
-        cf.generationRect.left = (int32_t)vp.x;
-        cf.generationRect.top = (int32_t)vp.y;
-        cf.generationRect.width = (int32_t)vp.width;
-        cf.generationRect.height = (int32_t)vp.height;
-        cf.frameID = s_fg.fid;
-        const ffxReturnCode_t rc = s_ffx.configure(&s_fg.fctx, &cf.header);
-        if (rc != FFX_API_RETURN_OK) {
-            gen = 0;
-            if (!s_fg.said_cfg++) printf("[FG] configuring frame generation failed (code %u)\n", (unsigned)rc);
+    } else {   /* no prepare for this Present, or a repaint's: its own frame number, generation off */
+        s_fg.fid++;
+        if (s_hdr.active) {
+            s_fg.sk_hdr++;
+            if (!s_fg.said_hdr++) printf("[FG] HDR output: frame generation off (SDR only for now)\n");
+        } else if (!game_frame || fg_live() < 1) {
+            s_fg.sk_off++;
+        } else {
+            s_fg.sk_fsr++;
+            if (aa_mode() != 4 && !s_fg.said_aa++) printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating\n");
         }
+        fg_configure(0, 0);
     }
     if (gen) s_fg.made++;
+    s_fg.pend_gen = s_fg.pend_hl = 0;
     s_fg.prepared = 0;
     s_fg.hl_ok = 0;
 }
@@ -674,14 +747,12 @@ static void fg_resized(void)
 static void fg_stop(void)
 {
     if (!s_fg.on && !s_fg.fctx && !s_fg.sctx) return;
-    if (s_rc_dev) {
-        wait_for_gpu();
-        fg_lock();
-        fg_ctx_drop();
-        fg_unlock();
-    }
+    if (s_rc_dev) wait_for_gpu();
+    fg_lock();   /* (kept until the swap chain is gone: its destructor takes the context's mutex, as Present does) */
+    if (s_rc_dev) fg_ctx_drop();
     if (s_fg.sctx) s_ffx.destroy(&s_fg.sctx, NULL);
     if (s_rc_dev) gpu_d3d12_swap_release(s_rc_dev, s_rc_swap);
+    fg_unlock();
     memset(&s_fg, 0, sizeof s_fg);
 }
 

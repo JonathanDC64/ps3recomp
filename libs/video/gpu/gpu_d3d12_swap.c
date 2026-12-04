@@ -151,14 +151,15 @@ int gpu_d3d12_swap_replace(gpu_device* d, gpu_swapchain sc, gpu_d3d12_swap_make_
 {
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
     gpu_d3d12_swap* const s = swap_of(dd, sc);
-    if (!s || !s->sc || s->exclusive || !make) return -1;
+    if (!s || !s->sc) return -1;
+    if (s->exclusive || !make) return 1;   /* (the plain swap chain still stands) */
     HWND hwnd = NULL;
     DXGI_SWAP_CHAIN_DESC1 d1;
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs;
     memset(&d1, 0, sizeof d1);
     memset(&fs, 0, sizeof fs);
     if (FAILED(s->sc->lpVtbl->GetDesc1(s->sc, &d1)) || FAILED(s->sc->lpVtbl->GetHwnd(s->sc, &hwnd)) || !hwnd)
-        return -1;
+        return 1;   /* (nothing released yet: the plain swap chain still stands) */
     if (FAILED(s->sc->lpVtbl->GetFullscreenDesc(s->sc, &fs))) fs.Windowed = TRUE;
     IDXGIFactory* factory = NULL;
     if (FAILED(s->sc->lpVtbl->GetParent(s->sc, &IID_IDXGIFactory, (void**)&factory)) || !factory) {
@@ -207,6 +208,10 @@ void gpu_d3d12_swap_release(gpu_device* d, gpu_swapchain sc)
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
     gpu_d3d12_swap* const s = swap_of(dd, sc);
     if (!s || !s->sc) return;
+    if (s->exclusive) {
+        s->sc->lpVtbl->SetFullscreenState(s->sc, FALSE, NULL);   /* (windowed to be released) */
+        s->exclusive = 0;
+    }
     images_drop(dd, s);
     s->sc->lpVtbl->Release(s->sc);
     s->sc = NULL;

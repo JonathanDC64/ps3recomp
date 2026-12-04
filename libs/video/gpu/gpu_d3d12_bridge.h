@@ -116,7 +116,8 @@ ID3D12QueryHeap* gpu_d3d12_query_pool_heap(gpu_device* d, gpu_query_pool pool);
 /* Replaces the swap chain's IDXGISwapChain with one made by make (AMD's frame-generation swap chain):
  * the buffers go, the old swap chain is released completely (DXGI allows one per window), then make is
  * called with what a new one needs; on failure a plain swap chain is made again as before. 0 when replaced,
- * 1 when make failed and a plain one stands again, -1 when the swap chain is gone (nothing can be shown). */
+ * 1 when it was not replaced and a plain one stands (make failed, exclusive fullscreen held, or the old one's
+ * description could not be read), -1 when the swap chain is gone (nothing can be shown). */
 typedef int (*gpu_d3d12_swap_make_fn)(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc,
                                       DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIFactory* factory,
                                       ID3D12CommandQueue* queue, IDXGISwapChain4** out);
