@@ -5,8 +5,10 @@
  * player's light (the light nearest the camera that ends within 6 m).
  * 2: nearby lights, the nearest up to RSX_LIGHT_SHADOWS_MAX (4; 1 on an
  * integrated GPU) that end within 12 m and sit within 20 m of the camera.
- * Live: a change between 0 and on rebuilds the pipelines (the receivers'
- * text has the edit only when on, rsxc_shader.c).
+ * Live: the receivers' text with the edit is another pipeline than the plain
+ * one (vp_get_fp_pso's lsv), so a change between 0 and on flushes nothing: a
+ * lit draw takes the edited pipeline once it is built, in the background
+ * (rsxc_fp.inc mvb_add), and the plain one meanwhile (rsxc_shader.c).
  *
  * Lights. The host hands the core a table (rsxc_light_table_set): for each
  * fragment program with point lights, the inline constants (fp_constants[k])
@@ -49,31 +51,20 @@ static int pl_igpu(void)
 }
 
 /* The mode this batch (rsxc_light_mode: the knob, 0 without a table), on
- * the FIFO thread. The receivers' text has the edit only while it is on
- * (rsxc_shader.c), so a change between off and on rebuilds the pipelines,
- * but only when a lit program was built the other way since the last
- * rebuild (rsxc_pl_built): turning it on before the first lit program is
- * built costs nothing. Likewise the soft edge's 2x2 for integrated GPUs. */
-static int s_pl_m;
+ * the FIFO thread (s_pl_m: rsxc_pipeline.inc). Nothing is rebuilt on a
+ * change: a lit program's plain and edited pipelines are separate cache
+ * entries (lsv). The soft edge's 2x2 for integrated GPUs is set before the
+ * first draw, so before any edited text is made for a draw. */
 static int pl_mode(void)
 {
     static int spread_set;
     if (!spread_set && s_rc_dev) {
         spread_set = 1;
-        if (pl_igpu()) {
-            rsxc_pl_spread = 4;
-            if (rsxc_pl_built[1]) { rsxc_pl_built[0] = rsxc_pl_built[1] = 0; s_d3d.vp_gen++; }
-        }
+        if (pl_igpu()) rsxc_pl_spread = 4;
     }
     const int m = rsxc_light_mode();
     if (m != s_pl_m) {
-        const int stale = rsxc_pl_built[m ? 0 : 1];
-        if (stale) {
-            rsxc_pl_built[0] = rsxc_pl_built[1] = 0;
-            s_d3d.vp_gen++;
-        }
-        fprintf(stderr, "[LIGHTSHADOWS] %s%s\n", m ? (m == 1 ? "the player's light" : "nearby lights") : "off",
-                stale ? ": rebuilding pipelines" : "");
+        fprintf(stderr, "[LIGHTSHADOWS] %s\n", m ? (m == 1 ? "the player's light" : "nearby lights") : "off");
         s_pl_m = m;
     }
     return m;

@@ -191,7 +191,7 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->cull == k->cull && q->depth == k->depth &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
             q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv &&
-            q->mv == k->mv)
+            q->mv == k->mv && q->lsv == k->lsv)
             return q;
     }
     return NULL;
@@ -378,8 +378,15 @@ static void psj_finish(void)
  * samples a shadow map wants its variant at once (about 200 in Boletaria, up
  * to 185 ms each, the load and the first turns of the camera stalling for
  * seconds). Until one is built its draws keep the original program
- * (vp_get_fp_pso), the edges hard for those frames. */
+ * (vp_get_fp_pso), the edges hard for those frames. RSX_LIGHT_SHADOWS's
+ * receiver variants (lsv) the same way: until one is built its draws keep the
+ * plain program (shadowless), so turning the row on never waits for them. */
 #define MVB_MAX 512
+/* RSX_LIGHT_SHADOWS (rsxc_pl.inc): this batch's lit draws that got the edited
+ * pipeline (ready) or the plain one while it builds (wait), reset and printed
+ * by the periodic line (rsxc_plcube.inc); the variants queued and taken so far. */
+static u32 s_pl_v_ready, s_pl_v_wait, s_pl_v_queued, s_pl_v_done;
+static u64 s_pl_v_f0;   /* the frame the current run of queued variants began */
 typedef struct {
     gpu_pipeline_desc pd;
     gpu_shader ps;
@@ -470,7 +477,12 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
     InterlockedIncrement(&s_mvb_live);
     InterlockedExchange(&j->state, 1);
     ReleaseSemaphore(s_mvb_sem, 1, NULL);
-    if (text) {
+    if (key->lsv) {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_LIGHT_SHADOWS: the receiver variants build in the background; their draws keep "
+                   "the plain program until then (RSX_MV_BG)%c", 10);
+    } else if (text) {
         static int said;
         if (said < 1 && ++said)
             printf("[D3D12] RSX_SHADOW_SOFT: the soft-edge variants build in the background; their draws keep "
@@ -495,10 +507,17 @@ static void mvb_collect(void)
         VPFPEntry* e = &s_d3d.vp_fp[j->entry];
         e->pso = j->pso;
         e->pending = 0;
+        if (e->lsv) {
+            s_pl_v_done++;
+            if (s_pl_v_done == s_pl_v_queued)
+                fprintf(stderr, "[LIGHTSHADOWS] %u receiver variants built in the background (%llu frames after the "
+                        "first was queued)\n", s_pl_v_done, (unsigned long long)(s_d3d.frame_count - s_pl_v_f0));
+        }
         if (!j->pso.v) {
             static int said;
             if (said < 16 && ++said)
                 printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
+                       e->lsv ? "light-shadows variant; drawn without" :
                        (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original" : "motion-vector twin", 10);
         }
         sc_shader_drop(&j->ps);
@@ -550,9 +569,9 @@ static void vp_pso_knobs_check(void)
  * (rsxc_fp_build_hlsl; rsxc_fp_baked() says whether its constants are in
  * its text). */
 static int fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
-                         char* hlsl, size_t cap, u32 fp_addr, int note)
+                         char* hlsl, size_t cap, u32 fp_addr, int note, int ls)
 {
-    return rsxc_fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note && rc_be_cache_files);
+    return rsxc_fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note && rc_be_cache_files, ls);
 }
 
 /* rsx_fp_code_hash of the program at guest offset `off` and its size, and

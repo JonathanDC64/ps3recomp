@@ -120,6 +120,7 @@ static int s_rf_thread_on(void)
     return on > 0;
 }
 static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode);
+static void pl_report(int nl);
 /* At the end of the batch, on the FIFO thread, after the pre-pass (the
  * records' pipelines are set) and before the replay. */
 static void pl_cube_prepare(const D3D12DrawRecord* draws, u32 n)
@@ -131,7 +132,9 @@ static void pl_cube_prepare(const D3D12DrawRecord* draws, u32 n)
     if (mode) {
         if (!s_rf_thread_on()) pl_cube_build(draws, n, mode);
         pl_cube_bind_lit(n);
+        pl_report(s_plc_nlights);
     }
+    s_pl_v_ready = s_pl_v_wait = 0;
     /* The batch's lists end here (pl_begin's slot test alone would miss a
      * batch whose first draw's slot is past the last one's). */
     s_pl_nl = 0;
@@ -205,13 +208,44 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     }
     s_plc_nlights = nl;
     s_plc_have = 1;
+}
+
+/* The periodic line (every 1800 frames while the mode is on), from
+ * pl_cube_prepare: the batch's lights, casters and faces, how many of the
+ * table's lit programs have the receiver edit (made / skipped or failed / not
+ * tried yet), and this batch's lit draws: on the edited pipeline, or on the
+ * plain one while it builds in the background (variants queued and built so
+ * far). */
+static void pl_report(int nl)
+{
     static u64 said;
-    if (s_d3d.frame_count >= said) {
-        said = s_d3d.frame_count + 1800;
-        fprintf(stderr, "[LIGHTSHADOWS] frame %llu: %d light(s), nearest ends at %.2f m; %u caster meshes, %u face "
-                "draws%s; atlas %ux%u\n", (unsigned long long)s_d3d.frame_count, nl, s_plc_light[0][7], s_plc_n,
-                s_plc_faces, s_plc_lost ? " (more not kept)" : "", s_zeta[s_plc_z].hw, s_zeta[s_plc_z].hh);
-    }
+    static int per = 1800;   /* RSX_LIGHT_SHADOWS_LOG=<frames> (live, 1800): the line's period */
+    PS3_KNOB(per, ps3_env_int("RSX_LIGHT_SHADOWS_LOG", 1800));
+    const u64 gap = per < 1 ? 1800u : (u64)per;
+    if (said > s_d3d.frame_count + gap) said = s_d3d.frame_count;
+    if (s_d3d.frame_count < said) return;
+    said = s_d3d.frame_count + gap;
+    int ed, sk, un;
+    rsxc_light_stats(&ed, &sk, &un);
+    char lt[112];
+    if (nl > 0) snprintf(lt, sizeof lt, "%d light(s), nearest ends at %.2f m", nl, s_plc_light[0][7]);
+    else if (s_pl_nl) {   /* lit draws with lights, none the mode takes: the nearest, by its distance and end */
+        u32 at = 0;
+        float dn = 1e30f;
+        for (u32 i = 0; i < s_pl_nl; i++) {
+            const float* v = s_pl_l[i].v;
+            const float d = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (d < dn) { dn = d; at = i; }
+        }
+        snprintf(lt, sizeof lt, "no light within reach (%u in view, nearest %.1f m away, ends at %.1f m)", s_pl_nl, dn,
+                 s_pl_l[at].v[7]);
+    } else snprintf(lt, sizeof lt, "no light within reach (none in view)");
+    fprintf(stderr, "[LIGHTSHADOWS] frame %llu: %s; %u caster meshes, %u face draws%s; atlas %ux%u; "
+            "lit programs: %d edited, %d skipped, %d not tried; lit draws: %u edited, %u plain meanwhile "
+            "(%u variants queued, %u built)\n", (unsigned long long)s_d3d.frame_count, lt, s_plc_n, s_plc_faces,
+            s_plc_lost ? " (more not kept)" : "", s_plc_z >= 0 && s_plc_have ? s_zeta[s_plc_z].hw : 0,
+            s_plc_z >= 0 && s_plc_have ? s_zeta[s_plc_z].hh : 0, ed, sk, un, s_pl_v_ready, s_pl_v_wait,
+            s_pl_v_queued, s_pl_v_done);
 }
 
 /* The debug view's pipeline (RSX_LIGHT_SHADOWS_VIEW=1): the atlas sampled as depth, one

@@ -313,6 +313,24 @@ int rsxc_light_edited(uint32_t hash)
     const int i = lt_find(hash);
     return i >= 0 && s_lt_flags[i] == 1;
 }
+/* 1 when a draw of the program should ask for the edited text: it has a row
+ * and no variant of it has been skipped or has failed. */
+int rsxc_light_wants(uint32_t hash)
+{
+    const int i = lt_find(hash);
+    return i >= 0 && !(s_lt_flags[i] & 2);
+}
+/* The table's programs with the edit made, skipped or failed, and not yet tried. */
+void rsxc_light_stats(int* edited, int* skipped, int* untried)
+{
+    int e = 0, s = 0, u = 0;
+    for (u32 i = 0; s_lt_flags && i < s_lt_n; i++) {
+        if (s_lt_flags[i] & 2) s++; else if (s_lt_flags[i] & 1) e++; else u++;
+    }
+    if (edited) *edited = e;
+    if (skipped) *skipped = s;
+    if (untried) *untried = u;
+}
 int rsxc_light_table_size(void) { return s_lt_rows ? (int)s_lt_n : 0; }
 int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4])
 {
@@ -330,9 +348,10 @@ int rsxc_light_mode(void)
     return (v <= 0 || !rsxc_light_table_size()) ? 0 : v >= 2 ? 2 : 1;
 }
 
-/* The receivers' edit, made while rsxc_light_mode is on (rsxc_pl.inc
- * rebuilds the pipelines when it turns on or off and a lit program was built
- * the other way: rsxc_pl_built[0] without the edit, [1] with it). Every program in the
+/* The receivers' edit, made when fp_build_hlsl is asked for it (ls: a draw's
+ * edited variant, rsxc_pipeline.inc, or the start's pass with the knob on);
+ * a program's plain text and its edited text are two cache entries, so the
+ * knob never flushes the pipelines. Every program in the
  * table: each light's colour slots (both of id 0x74+n, xyz only: .w is the
  * falloff end) are multiplied by its visibility from the cube atlas at unit
  * 15, which no point-lit program samples (checked: a program that declares
@@ -344,7 +363,6 @@ int rsxc_light_mode(void)
  * apart, and a full shadow takes 60% of the light. RSX_LIGHT_SHADOWS_SOFT
  * (texels, 0 = the plain 2x2) and _STRENGTH (percent) are read at program
  * build. */
-int rsxc_pl_built[2];
 int rsxc_pl_spread = 9;
 static int str_insert(char* hlsl, size_t cap, char* at, const char* s)
 {
@@ -362,7 +380,6 @@ static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 f
     const u32 h = rsx_fp_code_hash(ucode, RSX_FP_MAX_BYTES);
     const int n = rsxc_light_lookup(h, k), row = lt_find(h);
     if (n <= 0 || row < 0) return 1;
-    if (!rsxc_light_mode()) { rsxc_pl_built[0] = 1; return 1; }
     u32 at[FPCB_KMAX];
     if (rsx_fp_const_offsets(ucode, RSX_FP_MAX_BYTES, at, FPCB_KMAX) > PL_ID_K) { s_lt_flags[row] |= 2; return 1; }
     /* Unit 15 takes the atlas. A program with only 2D units declares them as
@@ -388,7 +405,6 @@ static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 f
     }
     free(w);
     s_lt_flags[row] |= ok ? 1 : 2;
-    if (ok) rsxc_pl_built[1] = 1;
     static int said;
     if (said < 2 && ++said)
         fprintf(stderr, "[LIGHTSHADOWS] fp=0x%X: receiver edit, %d lights%s\n", fp_addr, n, ok ? "" : ": did not fit, no shadows");
@@ -485,7 +501,7 @@ static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n)
 }
 
 static int fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
-                         char* hlsl, size_t cap, u32 fp_addr, int note)
+                         char* hlsl, size_t cap, u32 fp_addr, int note, int ls)
 {
     /* Only the units the program samples: the masks come from whatever the
      * draw has bound, and a cube or depth texture left on an unused unit
@@ -512,7 +528,7 @@ static int fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask
         static int _e=0; if(_e < 16 && ++_e) printf("[FP] b1 binding failed (fp=0x%08X)\n", fp_addr);
         return 0;
     }
-    if (!fp_inject_lightshadows(hlsl, cap, ucode, fp_addr)) {   /* RSX_LIGHT_SHADOWS */
+    if (ls && !fp_inject_lightshadows(hlsl, cap, ucode, fp_addr)) {   /* RSX_LIGHT_SHADOWS */
         static int _e=0; if(_e < 16 && ++_e) printf("[FP] light shadows edit failed (fp=0x%08X)\n", fp_addr);
         return 0;
     }
@@ -1445,7 +1461,7 @@ int rsxc_shader_hlsl(int fragment, const u8* ucode, u32 ucode_len, u32 vp_start_
         u8* buf = (u8*)calloc(1, RSX_FP_MAX_BYTES);
         if (!buf) return 0;
         memcpy(buf, ucode, ucode_len < RSX_FP_MAX_BYTES ? ucode_len : RSX_FP_MAX_BYTES);
-        int n = fp_build_hlsl(buf, exp32, cube_mask, d2c_mask, out, cap, 0, 0);
+        int n = fp_build_hlsl(buf, exp32, cube_mask, d2c_mask, out, cap, 0, 0, rsxc_light_mode() != 0);
         free(buf);
         /* 3: as a draw without a depth test on a scaled target has it (the
          * sprite-edge clamp, vp_get_fp_pso). */
@@ -1529,9 +1545,9 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max)
 
 /* The draw path's entry points (rsxc_shader.h), over the copies above. */
 int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
-                       char* hlsl, size_t cap, u32 fp_addr, int note)
+                       char* hlsl, size_t cap, u32 fp_addr, int note, int ls)
 {
-    return fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note);
+    return fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note, ls);
 }
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
