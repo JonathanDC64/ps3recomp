@@ -66,11 +66,13 @@ static inline int mv_on(void)
 
 static inline u32 mv_mix(u32 h, u32 v) { h ^= v; return h * 16777619u; }
 
-/* A candidate: depth-tested, unblended, writing colour. Its key is never 0. */
-static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed)
+/* A candidate: depth-tested, unblended, writing colour. Its key is never 0.
+ * blended: the key of a blended one (the same test otherwise; RSX_MV_BLEND_LOG). */
+static u32 mv_mesh_key2(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed, int blended)
 {
-    if (!(dr->depth & 1u) || dr->blend || !(dr->cmask & 7u)) return 0;
+    if (!(dr->depth & 1u) || (dr->blend != 0) != (blended != 0) || !(dr->cmask & 7u)) return 0;
     u32 h = 2166136261u;
+    if (blended) h = mv_mix(h, 0xB1E0D000u);
     h = mv_mix(h, prim);
     h = mv_mix(h, (u32)indexed);
     h = mv_mix(h, (u32)dr->vs_idx);
@@ -89,6 +91,85 @@ static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim,
         h = mv_mix(h, va->format);
     }
     return h ? h : 1u;
+}
+
+static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed)
+{
+    return mv_mesh_key2(dr, st, prim, indexed, 0);
+}
+
+/* RSX_MV_BLEND_LOG=<n> (live; a diagnostic): of the blended, depth-tested draws that write colour
+ * (which mv_mesh_key leaves without a twin), how many a scene have a match in the last scene
+ * and how many of those moved by themselves (the match's place off where the camera's step
+ * puts it by 2 cm or more); every n scenes a line, and the movers by (vertex program, fragment
+ * program, blend, depth write) with how many a scene and how far they moved. */
+#define MVBL_MAX 768u
+typedef struct { u32 key, first, vs, fp, bk, dz; float t[3]; } MvblDraw;
+static struct {
+    MvblDraw d[2][MVBL_MAX]; u32 n[2], cur;
+    u32 scenes, cand, hit, mov, moving_far;
+    struct { u32 vs, fp, bk, dz, n; double res, dist; } g[64]; u32 ng;
+} s_mvbl;
+
+static void mvbl_note(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 first, int indexed)
+{
+    static int lg = -1;
+    PS3_KNOB(lg, ps3_env_int("RSX_MV_BLEND_LOG", 0));
+    if (lg <= 0) return;
+    const u32 key = mv_mesh_key2(dr, st, prim, indexed, dr->blend != 0);
+    if (!key) return;
+    MvblDraw m;
+    m.key = key; m.first = first; m.vs = (u32)dr->vs_idx; m.fp = dr->fp_addr; m.bk = dr->blend_key; m.dz = dr->depth;
+    m.t[0] = st->vertex_constants[8][3]; m.t[1] = st->vertex_constants[9][3]; m.t[2] = st->vertex_constants[10][3];
+    s_mvbl.cand++;
+    const u32 c = s_mvbl.cur;
+    if (s_mvbl.n[c] < MVBL_MAX) s_mvbl.d[c][s_mvbl.n[c]++] = m;
+    const float* sp = mv_last_step();
+    const float w[3] = { m.t[0] + sp[0], m.t[1] + sp[1], m.t[2] + sp[2] };
+    const MvblDraw* best = NULL; float bd = 3.0e38f;
+    for (u32 i = 0; i < s_mvbl.n[c ^ 1u]; i++) {
+        const MvblDraw* p = &s_mvbl.d[c ^ 1u][i];
+        if (p->key != key || p->first != first) continue;
+        const float dx = p->t[0] - w[0], dy = p->t[1] - w[1], dz = p->t[2] - w[2];
+        const float d = dx * dx + dy * dy + dz * dz;
+        if (d < bd) { bd = d; best = p; }
+    }
+    if (!best) return;
+    s_mvbl.hit++;
+    const float res = sqrtf(bd);
+    if (res < 0.02f || res >= MV_JUMP) return;
+    s_mvbl.mov++;
+    const float dist = sqrtf(m.t[0] * m.t[0] + m.t[1] * m.t[1] + m.t[2] * m.t[2]);
+    u32 i = 0;
+    while (i < s_mvbl.ng && !(s_mvbl.g[i].vs == m.vs && s_mvbl.g[i].fp == m.fp && s_mvbl.g[i].bk == m.bk && s_mvbl.g[i].dz == m.dz)) i++;
+    if (i == s_mvbl.ng) {
+        if (i == 64) return;
+        s_mvbl.ng++;
+        s_mvbl.g[i].vs = m.vs; s_mvbl.g[i].fp = m.fp; s_mvbl.g[i].bk = m.bk; s_mvbl.g[i].dz = m.dz;
+        s_mvbl.g[i].n = 0; s_mvbl.g[i].res = s_mvbl.g[i].dist = 0.0;
+    }
+    s_mvbl.g[i].n++; s_mvbl.g[i].res += res; s_mvbl.g[i].dist += dist;
+}
+
+/* A scene ended (mv_batch_end): the blended draws of it become the last scene's. */
+static void mvbl_scene(void)
+{
+    static int lg = -1;
+    PS3_KNOB(lg, ps3_env_int("RSX_MV_BLEND_LOG", 0));
+    if (lg <= 0) return;
+    s_mvbl.scenes++;
+    s_mvbl.cur ^= 1u;
+    s_mvbl.n[s_mvbl.cur] = 0;
+    if (s_mvbl.scenes < (u32)lg) return;
+    const double n = (double)s_mvbl.scenes;
+    fprintf(stderr, "[MVB] %u scenes: %.1f blended or opaque candidate draws a scene, %.1f matched, %.1f of them moved on their own%c",
+            s_mvbl.scenes, s_mvbl.cand / n, s_mvbl.hit / n, s_mvbl.mov / n, 10);
+    for (u32 i = 0; i < s_mvbl.ng; i++)
+        fprintf(stderr, "[MVB]   vs %d fp 0x%X blend 0x%X depth %u: %.2f a scene, moved %.3f m, %.1f m from the camera%c",
+                (int)s_mvbl.g[i].vs, s_mvbl.g[i].fp, s_mvbl.g[i].bk, s_mvbl.g[i].dz, s_mvbl.g[i].n / n,
+                s_mvbl.g[i].res / s_mvbl.g[i].n, s_mvbl.g[i].dist / s_mvbl.g[i].n, 10);
+    s_mvbl.scenes = s_mvbl.cand = s_mvbl.hit = s_mvbl.mov = 0;
+    s_mvbl.ng = 0;
 }
 
 static inline int mv_less(u32 ka, u32 fa, u32 kb, u32 fb) { return ka < kb || (ka == kb && fa < fb); }
@@ -150,6 +231,7 @@ static void mv_note(D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 firs
     dr->mv = 0; dr->mv_prev = MV_NONE; dr->mv_key = 0; dr->mv_first = first; dr->mv_res = 0.0f;
     if (!st || !mv_on()) return;
     const double t0 = perf_now();
+    mvbl_note(dr, st, prim, first, indexed);
     dr->mv_key = mv_mesh_key(dr, st, prim, indexed);
     if (dr->mv_key) {
         s_mv_st.cand++;
@@ -508,6 +590,7 @@ static void mv_batch_end(void)
     if (b->n >= MV_SCENE_MIN) {
         s_mv_cm.sn = me;
         mv_cm_scene();
+        mvbl_scene();
         qsort(b->d, b->n, sizeof *b->d, mv_cmp);
         s_mv_cur ^= 1u;
         s_mv_cm.have[s_mv_cur] = 0;
