@@ -129,7 +129,7 @@ static struct {
     int         locked;              /* fg_present_begin holds it, until fg_present_end */
     int         said_aa, said_hdr, said_hl, said_cfg, said_prep;
     u32         presents, made, sk_fsr, sk_hl, sk_hdr, sk_off;   /* sk_hl: made from the whole picture */
-    volatile uint64_t made_total;    /* every made frame since the start (rsx_fg_generated_count) */
+    volatile uint64_t made_total;    /* every made frame since the start (rsxc_fg_generated_count) */
     u32         st_present, st_sync;   /* DXGI's counts at the last line */
     int         st_valid;
     u32         lines;
@@ -139,7 +139,7 @@ static struct {
  * counter adds the change in this to its rendered frames for the presented
  * rate (about 2x with RSX_FG=1). 0 without RSX_FG. Any thread; Windows only
  * (the port declares it under _WIN32). */
-uint64_t rsx_fg_generated_count(void) { return s_fg.made_total; }
+uint64_t rsxc_fg_generated_count(void) { return s_fg.made_total; }
 
 static void fg_lock(void)   { AcquireSRWLockExclusive(&s_fg.lock); }
 static void fg_unlock(void) { ReleaseSRWLockExclusive(&s_fg.lock); }
