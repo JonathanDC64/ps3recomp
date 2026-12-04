@@ -1,0 +1,376 @@
+/*
+ * ps3recomp rsxcore - DLAA (RSX_AA=5): NVIDIA's DLSS as native AA.
+ *
+ * The same job as FSR (rsxc_ffx.inc) and TAA (rsxc_taa.inc): the scene is drawn
+ * a fraction of a pixel off each frame (RSX_AA=5 turns RSX_JITTER on with 8
+ * phases, and RSX_MV, as RSX_AA=3 and 4 do), and DLSS gathers those samples
+ * into a picture with smooth edges and no shimmer, at the output size (DLAA:
+ * its render size is its output size). It runs at the same split (aa_pick's:
+ * after the title's post effects, before its HUD) on the scene target T, with
+ * FSR's inputs, and its passes are FSR's: ffx_run's lin pass (T in linear
+ * light, RGBA16F) and out pass, its two targets (s_ffx.tex: lin, and out as a
+ * storage image), TAA's pass 1 for the motion vectors (flag 4: no nearest-depth
+ * search, DLSS dilates them itself; previous UV minus current UV, so the scale
+ * to pixels is T's size) and the same reset rule. Three differences:
+ *  - DLSS reads its inputs in NON_PIXEL_SHADER_RESOURCE (a compute read) and
+ *    writes out in UNORDERED_ACCESS: the barriers are ours, around the call;
+ *  - its depth is T's depth buffer as it is (R24G8 or R32G8X24, typeless, as
+ *    ffx_run gives it to FSR): NGX takes it (measured), so no copy pass is needed;
+ *  - NVIDIA's code is not here: the DLL "des_dlss_bridge" (dlss_bridge/, ours)
+ *    holds all of it, and this file knows only dlss_bridge/des_dlss_bridge.h.
+ *    The DLL is loaded when RSX_AA=5 first runs, from RSX_DLSS_DIR if that is
+ *    set, else the folder "dlss" beside the running executable, and
+ *    nvngx_dlss.dll (the model) sits beside it. A bridge of another version, no
+ *    files, a GPU or driver without DLSS (it needs an RTX card), Vulkan, Linux,
+ *    or a failing create or call: RSX_AA=5 runs TAA instead (mode 3), one line
+ *    saying why, once per reason. Files that were not there are looked for
+ *    again after the next setenv (ps3_env_gen), as FSR's are; a bridge that loaded
+ *    and was told no (version, NGX start) is not asked again. A feature that
+ *    cannot be made is not tried again until T's size or the HDR flag changes,
+ *    and a failed call stops DLSS until T's size changes. s_taa.by (5) says
+ *    that the history is DLSS's, so TAA and FSR do not follow it.
+ *
+ * The order the bridge needs (measured: the other way hangs the GPU,
+ * DXGI_ERROR_DEVICE_HUNG): the feature is made on the open command list, and
+ * is released only after every list that used it was submitted and the GPU has
+ * finished them (a feature made or run in this frame goes in a later one, the
+ * batch runs TAA meanwhile; a wait that times out keeps it).
+ *
+ * RSX_DLSS_DIR=<folder> (the bridge's and the model's place); RSX_DLSS_DATA=
+ * <folder> (NGX's log and cache; default the same folder); RSX_DLSS_JSIGN=-1
+ * (tests: both jitter offsets flipped, 2: x only, 3: y only); RSX_DLSS_LOG=1
+ * (every 600 runs, =n: every n: runs, resets, failures). On rf_vp_pass's thread.
+ */
+
+#if defined(_WIN32)
+
+#include "dlss_bridge/des_dlss_bridge.h"
+
+#define DLSS_DLL_BRIDGE L"des_dlss_bridge.dll"
+#define DLSS_ST_RUNS    600u
+
+typedef int         (*DlssApiFn)(void);
+typedef int         (*DlssInitFn)(void*, const wchar_t*, const wchar_t*);
+typedef int         (*DlssCreateFn)(void*, unsigned, unsigned, unsigned);
+typedef int         (*DlssEvalFn)(const DesDlssEval*);
+typedef void        (*DlssReleaseFn)(void);
+typedef void        (*DlssShutdownFn)(void*);
+typedef const char* (*DlssWhyFn)(void);
+
+static struct {
+    int           load;                /* 0 not tried, 1 ready (bridge loaded, NGX started), -1 no files (looked for
+                                        * again after a setenv), -2 the bridge or NGX said no (not again) */
+    unsigned      lgen;                /* ps3_env_gen when it was -1 */
+    HMODULE       mod;
+    wchar_t       dir[FFX_PATH_MAX], data[FFX_PATH_MAX];   /* NGX keeps pointers to them */
+    DlssApiFn     api;
+    DlssInitFn    init;
+    DlssCreateFn  create;
+    DlssEvalFn    eval;
+    DlssReleaseFn release;
+    DlssShutdownFn shutdown;
+    DlssWhyFn     why;
+    int           feat;                /* a feature is there, made for fw x fh and ffl */
+    u32           fw, fh, ffl;
+    int           used;                /* the feature was made or run on a command list ... */
+    gpu_fence     ufence;              /* ... and this was the last frame submitted then (that list is still open
+                                        * while it is the last frame's again) */
+    int           xfail;               /* a feature could not be made for xw, xh, xfl: not again */
+    u32           xw, xh, xfl;
+    int           dfail;               /* a call failed at dw x dh: TAA until the size changes */
+    u32           dw, dh;
+    int           lvalid;              /* the last DLSS run's size and format are known */
+    u32           lw, lh, lfmt;
+    int           t_valid;
+    LARGE_INTEGER t_last;
+    u32           runs, resets, fails, lines;
+} s_dl;
+
+/* The folder the bridge and the model are in, in s_dl.dir (and the data folder). */
+static void dlss_dirs(void)
+{
+    s_dl.dir[0] = 0;
+    const char* e = getenv("RSX_DLSS_DIR");
+    if (e && *e) {
+        if (MultiByteToWideChar(CP_UTF8, 0, e, -1, s_dl.dir, FFX_PATH_MAX) <= 0) s_dl.dir[0] = 0;
+    } else {
+        wchar_t exe[FFX_PATH_MAX];
+        const DWORD n = GetModuleFileNameW(NULL, exe, FFX_PATH_MAX);
+        wchar_t* sl = n > 0 && n < FFX_PATH_MAX ? wcsrchr(exe, L'\\') : NULL;
+        if (sl) {
+            *sl = 0;
+            _snwprintf(s_dl.dir, FFX_PATH_MAX, L"%ls\\dlss", exe);
+            s_dl.dir[FFX_PATH_MAX - 1] = 0;
+        }
+    }
+    for (size_t n = wcslen(s_dl.dir); n > 1 && (s_dl.dir[n - 1] == L'\\' || s_dl.dir[n - 1] == L'/'); n--) s_dl.dir[n - 1] = 0;
+    s_dl.data[0] = 0;
+    e = getenv("RSX_DLSS_DATA");
+    if (e && *e && MultiByteToWideChar(CP_UTF8, 0, e, -1, s_dl.data, FFX_PATH_MAX) <= 0) s_dl.data[0] = 0;
+    if (!s_dl.data[0]) {
+        _snwprintf(s_dl.data, FFX_PATH_MAX, L"%ls", s_dl.dir);
+        s_dl.data[FFX_PATH_MAX - 1] = 0;
+    }
+}
+
+/* The bridge, once, and NGX on the device: 1 when DLSS can run. */
+static int dlss_load(void* dev)
+{
+    if (s_dl.load == -1 && s_dl.lgen != ps3_env_gen) s_dl.load = 0;   /* a setenv since: look again */
+    if (s_dl.load) return s_dl.load > 0;
+    s_dl.load = -1;
+    s_dl.lgen = ps3_env_gen;
+    dlss_dirs();
+    char u[FFX_PATH_MAX * 3];
+    ffx_utf8(s_dl.dir, u, sizeof u);
+    if (!s_dl.mod) {
+        if (s_dl.dir[0]) {
+            wchar_t path[FFX_PATH_MAX];
+            _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", s_dl.dir, DLSS_DLL_BRIDGE);
+            path[FFX_PATH_MAX - 1] = 0;
+            s_dl.mod = LoadLibraryW(path);
+            if (!s_dl.mod && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_MOD_NOT_FOUND) {
+                printf("[DLAA] the DLSS bridge in %s cannot load: it needs the Microsoft Visual C++ 2015-2022 "
+                       "runtime (x64): TAA instead\n", u);
+                return 0;
+            }
+        }
+        if (s_dl.mod) {
+            s_dl.api     = (DlssApiFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_api");
+            s_dl.init    = (DlssInitFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_init");
+            s_dl.create  = (DlssCreateFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_create");
+            s_dl.eval    = (DlssEvalFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_eval");
+            s_dl.release = (DlssReleaseFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_release");
+            s_dl.shutdown = (DlssShutdownFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_shutdown");
+            s_dl.why     = (DlssWhyFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_why");
+        }
+        if (!s_dl.mod || !s_dl.api || !s_dl.init || !s_dl.create || !s_dl.eval || !s_dl.release || !s_dl.shutdown || !s_dl.why) {
+            if (s_dl.mod) { FreeLibrary(s_dl.mod); s_dl.mod = NULL; }
+            printf("[DLAA] no DLSS bridge (%ls) in %s: TAA instead\n", DLSS_DLL_BRIDGE, u);
+            return 0;
+        }
+        if (s_dl.api() != DES_DLSS_API) {
+            printf("[DLAA] the DLSS bridge in %s is version %d, not %d: TAA instead\n", u, s_dl.api(), DES_DLSS_API);
+            FreeLibrary(s_dl.mod);
+            s_dl.mod = NULL;
+            s_dl.load = -2;
+            return 0;
+        }
+    }
+    if (!s_dl.init(dev, s_dl.dir, s_dl.data)) {
+        printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
+        s_dl.load = -2;
+        return 0;
+    }
+    s_dl.load = 1;
+    printf("[DLAA] using NVIDIA DLSS (DLAA) through the bridge in %s\n", u);
+    return 1;
+}
+
+/* The feature for w x h and flags fl, made on the open list (again when they
+ * change). 1 when it is there. A feature goes only when no open list has used
+ * it and the GPU has finished with the lists that did; until then (0) the
+ * batch runs TAA. */
+static int dlss_feature(void* cmdl, u32 w, u32 h, u32 fl)
+{
+    if (s_dl.feat) {
+        if (s_dl.fw == w && s_dl.fh == h && s_dl.ffl == fl) return 1;
+        const gpu_fence last = rc_last_frame_fence();
+        if (s_dl.used && s_dl.ufence == last) return 0;   /* its list is still being recorded */
+        if (last && gpu_fence_wait(s_rc_dev, last, 2000)) {
+            printf("[DLAA] the GPU has not finished its work after 2 s: the DLSS feature stays\n");
+            return 0;
+        }
+        s_dl.release();
+        s_dl.feat = 0;
+        s_dl.used = 0;
+        s_dl.lvalid = 0;
+    }
+    if (s_dl.xfail && s_dl.xw == w && s_dl.xh == h && s_dl.xfl == fl) return 0;
+    s_dl.xfail = 1;   /* until it is made */
+    s_dl.xw = w; s_dl.xh = h; s_dl.xfl = fl;
+    const int ok = s_dl.create(cmdl, w, h, fl);
+    /* NGX set its own descriptor heaps on the list: ours again at once, for whatever follows */
+    gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
+    if (!ok) {
+        static int said;
+        if (!said) {
+            said = 1;
+            printf("[DLAA] the DLSS feature could not be made at %ux%u: %s: TAA instead\n", w, h, s_dl.why());
+        }
+        return 0;
+    }
+    s_dl.feat = 1;
+    s_dl.fw = w; s_dl.fh = h; s_dl.ffl = fl;
+    s_dl.used = 1;
+    s_dl.ufence = rc_last_frame_fence();
+    s_dl.lvalid = 0;   /* no history yet */
+    s_dl.xfail = 0;
+    return 1;
+}
+
+static void dlss_count(int reset, int failed)
+{
+    s_dl.runs++;
+    if (reset) s_dl.resets++;
+    if (failed) s_dl.fails++;
+    static int lg = -1;
+    PS3_KNOB(lg, ps3_env_int("RSX_DLSS_LOG", 0));
+    if (s_dl.runs < (lg > 1 ? (u32)lg : DLSS_ST_RUNS)) return;
+    if (lg > 0 && s_dl.lines < 50) {
+        s_dl.lines++;
+        printf("[DLAA] %u runs: %u started again (a history of its own was not there, or a camera cut), %u failed%c",
+               s_dl.runs, s_dl.resets, s_dl.fails, 10);
+    }
+    s_dl.runs = s_dl.resets = s_dl.fails = 0;
+}
+
+/* DLAA on T (sc->t, aa_pick's target), at the split: the arguments are ffx_run's,
+ * and jit this batch's jitter in T's pixels (RfJob's jit: positive x right,
+ * positive y down). Leaves T in RENDER_TARGET, its depth and the velocity target
+ * as they were; the caller binds the batch's state again. 1 when it ran (0: the
+ * caller runs TAA). */
+static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok)
+{
+    (void)par;
+    if (!rc_be_dlss) return 0;
+    s_taa.hok = hok;
+    OffRT* r = &s_d3d.off_rt[sc->t];
+    const int fp16 = r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT;
+    if (!GPU_VALID(r->tex) || (r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && !fp16) || r->hw != sc->w || r->hh != sc->h ||
+        sc->z < 0 || !GPU_VALID(s_zeta[sc->z].tex) || s_zeta[sc->z].hw != r->hw || s_zeta[sc->z].hh != r->hh ||
+        !taa_ready() || !taa_targets(r->hw, r->hh))
+        return 0;
+    const u32 w = r->hw, h = r->hh;
+    if (s_dl.dfail && (s_dl.dw != w || s_dl.dh != h)) s_dl.dfail = 0;
+    if (s_dl.dfail) return 0;
+    static unsigned gen;
+    static int jsign = 1;
+    if (gen != ps3_env_gen) {
+        gen = ps3_env_gen;
+        jsign = ps3_env_int("RSX_DLSS_JSIGN", 1);
+    }
+    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
+    if (!dev || !cmdl || !dlss_load(dev) || !ffx_ready() || !ffx_targets(w, h)) return 0;
+    u32 fl = DES_DLSS_AUTO_EXPOSURE;
+    if (fp16) fl |= DES_DLSS_HDR;
+    if (!dlss_feature(cmdl, w, h, fl)) return 0;
+    if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
+    void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
+    void* const res_out = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[1].id);
+    void* const res_mot = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_taa.tex[0].id);
+    void* const res_dep = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_zeta[sc->z].tex.id);
+    if (!res_lin || !res_out || !res_mot || !res_dep) return 0;
+
+    gpu_cmd* const c = s_rc_cmd;
+    vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h;
+    const int reset = !(s_taa.hok && mv_far && s_taa.by == 5 && s_dl.lvalid && s_dl.lw == w && s_dl.lh == h &&
+                        s_dl.lfmt == r->dxgi);
+    const u32 at3 = smaa_srv(), at1 = aa_srv();   /* (s_rf_par's: this batch's half) */
+    const gpu_state zst = s_zeta[sc->z].st, vst = s_mvt.st;
+    zeta_transition(sc->z, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    if (vel) mvt_state(c, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    taa_state(c, 3, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    /* Every slot written, as ffx_run's. */
+    taa_motion_in(sc, vel, at3);
+    srv_write(at3 + 3, r->snap_tex, (gpu_format)r->dxgi, GPU_SWIZZLE_IDENTITY);
+    srv_write(at3 + 4, s_taa.tex[3], TAA_FMT, GPU_SWIZZLE_IDENTITY);
+    srv_write(at3 + 5, s_taa.tex[3], TAA_FMT, GPU_SWIZZLE_IDENTITY);
+    srv_write(at1, s_ffx.tex[1], TAA_FMT, GPU_SWIZZLE_IDENTITY);
+
+    /* 1. lin (FSR's pass) */
+    float k[32];
+    memset(k, 0, sizeof k);
+    k[16] = (float)w; k[17] = (float)h;
+    k[19] = fp16 ? 1.0f : 0.0f;
+    ffx_state(c, 0, GPU_STATE_RENDER_TARGET);
+    taa_draw(c, s_ffx.lin_rtv, w, h, s_taa.lay3, s_ffx.lin, at3 + 3, k);
+    /* 2. motion (no history to follow after a reset: no motion then) */
+    float km[32];
+    memset(km, 0, sizeof km);
+    taa_motion_pass(sc, r, !reset, vel, 4u, mv_m, at3, km);
+    zeta_transition(sc->z, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    /* 3. DLSS: its inputs are compute reads, its output a storage image. */
+    ffx_state(c, 0, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
+    taa_state(c, 0, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ffx_state(c, 1, GPU_STATE_UNORDERED_ACCESS);
+    static const float zero2[2] = {0.0f, 0.0f};
+    const float* const jo = jit ? jit : zero2;
+    LARGE_INTEGER now, fq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&fq);
+    float dt = 33.3f;
+    if (s_dl.t_valid && fq.QuadPart > 0) dt = (float)((double)(now.QuadPart - s_dl.t_last.QuadPart) * 1000.0 / (double)fq.QuadPart);
+    dt = dt < 1.0f ? 1.0f : dt > 100.0f ? 100.0f : dt;
+    s_dl.t_last = now;
+    s_dl.t_valid = 1;
+    DesDlssEval e;
+    memset(&e, 0, sizeof e);
+    e.size = sizeof e;
+    e.cmd = cmdl;
+    e.color = res_lin;
+    e.depth = res_dep;
+    e.motion = res_mot;
+    e.out = res_out;
+    e.w = w; e.h = h;
+    e.jit_x = jo[0] * (jsign == -1 || jsign == 2 ? -1.0f : 1.0f);
+    e.jit_y = jo[1] * (jsign == -1 || jsign == 3 ? -1.0f : 1.0f);
+    e.mv_x = (float)w; e.mv_y = (float)h;
+    e.frame_ms = dt;
+    e.reset = reset;
+    const int ok = s_dl.eval(&e);
+    s_dl.used = 1;
+    s_dl.ufence = rc_last_frame_fence();
+    dlss_count(reset, !ok);
+    /* DLSS set its own descriptor heaps and pipeline state. */
+    gpu_cmd_set_table_pools(c, s_rc_srv_pool, s_rc_samp_pool);
+    ffx_state(c, 1, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    zeta_transition(sc->z, zst);
+    if (!ok) {
+        static int said;
+        if (!said) {
+            said = 1;
+            printf("[DLAA] the DLSS call failed at %ux%u: %s: TAA instead\n", w, h, s_dl.why());
+        }
+        s_dl.dfail = 1;
+        s_dl.dw = w; s_dl.dh = h;
+        if (vel) mvt_state(c, vst);
+        s_dl.lvalid = 0;
+        return 0;
+    }
+    /* 4. out, into T (RGB only; FSR's pass) */
+    off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
+    taa_draw(c, r->rtv, w, h, s_taa.lay1, s_ffx.out[fp16], at1, k);
+    if (vel) mvt_state(c, vst);
+    s_taa.hok = 1;
+    s_taa.by = 5;
+    s_dl.lvalid = 1;
+    s_dl.lw = w; s_dl.lh = h; s_dl.lfmt = r->dxgi;
+    return 1;
+}
+
+/* The renderer's teardown (rc_backend_shutdown), after the GPU wait and before
+ * the device goes: the feature and NGX end, and a restart starts them again. */
+static void dlss_shutdown(void)
+{
+    if (s_dl.load == 1 && s_dl.mod) {
+        s_dl.release();
+        s_dl.shutdown(gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0));
+    }
+    s_dl.feat = s_dl.used = s_dl.xfail = s_dl.dfail = s_dl.lvalid = s_dl.t_valid = 0;
+    if (s_dl.load == 1) s_dl.load = 0;
+}
+
+#else  /* !_WIN32 */
+
+static void dlss_shutdown(void) {}
+
+static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok)
+{
+    (void)sc; (void)par; (void)jit; (void)mv_m; (void)mv_far; (void)vel; (void)hok;
+    return rc_be_dlss && 0;   /* (NVIDIA's DLSS through D3D12: Windows only) */
+}
+
+#endif

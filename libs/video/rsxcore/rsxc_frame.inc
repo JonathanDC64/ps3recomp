@@ -177,7 +177,7 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
-            /* RSX_AA=3, TAA (rsxc_taa.inc), and 4, FSR (rsxc_ffx.inc): the scene
+            /* RSX_AA=3, TAA (rsxc_taa.inc), 4, FSR (rsxc_ffx.inc), and 5, DLAA (rsxc_dlss.inc): the scene
              * and its camera, on aa_pick's target. A presented scene it does not
              * run on starts its history again. */
             SceneCam taa_sc;
@@ -250,6 +250,7 @@ static void rf_vp_pass(RfJob* const j)
                 }
                 if (aa_t >= 0 && d >= aa_before) {
                     if ((taa && ((aa_mode() == 4 && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
+                                 (aa_mode() == 5 && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok)) ||
                                  taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
                 }

@@ -196,6 +196,9 @@ static const int rc_be_cache_files = 0;
 /* No FidelityFX upscaler here: RSX_AA=4 runs TAA (rsxc_ffx.inc). */
 static const int rc_be_ffx = 0;
 
+/* No DLSS here: RSX_AA=5 runs TAA (rsxc_dlss.inc). */
+static const int rc_be_dlss = 0;
+
 /* Step VC2: the pipeline library is the device's VkPipelineCache
  * (rsxc_psolib.inc, the backend's gpu_pipeline_cache_load/_save), in
  * <cache>/gpu/vulkan/<vendor>_<device>_<driver>_<uuid>.vkpc: one file per

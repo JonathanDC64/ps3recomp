@@ -54,8 +54,8 @@
 #define TAA_FMT     GPU_FORMAT_R16G16B16A16_FLOAT
 #define TAA_ST_RUNS 600u
 
-/* RSX_AA=4 (FSR, rsxc_ffx.inc) needs the same jitter, velocity and cameras, and runs TAA where it cannot run. */
-static int taa_wants(void) { return (aa_mode() == 3 || aa_mode() == 4) && !knob_aa_at_present(); }
+/* RSX_AA=4 (FSR, rsxc_ffx.inc) and 5 (DLAA, rsxc_dlss.inc) need the same jitter, velocity and cameras, and run TAA where they cannot run. */
+static int taa_wants(void) { return aa_mode() >= 3 && !knob_aa_at_present(); }
 
 static struct {
     gpu_layout   lay3, lay1;
@@ -67,7 +67,7 @@ static struct {
     u32          w, h, made;
     int          hcur;                      /* tex[1 + hcur] holds the last run's history */
     int          hok;                       /* ... and the last presented scene ran TAA (or FSR) */
-    int          by;                        /* who made that history last: 3 TAA, 4 FSR (rsxc_ffx.inc; it keeps its own) */
+    int          by;                        /* who made that history last: 3 TAA, 4 FSR, 5 DLAA (rsxc_ffx.inc, rsxc_dlss.inc; they keep their own) */
     u32          fmt;                       /* T's format at the last run */
     u32          runs, follow, vel, nofar, nolast, skipped, lines;
 } s_taa;
