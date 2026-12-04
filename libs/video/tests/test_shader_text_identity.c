@@ -747,7 +747,7 @@ int main(int argc, char** argv)
             len = gen_fp(&r, uc, sizeof uc);
             u8* buf = (u8*)calloc(1, RSX_FP_MAX_BYTES);
             memcpy(buf, uc, len);
-            if (rsxc_fp_build_hlsl(buf, 0, 0, 0, B, CAP, 0x1234, 1) <= 0) len = 0;
+            if (rsxc_fp_build_hlsl(buf, 0, 0, 0, B, CAP, 0x1234, 1, 0) <= 0) len = 0;
             else {
                 snprintf(g_ctx, sizeof g_ctx, "fp_build_hlsl");
                 rsx_d3d12_shader_hlsl(1, uc, len, 0, 0, 0, 0, A, CAP);
