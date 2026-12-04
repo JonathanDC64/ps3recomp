@@ -20,6 +20,7 @@
 #if defined(PS3RECOMP_RSX_HAL) && defined(_WIN32)
 
 #include <d3d12.h>
+#include <dxgi1_5.h>
 #include "gpu.h"
 
 #ifdef __cplusplus
@@ -109,6 +110,20 @@ D3D12_CPU_DESCRIPTOR_HANDLE gpu_d3d12_view_cpu(gpu_device* d, gpu_view v);
  * code's BeginQuery, EndQuery and ResolveQueryData. Freed with the pool, at
  * gpu_destroy: never Released by the caller. */
 ID3D12QueryHeap* gpu_d3d12_query_pool_heap(gpu_device* d, gpu_query_pool pool);
+
+/* ---- RSX_FG (rsxc_fg.inc) ---- */
+
+/* Replaces the swap chain's IDXGISwapChain with one made by make (AMD's frame-generation swap chain):
+ * the buffers go, the old swap chain is released completely (DXGI allows one per window), then make is
+ * called with what a new one needs; on failure a plain swap chain is made again as before. 0 when replaced,
+ * 1 when make failed and a plain one stands again, -1 when the swap chain is gone (nothing can be shown). */
+typedef int (*gpu_d3d12_swap_make_fn)(void* user, HWND hwnd, DXGI_SWAP_CHAIN_DESC1* desc,
+                                      DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIFactory* factory,
+                                      ID3D12CommandQueue* queue, IDXGISwapChain4** out);
+int gpu_d3d12_swap_replace(gpu_device* d, gpu_swapchain sc, gpu_d3d12_swap_make_fn make, void* user);
+/* Before the proxy's context goes: the swap chain released (the last reference ends AMD's proxy), the slot kept
+ * empty; gpu_d3d12_swap_destroy then has nothing to release. */
+void gpu_d3d12_swap_release(gpu_device* d, gpu_swapchain sc);
 
 #ifdef __cplusplus
 }
