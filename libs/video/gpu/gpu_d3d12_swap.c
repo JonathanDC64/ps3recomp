@@ -142,6 +142,81 @@ void gpu_d3d12_swap_destroy(gpu_device* d, gpu_swapchain sc)
     ReleaseSRWLockExclusive(&dd->lock);
 }
 
+/* The bridge (gpu_d3d12_bridge.h): the swap chain replaced by the one make
+ * gives (RSX_FG: AMD's frame-generation swap chain). Only at the start, in a
+ * window (the exclusive state is not carried over). The buffer count, format
+ * and flags it was made with are kept. A plain swap chain from the same
+ * description is made again if make fails, so the game still runs. */
+int gpu_d3d12_swap_replace(gpu_device* d, gpu_swapchain sc, gpu_d3d12_swap_make_fn make, void* user)
+{
+    gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
+    gpu_d3d12_swap* const s = swap_of(dd, sc);
+    if (!s || !s->sc) return -1;
+    if (s->exclusive || !make) return 1;   /* (the plain swap chain still stands) */
+    HWND hwnd = NULL;
+    DXGI_SWAP_CHAIN_DESC1 d1;
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs;
+    memset(&d1, 0, sizeof d1);
+    memset(&fs, 0, sizeof fs);
+    if (FAILED(s->sc->lpVtbl->GetDesc1(s->sc, &d1)) || FAILED(s->sc->lpVtbl->GetHwnd(s->sc, &hwnd)) || !hwnd)
+        return 1;   /* (nothing released yet: the plain swap chain still stands) */
+    if (FAILED(s->sc->lpVtbl->GetFullscreenDesc(s->sc, &fs))) fs.Windowed = TRUE;
+    IDXGIFactory* factory = NULL;
+    if (FAILED(s->sc->lpVtbl->GetParent(s->sc, &IID_IDXGIFactory, (void**)&factory)) || !factory) {
+        factory = (IDXGIFactory*)dd->factory;
+        factory->lpVtbl->AddRef(factory);
+    }
+    images_drop(dd, s);
+    const ULONG left = s->sc->lpVtbl->Release(s->sc);   /* (DXGI allows one swap chain per window) */
+    s->sc = NULL;
+    if (left) printf("[D3D12] the swap chain had %lu references left when it was replaced\n", (unsigned long)left);
+
+    IDXGISwapChain3* sc3 = NULL;
+    IDXGISwapChain4* sc4 = NULL;
+    if (make(user, hwnd, &d1, &fs, factory, dd->queue, &sc4) == 0 && sc4) {
+        if (FAILED(sc4->lpVtbl->QueryInterface(sc4, &IID_IDXGISwapChain3, (void**)&sc3))) sc3 = NULL;
+        sc4->lpVtbl->Release(sc4);   /* (exactly one reference is held: sc3's) */
+    }
+    const int made = sc3 != NULL;
+    if (!made) {
+        IDXGISwapChain1* sc1 = NULL;
+        HRESULT hr = dd->factory->lpVtbl->CreateSwapChainForHwnd(
+            dd->factory, (IUnknown*)dd->queue, hwnd, &d1, NULL, NULL, &sc1);
+        if (SUCCEEDED(hr)) {
+            hr = sc1->lpVtbl->QueryInterface(sc1, &IID_IDXGISwapChain3, (void**)&sc3);
+            sc1->lpVtbl->Release(sc1);
+        }
+        if (FAILED(hr)) {
+            printf("[D3D12] ERROR: the swap chain could not be made again (0x%08lX)\n", (unsigned long)hr);
+            sc3 = NULL;
+        }
+    }
+    if (sc3) dd->factory->lpVtbl->MakeWindowAssociation(dd->factory, hwnd, DXGI_MWA_NO_ALT_ENTER);
+    factory->lpVtbl->Release(factory);
+    if (!sc3) return -1;
+    s->sc = sc3;
+    s->dxgi_flags = d1.Flags;
+    size_read(s);
+    if (images_get(dd, s) != 0) return -1;
+    return made ? 0 : 1;
+}
+
+/* The bridge: the swap chain released, the slot kept (gpu_d3d12_swap_destroy then
+ * has nothing left to release). */
+void gpu_d3d12_swap_release(gpu_device* d, gpu_swapchain sc)
+{
+    gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
+    gpu_d3d12_swap* const s = swap_of(dd, sc);
+    if (!s || !s->sc) return;
+    if (s->exclusive) {
+        s->sc->lpVtbl->SetFullscreenState(s->sc, FALSE, NULL);   /* (windowed to be released) */
+        s->exclusive = 0;
+    }
+    images_drop(dd, s);
+    s->sc->lpVtbl->Release(s->sc);
+    s->sc = NULL;
+}
+
 /* Today's swap_resize, its D3D12 half: ResizeBuffers with the buffer count
  * and flags the swap chain was made with, then the buffers again (new
  * handles; the old ones are stale), whether or not the resize took. */

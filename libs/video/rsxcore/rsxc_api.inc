@@ -161,6 +161,7 @@ static void rc_backend_shutdown(void)
  * rc_abort_init), once the GPU has nothing of ours left to run. */
 static void rc_release_device(void)
 {
+    fg_stop();   /* (RSX_FG: its contexts and AMD's swap chain first; nothing without it) */
     /* Release D3D12 resources */
     /* The write-back's buffer over guest memory (the GPU layer's, step C5b)
      * goes here, as today, while guest memory is there; the GPU is idle. */
