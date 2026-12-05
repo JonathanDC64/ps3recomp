@@ -9,9 +9,10 @@
  * an unsharp step against the blur of the picture's neighbours (half from the four
  * next to it, half from the four two pixels away: a picture a DLSS or FSR brings up
  * from below the window's size is soft over about two pixels, and one pixel's reach
- * does not see that), SHP_GAIN times the strength, kept inside the neighbours' range
- * widened by 30% of itself times the strength (a step may overshoot a little, not
- * ring), with these things that make it adaptive:
+ * does not see that), SHP_GAIN times the strength, kept inside the range of the
+ * pixel and its four neighbours (the output never passes their lowest or highest
+ * value: no halo, whatever the strength; a pixel at a local peak of fine texture
+ * is not pushed past it), with these things that make it adaptive:
  *  - contrast: hard edges get less of it than soft texture (a step that is
  *    already crisp has nothing to gain, and is where halos come from), and a
  *    difference of a level or two of the 8 bits (grain, rounding) gets none;
@@ -47,10 +48,9 @@
 
 #define SHP_NEAR_M 80.0f    /* strength starts to fall here (metres) ... */
 #define SHP_FAR_M  800.0f   /* ... and is gone here */
-#define SHP_GAIN   2.5f     /* the step is the strength times this times the pixel's difference from the blur of its neighbours */
+#define SHP_GAIN   4.0f     /* the step is the strength times this times the pixel's difference from the blur of its neighbours (the result is then kept in the cross's range) */
 #define SHP_REACH  0.5f     /* how much of that blur is from two pixels away rather than one */
 #define SHP_EDGE_LOSS 0.4f  /* what a hard edge loses of the strength */
-#define SHP_SLACK  "0.3"   /* the push may pass the neighbours' range by this share of it, times the strength (HLSL text) */
 
 /* shp_pct (RSX_SHARPEN's percent, -1 for "default") is in rsxc_up.inc: the engines read it. */
 
@@ -120,11 +120,12 @@ static const char rsx_shp_src[] =
     "    const float3 avg = lerp(avg4, avgw, p3.x);\n"
     /* (a difference of a level or two of the 8 bits is grain and rounding: left alone, so it is not boosted) */
     "    const float amc = amt * smoothstep(0.002, 0.008, abs(le - dot(avg, lw)));\n"
+    /* (nothing to push, or a light past the squeeze's 0.995 (about 199 on an FP16 target): the pixel as it is, not
+     * its round trip through the squeeze, which would cut such a light down to 199) */
+    "    if (amc <= 0.0 || (p0.w > 0.5 && max(max(e.r, e.g), e.b) > 0.995)) return float4(raw, 1.0);\n"
     "    const float3 lo = min(min(min(b, d), min(f, h)), e), hi = max(max(max(b, d), max(f, h)), e);\n"
-    /* The neighbours' range, widened by a little of itself (more where the contrast is soft): the push can't ring far
-     * past an edge, and a pixel at a local peak of fine texture can still be lifted. */
-    "    const float3 sl = (hi - lo) * (" SHP_SLACK " * amc);\n"
-    "    float3 s = clamp(e + p2.w * amc * (e - avg), lo - sl, hi + sl);\n"
+    /* The push is as strong as the strength says, up to the range of the cross (lo, hi) and not past it: no halo. */
+    "    float3 s = clamp(e + p2.w * amc * (e - avg), lo, hi);\n"
     "    s = p0.w > 0.5 ? min(s, 0.995) : saturate(s);\n"
     "    return float4(dec(s), 1.0);\n"
     "}\n"
