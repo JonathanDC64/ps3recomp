@@ -838,7 +838,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     }
     if (key.mv) {   /* RSX_MV: the motion-vector twin (rsxc_mv.inc); none if either half fails */
         const gpu_shader vm = mv_vs(vs_idx);
-        if (!GPU_VALID(vm) || !rsxc_fp_inject_mv(hlsl, sizeof hlsl)) {
+        if (!GPU_VALID(vm) || !rsxc_fp_inject_mv(hlsl, sizeof hlsl, (blend & 1) != 0)) {
             static int said;
             if (said < 4 && ++said)
                 printf("[D3D12] RSX_MV: fp 0x%X has no motion-vector form (%s)%c", fp_addr,
