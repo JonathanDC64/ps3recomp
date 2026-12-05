@@ -22,7 +22,7 @@
 enum {
     FG_WHY_NONE = 0,
     FG_WHY_PAST_DISPLAY,   /* 2x does not fit the display (the cap x 2 is past the refresh) */
-    FG_WHY_HDR,            /* HDR output is scRGB, which DLSS frame generation does not take */
+    FG_WHY_HDR,            /* HDR output the engine does not take (DLSS: scRGB when HDR10 was refused), or RSX_FG_HDR=0 */
     FG_WHY_NOT_FRONT,      /* the window is not the one in front (DLSS frame generation makes no frame then) */
     FG_WHY_NO_INPUTS,      /* menus, movies, loading: no depth and motion this frame (or no temporal upscaler) */
     FG_WHY_ENGINE,         /* the engine did not start, or cannot run here */

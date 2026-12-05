@@ -50,8 +50,13 @@
  * only follows a game frame that was prepared (the repaint of the overlay
  * and a frame whose scene did not run FSR are shown as they are).
  *
+ * HDR output (RSX_HDR, rsxc_hdr.inc): the swap chain is FP16 scRGB (HDR10 with RSX_HDR_PQ=1), and AMD's
+ * context and HUD-less target are made in its format; fg_cb tells AMD the back buffer's transfer function
+ * (scRGB or PQ) and the luminance its 1.0 stands for, the display's peak. The HUD-less picture goes through the
+ * same HDR blit as the frame (blit_draw), so both have one encoding. RSX_FG_HDR=0: off with HDR, as before.
+ *
  * Where it does not generate: no temporal AA (RSX_AA under 3: one line, once), HDR
- * output (the swap chain is FP16; one line, once: SDR only for now), the
+ * output with RSX_FG_HDR=0 (one line, once), the
  * context failing (one line, and not tried again until a size changes), the
  * frame generation DLL not there (the start goes on without it). A frame whose
  * batch had no split on an RGBA8 T (or an FP16 T) has no HUD-less picture: it
@@ -89,8 +94,11 @@
  * its rectangle (fg_tail, at the present, gives the rectangle alone when there
  * is no picture), and fg_present_begin sets the mode and
  * count when they change and the Present is made through the proxy. A
- * Present without inputs, with HDR on (the swap chain is scRGB, which it does
- * not: one line, once), or with RSX_FG off makes no frame. RSX_FG (live, below)
+ * Present without inputs, with HDR on and a swap chain that is not HDR10
+ * (DLSS frame generation takes no scRGB: while it runs, rsxc_hdr.inc makes
+ * the swap chain HDR10 instead, and the HUD-less picture is encoded so too;
+ * when the display refuses HDR10, or RSX_HDR_PQ=2 or RSX_FG_HDR=0: one line,
+ * once), or with RSX_FG off makes no frame. RSX_FG (live, below)
  * picks the engine: 1 FSR 3.1, 2 DLSS. RSX_FG_REFLEX=1 (default: low latency)
  * or 2 (with boost), live; Reflex is never off, DLSS frame generation needs it.
  * RSX_SL_LOG=1: Streamline's own
@@ -188,8 +196,10 @@ static struct {
     char        fv_name[64], sv_name[64];
     int         ver;                 /* the versions were asked for */
     u32         fw, fh, fmw, fmh, ffl;   /* the context's display size, largest render size and flags */
-    int         xfail;               /* a context could not be made for xw x xh, xmw x xmh, xfl: not again */
+    uint32_t    ffmt;                /* and the back buffer's format (fg_ffx_back_format: HDR output's) */
+    int         xfail;               /* a context could not be made for xw x xh, xmw x xmh, xfl, xfmt: not again */
     u32         xw, xh, xmw, xmh, xfl;
+    uint32_t    xfmt;
     uint64_t    fid;                 /* the frame number of the last Present, or of the prepare waiting */
     int         prepared;            /* a prepare was recorded for the next Present */
     int         skipped;             /* a frame went by with no prepare (no frames made then): the next one starts the history again */
@@ -202,6 +212,7 @@ static struct {
     u32         hl_w, hl_h;
     int         hl_fail;             /* the target could not be made at hl_fw x hl_fh */
     u32         hl_fw, hl_fh;
+    gpu_format  hl_fmt, hl_ffmt;     /* its format (the swap chain's: RGBA8, FP16 scRGB, HDR10), and the failed one's */
     gpu_table_pool pool;             /* the HUD-less pass's table: T' at 0, nothing at 1 */
     int         pool_fail;
     u32         pool_src;            /* the texture the table holds at 0 (T''s id) */
@@ -273,12 +284,56 @@ static void fg_shown_sample(void)
 static void fg_lock(void)   { AcquireSRWLockExclusive(&s_fg.lock); }
 static void fg_unlock(void) { ReleaseSRWLockExclusive(&s_fg.lock); }
 
+/* RSX_FG_HDR=0: frame generation off while HDR output is on, both engines (as before HDR10 and scRGB were told).
+ * Default 1. */
+static int fg_hdr_knob(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_FG_HDR", 1));
+    return v;
+}
+
+/* HDR output keeps the running engine from making frames: RSX_FG_HDR=0; DLSS while the swap chain is scRGB (DLSS
+ * frame generation takes HDR10 only: rsxc_hdr.inc, HDR10 instead of scRGB, which failed or RSX_HDR_PQ=2 keeps off).
+ * FSR 3.1 takes scRGB and HDR10 (fg_cb tells it which). */
+static int fg_hdr_blocks(void)
+{
+    if (!s_hdr.active) return 0;
+    if (!fg_hdr_knob()) return 1;
+    return s_fg.kind == FG_DLSS && !s_hdr.pq;
+}
+
+/* rsxc_hdr.inc's hdr_pq_want: HDR output wants HDR10, as DLSS frame generation runs (unless RSX_FG_HDR=0). */
+static int fg_hdr_pq_wanted(void)
+{
+    return s_fg.on && s_fg.kind == FG_DLSS && fg_hdr_knob();
+}
+
 /* AMD's calls into us: the made frame (the frame generation DLL asks for it
- * from inside Present). */
+ * from inside Present). With HDR output on, the back buffer's encoding is
+ * told here, not left to AMD's swap chain: it takes the transfer function from
+ * the colour space set (SetColorSpace1) but the luminance only from HDR10
+ * metadata, read in other units than DXGI's, and with none its scRGB decode
+ * divides by 0. scRGB: 1.0 = 80 nits to AMD, and the blit puts the display's
+ * peak at peak / unit (rsxc_hdr.inc); PQ: the peak in nits. */
 static ffxReturnCode_t fg_cb(ffxDispatchDescFrameGeneration* p, void* user)
 {
     (void)user;
+    if (s_hdr.active) {
+        p->backbufferTransferFunction = s_hdr.pq ? FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ
+                                                 : FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB;
+        p->minMaxLuminance[0] = 0.0f;
+        p->minMaxLuminance[1] = s_hdr.pq ? hdr_peak_nits() : hdr_peak_nits() * 80.0f / hdr_unit_nits();
+    }
     return s_ffx.dispatch(&s_fg.fctx, &p->header);
+}
+
+/* The FidelityFX surface format of the swap chain's buffers (and so of the HUD-less copy). */
+static uint32_t fg_ffx_back_format(void)
+{
+    return !s_hdr.active ? FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM
+         : s_hdr.pq      ? FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM
+                         : FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT;
 }
 
 /* The highest version of the effect created by `type` whose name starts with
@@ -542,7 +597,7 @@ static int fg_configure(int gen, int hl)
     cf.allowAsyncWorkloads = false;
     if (gen && hl) {
         void* const res = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_fg.hl.id);
-        cf.HUDLessColor = ffx_res(res, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM, s_fg.hl_w, s_fg.hl_h,
+        cf.HUDLessColor = ffx_res(res, fg_ffx_back_format(), s_fg.hl_w, s_fg.hl_h,
                                   FFX_API_RESOURCE_USAGE_READ_ONLY, FG_HL_STATE);
         cf.HUDLessColor.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
     }
@@ -570,13 +625,17 @@ static int fg_context(void* dev, const SceneCam* sc, u32 tw, u32 th, int* fresh)
     const u32 dw = s_d3d.win_w, dh = s_d3d.win_h;
     const u32 mw = tw, mh = th;
     const u32 fl = sc->zfar > 0.0f ? 0u : FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;   /* (not inverted) */
+    const uint32_t fmt = fg_ffx_back_format();   /* (HDR output switched: made again for its format) */
     if (s_fg.fctx) {
-        if (s_fg.fw == dw && s_fg.fh == dh && s_fg.fmw == mw && s_fg.fmh == mh && s_fg.ffl == fl) return 1;
+        if (s_fg.fw == dw && s_fg.fh == dh && s_fg.fmw == mw && s_fg.fmh == mh && s_fg.ffl == fl && s_fg.ffmt == fmt)
+            return 1;
         fg_ctx_drop();
     }
-    if (s_fg.xfail && s_fg.xw == dw && s_fg.xh == dh && s_fg.xmw == mw && s_fg.xmh == mh && s_fg.xfl == fl) return 0;
+    if (s_fg.xfail && s_fg.xw == dw && s_fg.xh == dh && s_fg.xmw == mw && s_fg.xmh == mh && s_fg.xfl == fl &&
+        s_fg.xfmt == fmt)
+        return 0;
     s_fg.xfail = 1;   /* until it is made */
-    s_fg.xw = dw; s_fg.xh = dh; s_fg.xmw = mw; s_fg.xmh = mh; s_fg.xfl = fl;
+    s_fg.xw = dw; s_fg.xh = dh; s_fg.xmw = mw; s_fg.xmh = mh; s_fg.xfl = fl; s_fg.xfmt = fmt;
     memset(&s_fg.cd, 0, sizeof s_fg.cd);
     memset(&s_fg.vd, 0, sizeof s_fg.vd);
     memset(&s_fg.hd, 0, sizeof s_fg.hd);
@@ -589,13 +648,13 @@ static int fg_context(void* dev, const SceneCam* sc, u32 tw, u32 th, int* fresh)
     s_fg.cd.displaySize.height = dh;
     s_fg.cd.maxRenderSize.width = mw;
     s_fg.cd.maxRenderSize.height = mh;
-    s_fg.cd.backBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    s_fg.cd.backBufferFormat = fmt;
     s_fg.vd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
     s_fg.vd.header.pNext = &s_fg.hd.header;
     s_fg.vd.version = FFX_FRAMEGENERATION_VERSION;
     s_fg.hd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
     s_fg.hd.header.pNext = &s_fg.bd.header;
-    s_fg.hd.hudlessBackBufferFormat = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+    s_fg.hd.hudlessBackBufferFormat = fmt;   /* (the HUD-less copy is encoded as the frame: fg_hl_make) */
     s_fg.bd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     s_fg.bd.device = (ID3D12Device*)dev;
     if (s_fg.fv) {
@@ -611,11 +670,11 @@ static int fg_context(void* dev, const SceneCam* sc, u32 tw, u32 th, int* fresh)
         return 0;
     }
     s_fg.fctx = ctx;
-    s_fg.fw = dw; s_fg.fh = dh; s_fg.fmw = mw; s_fg.fmh = mh; s_fg.ffl = fl;
+    s_fg.fw = dw; s_fg.fh = dh; s_fg.fmw = mw; s_fg.fmh = mh; s_fg.ffl = fl; s_fg.ffmt = fmt;
     s_fg.xfail = 0;
     *fresh = 1;
-    printf("[FG] frame generation context made: display %ux%u, render size up to %ux%u%s\n", dw, dh, mw, mh,
-           fl ? ", infinite far plane" : "");
+    printf("[FG] frame generation context made: display %ux%u, render size up to %ux%u%s%s\n", dw, dh, mw, mh,
+           fl ? ", infinite far plane" : "", !s_hdr.active ? "" : s_hdr.pq ? ", HDR10" : ", scRGB");
     static int lg = -1, said_mem;
     PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
     if (lg > 0 && !said_mem) {
@@ -655,7 +714,7 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
     s_fg.prepared = 0;
     s_fg.hl_ok = 0;
     s_fg.hl_want = 0;
-    if (s_hdr.active) return;   /* (counted at the present) */
+    if (fg_hdr_blocks()) return;   /* (counted at the present) */
     OffRT* const r = &s_d3d.off_rt[sc->t];
     const u32 w = r->hw, h = r->hh;
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
@@ -976,7 +1035,7 @@ static void fgm_why(int expected, int no_inputs)
         if (!fg_wanted()) why = FG_WHY_NONE;
         else if (fgm_menu_up()) why = FG_WHY_MENU;   /* (the menu opened while the game draws nothing: repaints only) */
         else if (why == FG_WHY_MENU) why = FG_WHY_NO_INPUTS;   /* (it closed, and the game has not drawn since) */
-    } else if (s_hdr.active) {
+    } else if (fg_hdr_blocks()) {
         why = FG_WHY_HDR;
     } else if (s_fgm.held < 2) {
         why = s_fgm.knob >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;   /* (a fixed amount under 2: the engine makes none) */
@@ -1126,7 +1185,7 @@ int rsxc_fg_counter_line(char* out, int n, int base_fps)
  * own UI is open frame generation is off (fgm_menu_up), and the repaint runs as it does with no frame generation. */
 static int fg_repaint_held(void)
 {
-    if (!s_fg.on || s_hdr.active || !fg_wanted()) return 0;
+    if (!s_fg.on || fg_hdr_blocks() || !fg_wanted()) return 0;
     if (fgm_menu_up()) return 0;   /* (a menu of ours: no frames are made now, the repaint shows it at the display's rate) */
     return s_fgm.held >= 2 && s_fgm.why == FG_WHY_NONE && s_fgm.front;
 }
@@ -1496,7 +1555,7 @@ static void sl_m4id(float* o)
  * in the frame leaves the first one's. */
 static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
 {
-    if (s_hdr.active || !s_sl.token || s_sl.given == s_sl.index) return;   /* (HDR: counted at the present) */
+    if (fg_hdr_blocks() || !s_sl.token || s_sl.given == s_sl.index) return;   /* (HDR: counted at the present) */
     OffRT* const r = &s_d3d.off_rt[sc->t];
     const u32 w = r->hw, h = r->hh;
     void* const res_mot = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_taa.tex[0].id);
@@ -1824,9 +1883,12 @@ static void sl_present_begin(int game_frame)
     }
     int gen = 0, keep = 0;
     if (s_sl.inputs) s_sl.noinp = 0;
-    if (s_hdr.active) {
+    if (fg_hdr_blocks()) {
         s_fg.sk_hdr++;
-        if (!s_fg.said_hdr++) printf("[FG] HDR output is scRGB; DLSS frame generation needs HDR10: off while HDR is on\n");
+        if (!s_fg.said_hdr++)
+            printf(fg_hdr_knob() ? "[FG] HDR output is scRGB (HDR10 was refused, or RSX_HDR_PQ=2); DLSS frame generation "
+                                   "needs HDR10: off while HDR is on\n"
+                                 : "[FG] RSX_FG_HDR=0: frame generation off while HDR is on\n");
     } else if (!game_frame || !wanted) {
         s_fg.sk_off++;   /* (a repaint of the overlay's, or the knob is off: off at once) */
     } else if (fgm_held() < 2) {
@@ -2011,19 +2073,22 @@ static int fg_hl_make(void)
         blit_srv_none(&none);
         gpu_table_write_tex(s_rc_dev, s_fg.pool, 1, &none);
     }
-    if (!GPU_VALID(s_fg.hl) || s_fg.hl_w != w || s_fg.hl_h != h) {
-        if (s_fg.hl_fail && s_fg.hl_fw == w && s_fg.hl_fh == h) return 0;
+    /* Encoded as the frame is (docs: H-3): the same blit (blit_draw) into the swap chain's format, so the HUD-less
+     * picture and the back buffer share one encoding with HDR output on too. */
+    const gpu_format fmt = hdr_swap_format(s_hdr.active, s_hdr.pq);
+    if (!GPU_VALID(s_fg.hl) || s_fg.hl_w != w || s_fg.hl_h != h || s_fg.hl_fmt != fmt) {
+        if (s_fg.hl_fail && s_fg.hl_fw == w && s_fg.hl_fh == h && s_fg.hl_ffmt == fmt) return 0;
         rc_grave_tex(&s_fg.hl);
         s_fg.hl_rtv.id = 0;
         s_fg.hl_fail = 1;
-        s_fg.hl_fw = w; s_fg.hl_fh = h;
+        s_fg.hl_fw = w; s_fg.hl_fh = h; s_fg.hl_ffmt = fmt;
         gpu_texture_desc td;
         memset(&td, 0, sizeof td);
         td.width = w; td.height = h; td.layers = 1; td.mips = 1;
-        td.format = GPU_FORMAT_R8G8B8A8_UNORM; td.samples = 1;
+        td.format = fmt; td.samples = 1;
         td.use = GPU_USE_RT | GPU_USE_SAMPLED;
         td.state = FG_HL_STATE;
-        td.clear_format = GPU_FORMAT_R8G8B8A8_UNORM;
+        td.clear_format = fmt;
         s_fg.hl = gpu_texture_create(s_rc_dev, &td);
         if (!GPU_VALID(s_fg.hl)) return 0;
         s_fg.hl_rtv = rc_target_view(s_fg.hl, GPU_VIEW_RTV, 0, 0);
@@ -2031,10 +2096,10 @@ static int fg_hl_make(void)
             rc_grave_tex(&s_fg.hl);
             return 0;
         }
-        s_fg.hl_w = w; s_fg.hl_h = h;
+        s_fg.hl_w = w; s_fg.hl_h = h; s_fg.hl_fmt = fmt;
         s_fg.hl_st = FG_HL_STATE;
         s_fg.hl_fail = 0;
-        printf("[FG] HUD-less target made: %ux%u\n", w, h);
+        printf("[FG] HUD-less target made: %ux%u%s\n", w, h, !s_hdr.active ? "" : s_hdr.pq ? ", HDR10" : ", scRGB");
     }
     return 1;
 }
@@ -2049,7 +2114,7 @@ static int fg_hl_make(void)
 static void fg_split(int slot)
 {
     const int dl = s_fg.kind == FG_DLSS;   /* (DLSS: sl_inputs gave the frame's inputs, and the picture goes to it as its HUD-less tag) */
-    if (!s_fg.on || !(dl ? s_sl.given == s_sl.index : s_fg.prepared) || !s_fg.hl_want || !s_rc_have_image || s_hdr.active) return;
+    if (!s_fg.on || !(dl ? s_sl.given == s_sl.index : s_fg.prepared) || !s_fg.hl_want || !s_rc_have_image || fg_hdr_blocks()) return;
     s_fg.hl_want = 0;
     OffRT* const r = &s_d3d.off_rt[slot];
     if (!r->ui_in || !GPU_VALID(r->tex) || r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM || r->hw != s_d3d.host_w ||
@@ -2088,7 +2153,7 @@ static void fg_split(int slot)
  * picture. */
 static void fg_tail(void)
 {
-    if (!s_fg.on || s_fg.kind != FG_DLSS || !s_sl.inputs || s_sl.hltag == s_sl.index || !s_rc_have_image || s_hdr.active) return;
+    if (!s_fg.on || s_fg.kind != FG_DLSS || !s_sl.inputs || s_sl.hltag == s_sl.index || !s_rc_have_image || fg_hdr_blocks()) return;
     sl_hudless_give(0);
 }
 
@@ -2119,7 +2184,7 @@ static void fg_present_begin(int game_frame)
             s_fg.sk_off++;
             if (s_fg.pend_gen) fg_configure(0, 0);
         } else if (s_fg.pend_gen) {
-            if (s_hdr.active) {
+            if (fg_hdr_blocks()) {
                 s_fg.sk_hdr++;
             } else if (fgm_held() < 2) {   /* (Auto: 2x does not fit the display) */
                 s_fg.sk_mult++;
@@ -2140,9 +2205,9 @@ static void fg_present_begin(int game_frame)
         }
     } else {   /* no prepare for this Present, or a repaint's: its own frame number, generation off */
         s_fg.fid++;
-        if (s_hdr.active) {
+        if (fg_hdr_blocks()) {
             s_fg.sk_hdr++;
-            if (!s_fg.said_hdr++) printf("[FG] HDR output: frame generation off (SDR only for now)\n");
+            if (!s_fg.said_hdr++) printf("[FG] RSX_FG_HDR=0: frame generation off while HDR is on\n");
         } else if (!game_frame || !wanted) {
             s_fg.sk_off++;
         } else if (fgm_held() < 2) {
@@ -2392,11 +2457,21 @@ static void fg_switch(void)
     }
     if (knob == 0) s_fg_asked = 0;
     if (ok || knob == 0) s_fgsw.failed = -1;
-    if (!swap_color_space(s_hdr.active) && s_hdr.active) {   /* the new swap chain refuses scRGB: RGBA8, as swap_resize has it */
+    /* The new swap chain has the old one's format: its colour space set again. Refused: HDR10 falls back to scRGB,
+     * scRGB to RGBA8, as swap_resize has it (and swap_resize then picks HDR10 or scRGB for the new engine). */
+    int cs_ok = swap_color_space(s_hdr.active, s_hdr.pq);
+    if (!cs_ok && s_hdr.active && s_hdr.pq) {
+        printf("[D3D12] HDR: the new swap chain's HDR10 colour space was refused; scRGB instead\n");
+        s_hdr.pq_failed = 1;
+        s_hdr.pq = 0;
+        gpu_swap_resize(s_rc_dev, s_rc_swap, s_d3d.win_w, s_d3d.win_h, hdr_swap_format(1, 0));
+        cs_ok = swap_color_space(1, 0);
+    }
+    if (!cs_ok && s_hdr.active) {
         printf("[D3D12] HDR: the new swap chain's scRGB colour space was refused; staying SDR\n");
         s_hdr.failed = 1;
         gpu_swap_resize(s_rc_dev, s_rc_swap, s_d3d.win_w, s_d3d.win_h, GPU_FORMAT_R8G8B8A8_UNORM);
-        swap_color_space(0);
+        swap_color_space(0, 0);
         s_hdr.active = 0;
     }
     fg_switch_retake();
@@ -2448,6 +2523,7 @@ static int fg_ran_taa(int ran, const SceneCam* sc, const float* jit, const float
     return ran;
 }
 static void fg_split(int slot) { (void)slot; }
+static int fg_hdr_pq_wanted(void) { return 0; }
 static void mvs_note(u32 w, u32 h, int reset, int vel) { (void)w; (void)h; (void)reset; (void)vel; }
 static int mvs_novel(void) { return 0; }
 static void fg_tail(void) {}
