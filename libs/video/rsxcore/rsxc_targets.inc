@@ -713,12 +713,17 @@ static int addr_has_border(u32 a)
  * at 1x, with the clamp's margin as at 1x.
  * Depth comparison and units without mipmaps are left as they are. The scale
  * rides in the filter word's bits 8-14 (0: no bias), so 100% and above make
- * the same keys and samplers as before. RSX_SCALE_LOD=0 (live) turns it off. */
+ * the same keys and samplers as before. RSX_SCALE_LOD=0 (live) turns it off.
+ * While RSX_UPSCALE is on (rsxc_up.inc) the scale is render over UI, for the
+ * scene's draws too, and the HUD's after the split has none. */
+static u32 up_lod_pct(const D3D12DrawRecord* dr);   /* (rsxc_up.inc) */
 static u32 dr_lod_pct(const D3D12DrawRecord* dr)
 {
     static int en = -1;
     PS3_KNOB(en, ps3_env_int("RSX_SCALE_LOD", 1));
-    if (!en || !dr || rsx_scale_pct() >= 100) return 0;
+    if (!en || !dr) return 0;
+    if (up_on()) return up_lod_pct(dr);   /* RSX_UPSCALE: render over UI (rsxc_up.inc) */
+    if (rsx_scale_pct() >= 100) return 0;
     return dr_uvclamp(dr);
 }
 static u32 samp_key_lod(u32 f, u32 pct)
