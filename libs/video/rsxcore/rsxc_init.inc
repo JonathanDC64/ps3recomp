@@ -296,12 +296,16 @@ static int init_d3d12(u32 width, u32 height)
             pd.region[3].first = POST_SRV_AO; pd.region[3].tables = 6; pd.region[3].size = 4;   /* RSX_AO's (rsxc_ao.inc) */
             {
                 const char* mbfp = getenv("RSX_MBLUR_FP");
-                if (mbfp && *mbfp) {   /* RSX_MBLUR's eight tables (rsxc_mblur.inc) */
-                    pd.count = SRV_HEAP_SIZE + MB_SRV_SLOTS;
-                    pd.region[pd.nregions].first = POST_SRV_MB; pd.region[pd.nregions].tables = 8;
+                const char* shp = getenv("RSX_SHARPEN");
+                const int mb_on = mbfp && *mbfp;
+                const int shp_on = (shp && *shp && strcmp(shp, "default")) || ps3_env_int("RSX_SHARPEN_SLOTS", 0);
+                if (mb_on || shp_on) {   /* RSX_MBLUR's eight tables (rsxc_mblur.inc), and RSX_SHARPEN's two (rsxc_sharp.inc) after them */
+                    pd.count = SRV_HEAP_SIZE + MB_SRV_SLOTS + (shp_on ? SHP_SRV_SLOTS : 0);
+                    pd.region[pd.nregions].first = POST_SRV_MB; pd.region[pd.nregions].tables = 8 + (shp_on ? 2 : 0);
                     pd.region[pd.nregions].size = 4;
                     pd.nregions++;
-                    s_mb_slots = 1;
+                    s_mb_slots = mb_on;
+                    s_shp_slots = shp_on;
                 }
             }
             if (ps3_env_int("RSX_MV_VIEW", 0) && pd.nregions >= GPU_MAX_TABLE_REGIONS)
