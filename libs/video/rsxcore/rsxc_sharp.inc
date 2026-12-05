@@ -120,6 +120,9 @@ static const char rsx_shp_src[] =
     "    const float3 avg = lerp(avg4, avgw, p3.x);\n"
     /* (a difference of a level or two of the 8 bits is grain and rounding: left alone, so it is not boosted) */
     "    const float amc = amt * smoothstep(0.002, 0.008, abs(le - dot(avg, lw)));\n"
+    /* (nothing to push, or a light past the squeeze's 0.995 (about 199 on an FP16 target): the pixel as it is, not
+     * its round trip through the squeeze, which would cut such a light down to 199) */
+    "    if (amc <= 0.0 || (p0.w > 0.5 && max(max(e.r, e.g), e.b) > 0.995)) return float4(raw, 1.0);\n"
     "    const float3 lo = min(min(min(b, d), min(f, h)), e), hi = max(max(max(b, d), max(f, h)), e);\n"
     /* The neighbours' range, widened by a little of itself (more where the contrast is soft): the push can't ring far
      * past an edge, and a pixel at a local peak of fine texture can still be lifted. */
