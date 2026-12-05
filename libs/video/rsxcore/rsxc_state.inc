@@ -255,6 +255,13 @@ static u32 s_draw_srv_sets = 2;
 #define POST_SRV_MB   SRV_HEAP_SIZE
 #define MB_SRV_SLOTS  32
 static int s_mb_slots;
+/* RSX_SHARPEN's tables (rsxc_sharp.inc), two 4-wide ones, a half each, after RSX_MBLUR's and in the same table
+ * region. Like them, the pool grows by them only when RSX_SHARPEN is set at the start or RSX_SHARPEN_SLOTS=1
+ * (s_shp_slots; the port's run defaults set it, so the setting is live there), so without either the pool is made as
+ * before. */
+#define SHP_SRV_SLOTS 8
+#define POST_SRV_SHP  (POST_SRV_MB + MB_SRV_SLOTS)
+static int s_shp_slots;
 /* RSX_MV_VIEW's velocity target, a slot per half, in the spare slots between
  * the offscreen targets' and the windows (21-31). Its table region is made
  * only when RSX_MV_VIEW is set at the start (s_mv_view_slots), so without it
