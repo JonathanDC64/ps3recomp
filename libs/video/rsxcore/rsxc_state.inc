@@ -1151,6 +1151,7 @@ static void swap_follow(gpu_texture img);   /* (step VW, rsxc_hdr.inc) */
 static int  fg_start(void);                 /* init_d3d12: -1 when the swap chain is lost */
 static void fg_present_begin(int game_frame);   /* swap_present: before a Present, and the lock it is under */
 static void fg_present_end(void);               /* ... and after it */
+static void fg_resizing(void);              /* swap_resize: before ResizeBuffers or SetFullscreenState */
 static void fg_resized(void);               /* swap_resize: the buffers have a new size */
 static void rc_acquire(void)
 {

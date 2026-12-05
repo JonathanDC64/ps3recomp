@@ -316,8 +316,9 @@ static void rf_vp_pass(RfJob* const j)
                 }
                 if (aa_t >= 0 && d >= aa_before) {
                     if ((taa && ((aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
-                                 (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
-                                 taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
+                                 (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
+                                 fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m,
+                                            ui_t == taa_sc.t))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
                 }
                 /* RSX_MBLUR: its passes in place of the title's blur (when they
@@ -1260,6 +1261,7 @@ static void rf_tail(RfJob* const j)
     if (j->present) {
         hold_frame(fi);
         blit_to_window(fi);
+        fg_tail();   /* (RSX_FG=2: the HUD-less rectangle alone, when no picture was given at a split) */
     }
 
     /* Close and execute */

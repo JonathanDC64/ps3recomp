@@ -682,20 +682,30 @@ static void check_device(const char* where)
     if (rr == S_OK) return;
     device_lost_say(where, rr);
 }
-static void device_lost_say(const char* where, HRESULT rr)
+/* The loss recorded (the port's report reads it): 1 when it is the first. */
+static int device_lost_mark(HRESULT rr)
 {
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
     InterlockedExchange64(&s_device_lost_qpc, q.QuadPart);
-    if (InterlockedCompareExchange(&s_device_lost, (LONG)rr, 0) != 0) return;
+    return InterlockedCompareExchange(&s_device_lost, (LONG)rr, 0) == 0;
+}
+static void device_lost_say(const char* where, HRESULT rr)
+{
+    if (!device_lost_mark(rr)) return;
     fprintf(stderr, "[D3D12] the graphics device was lost (seen at %s): %s, 0x%08lX. Nothing more can be"
             " drawn, so the picture stays as it is; the game needs a restart.%s%c", where,
             rc_be_lost_text((u32)rr), (unsigned long)rr, rc_be_lost_hint, 10);
     dred_report(where);
 }
 
+/* The swap chain could not be made again while RSX_FG switched engines (fg_switch): nothing is presented
+ * from then on (the device-lost line says so once). */
+static volatile LONG s_swap_gone;
+
 static void swap_present(int game_frame)
 {
+    if (s_swap_gone) return;
     static int vsync = -1;
     PS3_KNOB(vsync, ps3_env_int("RSX_VSYNC", 1));
     if (!vsync && !s_d3d.tearing) {
@@ -758,6 +768,7 @@ static void exclusive_step(void)
         if (held) return;
         if (s_excl_wait > 0) { s_excl_wait--; return; }
         if (window_hidden() || GetForegroundWindow() != s_d3d.hwnd) return;
+        fg_resizing();   /* (DLSS frame generation off before SetFullscreenState) */
         wait_for_gpu();
         if (gpu_swap_exclusive(s_rc_dev, s_rc_swap, 1)) {
             s_excl_held = 1;
@@ -771,7 +782,10 @@ static void exclusive_step(void)
         return;
     }
     /* Leaving: the display first, then the window (fullscreen_set clears s_excl_then when it gets there). */
-    if (held) wait_for_gpu();
+    if (held) {
+        fg_resizing();
+        wait_for_gpu();
+    }
     gpu_swap_exclusive(s_rc_dev, s_rc_swap, 0);
     if (held) {
         s_excl_held = 0;
@@ -788,8 +802,13 @@ static void exclusive_step(void)
 /* Between frames, on the render thread: the swap chain follows the window's
  * client size (s_win_req). The GPU is idled first and the overlay drops its
  * views of the old buffers, or ResizeBuffers fails on the references. */
+static void fg_switch(void);   /* (rsxc_fg.inc: RSX_FG, live, changed the engine: the swap chain is made again) */
+
 static void swap_resize(void)
 {
+    if (s_swap_gone) return;
+    fg_switch();
+    if (s_swap_gone) return;
 #ifdef _WIN32
     exclusive_step();
     const int force = s_excl_force;   /* a change of fullscreen state needs ResizeBuffers at the same size too */
@@ -802,6 +821,7 @@ static void swap_resize(void)
     if (!w || !h) { w = s_d3d.win_w; h = s_d3d.win_h; }
     const int hdr = hdr_want();   /* and its format follows RSX_HDR (see HDR output) */
     if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active && !force) return;
+    fg_resizing();   /* (DLSS frame generation off before ResizeBuffers) */
     wait_for_gpu();
     if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
     /* The buffers are the swap chain's (borrowed): the resize drops them and

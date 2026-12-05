@@ -143,6 +143,8 @@ typedef struct gpu_d3d12_swap {
     gpu_format       format;
     uint32_t         dxgi_flags;   /* DXGI_SWAP_CHAIN_FLAG_* it was made with */
     int             exclusive;   /* in DXGI fullscreen (gpu_swap_exclusive) */
+    DXGI_SWAP_CHAIN_DESC1 plain; /* the plain swap chain's description at creation (gpu_d3d12_swap_replace builds the next one from it) */
+    int             plain_ok;
     gpu_texture      image[GPU_D3D12_MAX_IMAGES];
 } gpu_d3d12_swap;
 

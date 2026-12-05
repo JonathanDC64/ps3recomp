@@ -70,6 +70,7 @@ static struct {
     int          by;                        /* who made that history last: 3 TAA, 4 FSR, 5 DLAA (rsxc_ffx.inc, rsxc_dlss.inc; they keep their own) */
     u32          fmt;                       /* T's format at the last run */
     u32          runs, follow, vel, nofar, nolast, skipped, lines;
+    int          fg_follow, fg_vel;         /* the last taa_run's pass 1: the history followed, the twin velocity used (taa_fg_motion repeats it) */
 } s_taa;
 
 static const char rsx_taa_src[] =
@@ -486,5 +487,30 @@ static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, i
     s_taa.hok = 1;
     s_taa.by = 3;
     s_taa.fmt = r->dxgi;
+    s_taa.fg_follow = follow;
+    s_taa.fg_vel = vel;
     return 1;
 }
+
+#if defined(RC_FG_D3D12)
+/* RSX_FG=1 (FSR 3.1's frame generation) with TAA as the AA: right after taa_run, pass 1 again in FSR's form (flag 4: no 3 x 3
+ * search, 0 where there is no motion) into the motion target, which TAA's own resolve has finished with. The same
+ * vectors as FSR's and DLSS's runs give, for frame generation's prepare (fg_ran_taa, rsxc_fg.inc). The depth and the
+ * velocity target are left as they were; the caller binds the batch's state again, as after taa_run. */
+static void taa_fg_motion(const SceneCam* sc, const float* mv_m)
+{
+    OffRT* const r = &s_d3d.off_rt[sc->t];
+    gpu_cmd* const c = s_rc_cmd;
+    const int vel = s_taa.fg_vel;
+    const u32 at3 = smaa_srv();   /* (s_rf_par's: this batch's half) */
+    const gpu_state zst = s_zeta[sc->z].st, vst = s_mvt.st;
+    zeta_transition(sc->z, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    if (vel) mvt_state(c, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    taa_motion_in(sc, vel, at3);
+    float km[32];
+    memset(km, 0, sizeof km);
+    taa_motion_pass(sc, r, s_taa.fg_follow, vel, 4u, mv_m, at3, km);
+    zeta_transition(sc->z, zst);
+    if (vel) mvt_state(c, vst);
+}
+#endif
