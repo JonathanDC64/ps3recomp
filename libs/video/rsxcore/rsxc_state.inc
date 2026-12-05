@@ -1147,6 +1147,11 @@ static u32 s_rc_swap_n;   /* the swap chain's images (swap_buffers_get) */
  * draws into nothing then (an image not acquired is not the core's). */
 static int s_rc_have_image;
 static void swap_follow(gpu_texture img);   /* (step VW, rsxc_hdr.inc) */
+/* RSX_FG (rsxc_fg.inc): each does nothing without it. */
+static int  fg_start(void);                 /* init_d3d12: -1 when the swap chain is lost */
+static void fg_present_begin(int game_frame);   /* swap_present: before a Present, and the lock it is under */
+static void fg_present_end(void);               /* ... and after it */
+static void fg_resized(void);               /* swap_resize: the buffers have a new size */
 static void rc_acquire(void)
 {
     gpu_texture img;

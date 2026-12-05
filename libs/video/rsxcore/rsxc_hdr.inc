@@ -415,6 +415,84 @@ static void blit_srvs_write(void)
 
 static void off_rt_transition(int slot, gpu_state to);
 
+/* The rectangle the game's frame takes in the window: the largest one with
+ * the frame's aspect ratio (RSX_ASPECT's, when set), centred. (RSX_FG's
+ * generation rectangle is it too.) */
+static gpu_viewport blit_viewport(void)
+{
+    const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
+    const float gh = (float)s_d3d.height, ar = rsx_aspect();
+    const float gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;   /* RSX_ASPECT: stretched to that shape */
+    const float k = ww / gw < wh / gh ? ww / gw : wh / gh;
+    const float vw = floorf(gw * k + 0.5f), vh = floorf(gh * k + 0.5f);
+    const gpu_viewport vp = {floorf((ww - vw) * 0.5f), floorf((wh - vh) * 0.5f), vw, vh, 0.0f, 1.0f};
+    return vp;
+}
+
+/* The scale itself, into rtv (a window-sized target), from the table at
+ * `table` of `pool` (the frame at its first entry, T or nothing at the next:
+ * blit_to_window's, or RSX_FG's HUD-less pass's). On c, in a pass of its own. */
+static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table)
+{
+    gpu_pass pass;
+    memset(&pass, 0, sizeof pass);
+    pass.nrt = 1;
+    pass.rt[0] = rtv;
+    gpu_cmd_pass_begin(c, &pass);
+
+    const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
+    const gpu_viewport vp = blit_viewport();
+    const float vw = vp.width, vh = vp.height;
+    if (vw != ww || vh != wh) {
+        static const float black[4] = {0, 0, 0, 1};
+        gpu_cmd_clear_color(c, rtv, black, NULL);
+    }
+    const gpu_rect sc = {0, 0, (int32_t)s_d3d.win_w, (int32_t)s_d3d.win_h};
+    /* RSX_OUTFILTER=1: the area / bicubic pass instead of the bilinear tap.
+     * With HDR on (the swap chain is FP16), the HDR pipelines (hdr_blit_ready). */
+    const int hdr = s_hdr.active;
+    const int sharp = knob_outfilter() == 1 && vw >= 1.0f && vh >= 1.0f && (hdr || of_ready());
+    if (hdr) {
+        gpu_cmd_set_layout(c, s_hdr_blit.layout);
+        gpu_cmd_set_pipeline(c, s_hdr_blit.pso[sharp]);
+    } else {
+        gpu_cmd_set_layout(c, sharp ? s_of.layout : s_d3d.blit_layout);
+        gpu_cmd_set_pipeline(c, sharp ? s_of.pso : s_d3d.blit_pso);
+    }
+    int use_t = 0;
+    if (hdr) {   /* T's highlights at the table's second entry, for this frame only */
+        const int t = s_hdr.frame_t;
+        gpu_view_desc v;
+        blit_srv_none(&v);
+        if (t >= 0 && GPU_VALID(s_d3d.off_rt[t].tex) && s_d3d.off_rt[t].dxgi == GPU_FORMAT_R16G16B16A16_FLOAT) {
+            off_rt_transition(t, GPU_STATE_PIXEL_SHADER_RESOURCE);
+            memset(&v, 0, sizeof v);   /* the default view */
+            v.texture = s_d3d.off_rt[t].tex;
+            use_t = 1;
+        }
+        gpu_table_write_tex(s_rc_dev, pool, table + 1, &v);
+    }
+    const gpu_table_pool no_pool = {0};
+    gpu_cmd_set_table_pools(c, pool, no_pool);
+    gpu_cmd_bind_table(c, 0, gpu_table_ref(s_rc_dev, pool, table));   /* frame fi's table */
+    if (sharp) {   /* viewport origin, frame texels per window pixel, frame size */
+        const float of[8] = {vp.x, vp.y, (float)s_d3d.host_w / vw, (float)s_d3d.host_h / vh,
+                             (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 0.0f};
+        gpu_cmd_push_const(c, 1, 8, of, 0);
+    }
+    if (hdr) {   /* paper white in scRGB units, peak / paper white, the knee, the curve, T */
+        const float white = hdr_white_nits(), ratio = hdr_peak_nits() / white;
+        const float knee = ratio <= 1.25f ? 0.8f * ratio : (0.6f * ratio > 1.0f ? 0.6f * ratio : 1.0f);
+        const float hc[8] = {white / hdr_unit_nits(), ratio, knee, knob_hdr_gamma() ? 1.0f : 0.0f,
+                             (float)use_t, 0.0f, 0.0f, 0.0f};
+        gpu_cmd_push_const(c, 2, 8, hc, 0);
+    }
+    gpu_cmd_set_viewport(c, &vp);
+    gpu_cmd_set_scissor(c, &sc);
+    gpu_cmd_set_topology(c, GPU_TOPO_TRIANGLELIST);
+    gpu_cmd_draw(c, 3, 1, 0, 0);
+}
+
 /* Records the scale of the game's frame fi into the window's buffer fi: the
  * largest rectangle with the frame's aspect ratio (RSX_ASPECT's, when set),
  * centred, black around it. Both resources are in PRESENT before and after.
@@ -437,67 +515,7 @@ static void blit_to_window(u32 fi)
     b[1].after   = GPU_STATE_RENDER_TARGET;
     gpu_cmd_barrier_n(c, 2, b);
 
-    const gpu_view rtv = s_rc_swap_rtv[s_rc_image];   /* its view (step C5a) */
-    gpu_pass pass;
-    memset(&pass, 0, sizeof pass);
-    pass.nrt = 1;
-    pass.rt[0] = rtv;
-    gpu_cmd_pass_begin(c, &pass);
-
-    const float ww = (float)s_d3d.win_w, wh = (float)s_d3d.win_h;
-    const float gh = (float)s_d3d.height, ar = rsx_aspect();
-    const float gw = ar > 0.0f ? gh * ar : (float)s_d3d.width;   /* RSX_ASPECT: stretched to that shape */
-    const float k = ww / gw < wh / gh ? ww / gw : wh / gh;
-    const float vw = floorf(gw * k + 0.5f), vh = floorf(gh * k + 0.5f);
-    const gpu_viewport vp = {floorf((ww - vw) * 0.5f), floorf((wh - vh) * 0.5f), vw, vh, 0.0f, 1.0f};
-    if (vw != ww || vh != wh) {
-        static const float black[4] = {0, 0, 0, 1};
-        gpu_cmd_clear_color(c, rtv, black, NULL);
-    }
-    const gpu_rect sc = {0, 0, (int32_t)s_d3d.win_w, (int32_t)s_d3d.win_h};
-    /* RSX_OUTFILTER=1: the area / bicubic pass instead of the bilinear tap.
-     * With HDR on (the swap chain is FP16), the HDR pipelines (hdr_blit_ready). */
-    const int hdr = s_hdr.active;
-    const int sharp = knob_outfilter() == 1 && vw >= 1.0f && vh >= 1.0f && (hdr || of_ready());
-    if (hdr) {
-        gpu_cmd_set_layout(c, s_hdr_blit.layout);
-        gpu_cmd_set_pipeline(c, s_hdr_blit.pso[sharp]);
-    } else {
-        gpu_cmd_set_layout(c, sharp ? s_of.layout : s_d3d.blit_layout);
-        gpu_cmd_set_pipeline(c, sharp ? s_of.pso : s_d3d.blit_pso);
-    }
-    int use_t = 0;
-    if (hdr) {   /* T's highlights at 2 fi + 1, for this frame only */
-        const int t = s_hdr.frame_t;
-        gpu_view_desc v;
-        blit_srv_none(&v);
-        if (t >= 0 && GPU_VALID(s_d3d.off_rt[t].tex) && s_d3d.off_rt[t].dxgi == GPU_FORMAT_R16G16B16A16_FLOAT) {
-            off_rt_transition(t, GPU_STATE_PIXEL_SHADER_RESOURCE);
-            memset(&v, 0, sizeof v);   /* the default view */
-            v.texture = s_d3d.off_rt[t].tex;
-            use_t = 1;
-        }
-        gpu_table_write_tex(s_rc_dev, s_rc_blit_pool, 2 * fi + 1, &v);
-    }
-    const gpu_table_pool no_pool = {0};
-    gpu_cmd_set_table_pools(c, s_rc_blit_pool, no_pool);
-    gpu_cmd_bind_table(c, 0, gpu_table_ref(s_rc_dev, s_rc_blit_pool, 2 * fi));   /* frame fi's table */
-    if (sharp) {   /* viewport origin, frame texels per window pixel, frame size */
-        const float of[8] = {vp.x, vp.y, (float)s_d3d.host_w / vw, (float)s_d3d.host_h / vh,
-                             (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 0.0f};
-        gpu_cmd_push_const(c, 1, 8, of, 0);
-    }
-    if (hdr) {   /* paper white in scRGB units, peak / paper white, the knee, the curve, T */
-        const float white = hdr_white_nits(), ratio = hdr_peak_nits() / white;
-        const float knee = ratio <= 1.25f ? 0.8f * ratio : (0.6f * ratio > 1.0f ? 0.6f * ratio : 1.0f);
-        const float hc[8] = {white / hdr_unit_nits(), ratio, knee, knob_hdr_gamma() ? 1.0f : 0.0f,
-                             (float)use_t, 0.0f, 0.0f, 0.0f};
-        gpu_cmd_push_const(c, 2, 8, hc, 0);
-    }
-    gpu_cmd_set_viewport(c, &vp);
-    gpu_cmd_set_scissor(c, &sc);
-    gpu_cmd_set_topology(c, GPU_TOPO_TRIANGLELIST);
-    gpu_cmd_draw(c, 3, 1, 0, 0);
+    blit_draw(c, s_rc_swap_rtv[s_rc_image], s_rc_blit_pool, 2 * fi);   /* its view (step C5a) */
 
     b[0].before = GPU_STATE_PIXEL_SHADER_RESOURCE;
     b[0].after  = GPU_STATE_PRESENT;
@@ -686,9 +704,11 @@ static void swap_present(int game_frame)
     }
     const int tear = !vsync && s_d3d.tearing;
     const UINT interval = tear ? 0 : vsync <= 1 || !game_frame ? 1 : vsync > 4 ? 4 : (UINT)vsync;
+    fg_present_begin(game_frame);   /* (RSX_FG: this present's frame generation set; nothing without it) */
     const double t0 = perf_now();
     const int pr = gpu_swap_present(s_rc_dev, s_rc_swap, interval, tear ? GPU_PRESENT_TEARING : 0);
     rc_wait_note(RC_WAIT_PRESENT, t0);
+    fg_present_end();
     if (pr == GPU_PRESENT_SURFACE_LOST) {   /* (step VC2: gpu.h's codes; never on D3D12) */
         if (!s_device_lost) device_lost_say("present", (HRESULT)rc_be_surface_lost);
     } else if (pr) {
@@ -807,6 +827,7 @@ static void swap_resize(void)
     if (SUCCEEDED(hr)) {
         s_d3d.win_w = w;
         s_d3d.win_h = h;
+        fg_resized();   /* (RSX_FG: its context and HUD-less target follow the new size) */
     } else {
         printf("[D3D12] ResizeBuffers %ux%u failed (0x%08lX); keeping %ux%u\n", w, h, (long)hr,
                s_d3d.win_w, s_d3d.win_h);

@@ -315,7 +315,7 @@ static void rf_vp_pass(RfJob* const j)
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if ((taa && ((aa_mode() == 4 && !up_skip && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
+                    if ((taa && ((aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
                                  (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
                                  taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
                     aa_t = -1;
@@ -362,6 +362,7 @@ static void rf_vp_pass(RfJob* const j)
                     }
                     if (split_ok || redo) {
                         if (s_up.pend) up_land(rc, ui_t);   /* RSX_UPSCALE: the upscaler's picture into T' */
+                        if (split_ok) fg_split(ui_t);   /* RSX_FG: T' (no HUD yet) as the HUD-less picture; nothing without it */
                         vp_pass_binds(rc, vpso, j);
                         vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
                         vf_lo = 0; vf_in = s_vf_cap;
