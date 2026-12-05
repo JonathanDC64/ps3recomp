@@ -225,6 +225,13 @@ static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 f
     return 1;
 }
 
+/* The feature's flags for a scene target in RGBA16F (fp16) or not: dlss_run's
+ * and dlss_prewarm's, which must agree or the first run remakes the feature. */
+static u32 dlss_flags(int fp16)
+{
+    return DES_DLSS_AUTO_EXPOSURE | (fp16 ? DES_DLSS_HDR : 0u);
+}
+
 /* RSX_DLSS_PREWARM (default 1; 0 off): NVIDIA's start (dlss_load) and the
  * feature are made in a presented batch with no 3D scene (a loading screen, a
  * menu, the title's one-op copy batch) while RSX_AA=5 has no feature yet, so
@@ -232,12 +239,13 @@ static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 f
  * or else the scene target's from the display buffer's size and the scale
  * the targets are made at (rsx_scale_wanted): a guess that turns out wrong costs
  * only the remake the first run would have done anyway. Each guess is tried
- * once. Live. */
-static void dlss_prewarm(void)
+ * once. Live. 1 when NGX made the feature on the open list (it sets its own
+ * heaps and state there: the caller binds the batch's again). */
+static int dlss_prewarm(void)
 {
     static int on = -1;
     PS3_KNOB(on, ps3_env_int("RSX_DLSS_PREWARM", 1));
-    if (!on || !rc_be_dlss || s_dl.feat || s_dl.load == -2 || !s_d3d.width || !s_d3d.height) return;
+    if (!on || !rc_be_dlss || s_dl.feat || s_dl.load == -2 || !s_d3d.width || !s_d3d.height) return 0;
     u32 w = s_dl.pw, h = s_dl.ph;
     int fp16 = s_dl.pfp16;
     if (!s_dl.pknown) {
@@ -248,20 +256,20 @@ static void dlss_prewarm(void)
     }
     const int up = up_on() && s_up_ui_w && s_up_ui_h;
     const u32 ow = up ? s_up_ui_w : w, oh = up ? s_up_ui_h : h, pct = up ? (u32)up_pct() : 100u;
-    const u32 fl = DES_DLSS_AUTO_EXPOSURE | (fp16 ? DES_DLSS_HDR : 0u);
+    const u32 fl = dlss_flags(fp16);
     if (s_dl.wtried && s_dl.ww == w && s_dl.wh == h && s_dl.wow == ow && s_dl.woh == oh && s_dl.wpct == pct &&
         s_dl.wfl == fl)
-        return;
+        return 0;
     s_dl.wtried = 1;
     s_dl.ww = w; s_dl.wh = h; s_dl.wow = ow; s_dl.woh = oh; s_dl.wpct = pct; s_dl.wfl = fl;
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
-    if (!dev || !cmdl) return;
+    if (!dev || !cmdl) return 0;
     LARGE_INTEGER t0, t1, t2, fq;
     QueryPerformanceFrequency(&fq);
     QueryPerformanceCounter(&t0);
     const int was = s_dl.load;
-    if (!dlss_load(dev)) return;
+    if (!dlss_load(dev)) return 0;
     QueryPerformanceCounter(&t1);
     const int ok = dlss_feature(cmdl, w, h, ow, oh, pct, fl);
     QueryPerformanceCounter(&t2);
@@ -272,6 +280,7 @@ static void dlss_prewarm(void)
                was == 1 ? "" : "DLSS's start ", was == 1 ? 0.0 : (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart,
                w, h, ow, oh, (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / (double)fq.QuadPart, ok ? "" : " (failed)", 10);
     }
+    return 1;
 }
 
 static void dlss_count(int reset, int failed)
@@ -322,8 +331,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
     if (!dev || !cmdl || !dlss_load(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh)) return 0;
-    u32 fl = DES_DLSS_AUTO_EXPOSURE;
-    if (fp16) fl |= DES_DLSS_HDR;
+    const u32 fl = dlss_flags(fp16);
     if (!dlss_feature(cmdl, w, h, uw, uh, up ? (u32)up_pct() : 100u, fl)) return 0;
     if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
     void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
@@ -465,7 +473,7 @@ static void dlss_shutdown(void)
 #else  /* !_WIN32 */
 
 static void dlss_shutdown(void) {}
-static void dlss_prewarm(void) {}
+static int dlss_prewarm(void) { return 0; }
 static int up_engine_ok(void) { return 0; }
 static int up_engine_tried(void) { return 1; }
 static void up_forget(void) {}

@@ -178,8 +178,9 @@ static void rf_vp_pass(RfJob* const j)
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
             /* RSX_AA=5: DLSS's start and its feature, made in a frame with no
-             * 3D scene so the first DLSS frame does not wait (rsxc_dlss.inc). */
-            if (j->present && aa_t < 0 && aa_mode() == 5 && taa_wants()) dlss_prewarm();
+             * 3D scene so the first DLSS frame does not wait (rsxc_dlss.inc);
+             * NGX's create leaves its own heaps and state on the list. */
+            if (j->present && aa_t < 0 && aa_mode() == 5 && taa_wants() && dlss_prewarm()) vp_pass_binds(rc, vpso, j);
             /* RSX_UI_RES (rsxc_ui.inc): where the scene ends and the HUD,
              * drawn at the display buffers' size, begins. ui_done: the slot
              * this batch moved to T' (the draws after it keep it there). The
