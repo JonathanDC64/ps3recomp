@@ -216,6 +216,8 @@ static struct {
     gpu_table_pool pool;             /* the HUD-less pass's table: T' at 0, nothing at 1 */
     int         pool_fail;
     u32         pool_src;            /* the texture the table holds at 0 (T''s id) */
+    u32         pool_t;              /* with HDR on, the T it holds at 1 (its id; pool_t_ok: written) */
+    int         pool_t_ok;
     int         hl_ok;               /* the HUD-less target was drawn for the next Present */
     LARGE_INTEGER t_last;
     int         t_valid;
@@ -2139,7 +2141,21 @@ static void fg_split(int slot)
     const gpu_state back = r->st;
     off_rt_transition(slot, GPU_STATE_PIXEL_SHADER_RESOURCE);
     if (s_fg.hl_st != GPU_STATE_RENDER_TARGET) gpu_cmd_barrier(c, s_fg.hl, s_fg.hl_st, GPU_STATE_RENDER_TARGET);
-    blit_draw(c, s_fg.hl_rtv, s_fg.pool, 0);
+    /* With HDR on, the HDR blit reads T at 1. The table is the only one, so it
+     * is written only when T is another texture (after frames in flight are
+     * done with it, as at 0), or the first time; with no T the shader does not
+     * read it, and it stays. */
+    int write_t = 0;
+    if (s_hdr.active) {
+        const int t = blit_t_slot();
+        if (!s_fg.pool_t_ok || (t >= 0 && s_fg.pool_t != s_d3d.off_rt[t].tex.id)) {
+            if (s_fg.pool_t_ok) ffx_idle();
+            write_t = 1;
+            s_fg.pool_t = t >= 0 ? s_d3d.off_rt[t].tex.id : 0;
+            s_fg.pool_t_ok = 1;
+        }
+    }
+    blit_draw(c, s_fg.hl_rtv, s_fg.pool, 0, write_t);
     gpu_cmd_barrier(c, s_fg.hl, GPU_STATE_RENDER_TARGET, FG_HL_STATE);
     s_fg.hl_st = FG_HL_STATE;
     off_rt_transition(slot, back);

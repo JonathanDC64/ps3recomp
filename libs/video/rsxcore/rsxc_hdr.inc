@@ -56,7 +56,7 @@ static struct {
     int   active;                /* the swap chain is HDR: FP16 scRGB, or HDR10 with pq */
     int   pq;                    /* active, and the swap chain is HDR10 (R10G10B10A2, PQ, BT.2020) */
     int   failed;                /* refused there: RGBA8 until the display is asked again */
-    int   pq_failed;             /* HDR10 refused there: scRGB until the display is asked again */
+    int   pq_failed;             /* HDR10 refused there: scRGB until the display's answer changes */
     int   stage_b;               /* active, and a scene program is named */
     u32   t_off, x_off[4];       /* the targets promoted in this batch */
     u32   next_t, next_x[4];     /* what hdr_mark_scan found, for the next batch */
@@ -99,11 +99,14 @@ static int hdr_display_query(void)
 {
     rsxc_display_hdr dh;
     if (!rsxc_display_hdr_query(s_d3d.hwnd, &dh)) return 0;   /* (no answer: what the last one said stays) */
+    /* HDR10 is tried again on another display or setting only: not at every
+     * activation, which asks again too (a refusal costs two resizes and a
+     * frame without frame generation). */
+    if (dh.hdr != s_hdr.disp_hdr || dh.peak != s_hdr.disp_peak || dh.white != s_hdr.disp_white) s_hdr.pq_failed = 0;
     s_hdr.disp_hdr = dh.hdr;
     s_hdr.disp_peak = dh.peak;
     s_hdr.disp_white = dh.white;
     s_hdr.failed = 0;
-    s_hdr.pq_failed = 0;
     return 1;
 }
 
@@ -141,12 +144,13 @@ static void hdr_display_check(void)
 static void hdr_display_check(void)
 {
     if (!InterlockedExchange(&s_hdr_requery, 0)) return;
-    s_hdr.disp_hdr = gpu_swap_hdr_offered(s_rc_dev, s_rc_swap, GPU_COLOR_SCRGB);
+    const int offered = gpu_swap_hdr_offered(s_rc_dev, s_rc_swap, GPU_COLOR_SCRGB);
+    if (offered != s_hdr.disp_hdr) s_hdr.pq_failed = 0;   /* (as hdr_display_query: on a change only) */
+    s_hdr.disp_hdr = offered;
     s_hdr.unit = s_win_wayland ? 203.0f : 80.0f;
     s_hdr.disp_white = s_win_wayland ? 203.0f : 0.0f;
     s_hdr.disp_peak = 0.0f;
     s_hdr.failed = 0;
-    s_hdr.pq_failed = 0;
     printf("[D3D12] HDR: the %s window %s\n", s_win_wayland ? "Wayland" : "X11",
            s_hdr.disp_hdr ? "takes scRGB" : "takes no scRGB: SDR (no HDR on the desktop for it)");
 }
@@ -460,6 +464,7 @@ static int hdr_pq_want(void)
 {
     const int k = knob_hdr_pq();
     if (k == 2 || s_hdr.pq_failed || !s_hdr_blit.pq_ok) return 0;
+    if (hdr_unit_nits() != 80.0f) return 0;   /* (the port's menus on HDR10 take scRGB's 80-nit 1.0; Wayland's is 203) */
     return k == 1 || fg_hdr_pq_wanted();
 }
 
@@ -507,7 +512,18 @@ static gpu_viewport blit_viewport(void)
 /* The scale itself, into rtv (a window-sized target), from the table at
  * `table` of `pool` (the frame at its first entry, T or nothing at the next:
  * blit_to_window's, or RSX_FG's HUD-less pass's). On c, in a pass of its own. */
-static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table)
+/* T's slot for the HDR blit (this batch's FP16 T), -1: none. */
+static int blit_t_slot(void)
+{
+    const int t = s_hdr.frame_t;
+    return t >= 0 && GPU_VALID(s_d3d.off_rt[t].tex) && s_d3d.off_rt[t].dxgi == GPU_FORMAT_R16G16B16A16_FLOAT ? t : -1;
+}
+
+/* write_t: with HDR on, write T (or nothing) at the table's second entry. 0
+ * when the caller knows the entry already holds this T, or T is not used (the
+ * shader does not sample it then): rsxc_fg.inc's single table, which frames
+ * in flight may be reading. */
+static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table, int write_t)
 {
     gpu_pass pass;
     memset(&pass, 0, sizeof pass);
@@ -536,16 +552,16 @@ static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table)
     }
     int use_t = 0;
     if (hdr) {   /* T's highlights at the table's second entry, for this frame only */
-        const int t = s_hdr.frame_t;
+        const int t = blit_t_slot();
         gpu_view_desc v;
         blit_srv_none(&v);
-        if (t >= 0 && GPU_VALID(s_d3d.off_rt[t].tex) && s_d3d.off_rt[t].dxgi == GPU_FORMAT_R16G16B16A16_FLOAT) {
+        if (t >= 0) {
             off_rt_transition(t, GPU_STATE_PIXEL_SHADER_RESOURCE);
             memset(&v, 0, sizeof v);   /* the default view */
             v.texture = s_d3d.off_rt[t].tex;
             use_t = 1;
         }
-        gpu_table_write_tex(s_rc_dev, pool, table + 1, &v);
+        if (write_t) gpu_table_write_tex(s_rc_dev, pool, table + 1, &v);
     }
     const gpu_table_pool no_pool = {0};
     gpu_cmd_set_table_pools(c, pool, no_pool);
@@ -590,7 +606,7 @@ static void blit_to_window(u32 fi)
     b[1].after   = GPU_STATE_RENDER_TARGET;
     gpu_cmd_barrier_n(c, 2, b);
 
-    blit_draw(c, s_rc_swap_rtv[s_rc_image], s_rc_blit_pool, 2 * fi);   /* its view (step C5a) */
+    blit_draw(c, s_rc_swap_rtv[s_rc_image], s_rc_blit_pool, 2 * fi, 1);   /* its view (step C5a) */
 
     b[0].before = GPU_STATE_PIXEL_SHADER_RESOURCE;
     b[0].after  = GPU_STATE_PRESENT;
