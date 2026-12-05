@@ -47,7 +47,21 @@ static struct {
     u32   i;                 /* sequence points taken */
     float px[2];             /* the last batch's offset (T host pixels); 0 0: none */
     u32   batches, none, draws, banks, twins, mixed, mixed_d, part, shape;   /* RSX_JITTER_LOG */
+    u32   flips;             /* guest flips in the command stream (d3d12_fifo_flip) */
+    u32   lflip;             /* flips at the last batch with a scene */
+    int   lheld;             /* the last batch with a scene kept the offset before it (RSX_JITTER_FLIP) */
+    u32   again, unseen;     /* RSX_JITTER_LOG: batches with a scene in a flip that already had one; flips with none */
 } s_jit;
+
+/* RSX_JITTER_FLIP (live; 0, the default: a step a batch with a scene): a second batch with a scene in the same
+ * guest flip keeps the first one's offset, so a drawn frame is one point of the sequence however it is split.
+ * Only one batch in a row keeps it: with no flips in the stream to count, the sequence still moves. */
+static int jit_flip_on(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_JITTER_FLIP", 0));
+    return v;
+}
 
 /* This batch's banks: 1 a scene draw's, 2 another draw's, 4 moved, 8 its twin moved,
  * 16 counted as shared. */
@@ -86,9 +100,11 @@ static void jit_log(const SceneCam* sc)
     PS3_KNOB(lv, ps3_env_int("RSX_JITTER_LOG", 0));
     if (lv <= 0 || (s_jit.batches != 1u && s_jit.batches % JIT_LOG_EVERY)) return;
     fprintf(stderr, "[JIT] batch %u: (%+.3f, %+.3f) px on %ux%u; moved %u draws in %u banks (%u twins); "
-                    "left: %u shared banks (%u draws), %u part-viewport, %u other shape; %u batches with no scene%c",
+                    "left: %u shared banks (%u draws), %u part-viewport, %u other shape; %u batches with no scene; "
+            "%u flips with a scene twice, %u flips with none%c",
             s_jit.batches, s_jit.px[0], s_jit.px[1], sc->w, sc->h, s_jit.draws, s_jit.banks, s_jit.twins,
-            s_jit.mixed, s_jit.mixed_d, s_jit.part, s_jit.shape, s_jit.none, 10);
+            s_jit.mixed, s_jit.mixed_d, s_jit.part, s_jit.shape, s_jit.none, s_jit.again, s_jit.unseen, 10);
+    s_jit.again = s_jit.unseen = 0;
     s_jit.draws = s_jit.banks = s_jit.twins = s_jit.mixed = s_jit.mixed_d = s_jit.part = s_jit.shape = 0;
     s_jit.none = 0;
 }
@@ -105,6 +121,13 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
     int why = SC_RUN;
     if (!scene_pick(draws, ndraws, par, &sc, &why)) { s_jit.none++; return; }
     s_jit.batches++;
+    int hold = 0;   /* RSX_JITTER_FLIP: this batch keeps the last offset */
+    { const u32 fl = s_jit.flips;
+      if (s_jit.batches > 1u) {
+          if (fl == s_jit.lflip) { s_jit.again++; hold = jit_flip_on() && !s_jit.lheld && s_jit.i > 0u; }
+          else s_jit.unseen += fl - s_jit.lflip - 1u;
+      }
+      s_jit.lflip = fl; s_jit.lheld = hold; }
     const OffRT* T = &s_d3d.off_rt[sc.t];
     const u32 thw = off_rt_own_hw(T), thh = off_rt_own_hh(T);   /* (the scene's, not T''s) */
     if (!thw || !thh) return;
@@ -125,7 +148,7 @@ static void jit_apply(const D3D12DrawRecord* draws, u32 ndraws, u32 par)
           { static const char* ej; PS3_KNOB(ej, getenv("RSX_JITTER"));
             const u32 up = ej && *ej ? 0u : up_phases(thw, thh);   /* RSX_UPSCALE: FSR's length (rsxc_up.inc) */
             if (up) len = up; }
-          const u32 k = s_jit.i++ % len + 1u;   /* (point 0 is the centre: skipped) */
+          const u32 k = (hold ? s_jit.i - 1u : s_jit.i++) % len + 1u;   /* (point 0 is the centre: skipped) */
           o[0] = jit_halton(k, 2u) - 0.5f;
           o[1] = jit_halton(k, 3u) - 0.5f;
       } }
