@@ -32,6 +32,19 @@ static int up_parse(void)
 }
 static int knob_upscale(void) { static int v = -1; PS3_KNOB(v, up_parse()); return v; }
 
+/* RSX_SHARPEN=<0..100> (live; unset, empty or "default": -1): the sharpening pass after the upscaler or AA engine
+ * (rsxc_sharp.inc). -1 leaves every engine as it is (FSR's own RCAS at RSX_FFX_SHARP's default, TAA's one-stop pass,
+ * none for DLSS); 0..100 turns the engines' own sharpening off and sharpens once at that strength, 0 not at all. */
+static int shp_parse(void)
+{
+    const char* e = getenv("RSX_SHARPEN");
+    if (!e || !*e || !strcmp(e, "default")) return -1;
+    const int p = atoi(e);
+    return p < 0 ? 0 : p > 100 ? 100 : p;
+}
+static int shp_pct(void) { static int v = -1; PS3_KNOB(v, shp_parse()); return v; }
+
+
 /* On: the knob, with an AA mode that has a temporal pass (taa_wants: 3, 4, 5, and not at present). */
 static int up_on(void) { return knob_upscale() > 0 && taa_wants(); }
 

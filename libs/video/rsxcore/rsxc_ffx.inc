@@ -610,8 +610,9 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     dd.renderSize.height = h;
     dd.upscaleSize.width = uw;
     dd.upscaleSize.height = uh;
-    dd.enableSharpening = sharp > 0.0f;
-    dd.sharpness = sharp;
+    const float own = shp_pct() < 0 ? sharp : 0.0f;   /* (RSX_SHARPEN sharpens once, rsxc_sharp.inc) */
+    dd.enableSharpening = own > 0.0f;
+    dd.sharpness = own;
     dd.frameTimeDelta = dt;
     dd.preExposure = 1.0f;
     dd.reset = reset ? true : false;

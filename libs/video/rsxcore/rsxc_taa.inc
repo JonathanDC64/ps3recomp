@@ -469,7 +469,7 @@ static int taa_run(const SceneCam* sc, u32 par, const float* mv_m, int mv_far, i
 
     float k[32];
     memset(k, 0, sizeof k);
-    k[24] = blend; k[25] = tol; k[26] = sharp > 0.0f ? exp2f(-sharp) : 0.0f; k[27] = gamma;
+    k[24] = blend; k[25] = tol; k[26] = sharp > 0.0f && shp_pct() < 0 ? exp2f(-sharp) : 0.0f;   /* (RSX_SHARPEN sharpens once, rsxc_sharp.inc) */ k[27] = gamma;
     /* 1. motion */
     taa_motion_pass(sc, r, follow, vel, 0u, mv_m, at3, k);
     /* 2. resolve, into the other history */
