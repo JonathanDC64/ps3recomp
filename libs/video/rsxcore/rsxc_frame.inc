@@ -254,7 +254,10 @@ static void rf_vp_pass(RfJob* const j)
             u32 up_w = 0, up_h = 0;
             int up_skip = 0;   /* FSR and DLSS are not asked this batch: TAA runs */
             s_up.pend = 0;
-            if (taa && ui_t >= 0 && ui_t == aa_t && up_on() && aa_mode() >= 4) {
+            if (taa && up_on() && aa_mode() >= 4 && !up_settled()) {
+                up_skip = 1;   /* (a window resize: the render targets follow the display buffers one batch later, and the
+                                * old render size against the new output makes no upscaler: TAA now, nothing remembered) */
+            } else if (taa && ui_t >= 0 && ui_t == aa_t && up_on() && aa_mode() >= 4) {
                 if (ui_before > aa_before) aa_before = ui_before;
                 up_w = s_d3d.host_w; up_h = s_d3d.host_h;
             } else if (taa && up_on() && aa_mode() >= 4) {

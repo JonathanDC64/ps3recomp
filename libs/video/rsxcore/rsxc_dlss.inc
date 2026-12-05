@@ -210,10 +210,8 @@ static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 f
     gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
     if (!ok) {
         static int said;
-        if (!said) {
-            said = 1;
+        if (said++ < 4)   /* (each failure is for its own sizes, and the next size change tries again) */
             printf("[DLAA] the DLSS feature could not be made at %ux%u -> %ux%u: %s: TAA instead\n", w, h, ow, oh, s_dl.why());
-        }
         return 0;
     }
     s_dl.feat = 1;
@@ -320,6 +318,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     const u32 w = r->hw, h = r->hh;
     const int up = ow && oh;   /* RSX_UPSCALE */
     const u32 uw = up ? ow : w, uh = up ? oh : h;
+    if (!up_rule_sizes_ok(w, h, uw, uh)) return 0;   /* (a render size past the output: DLSS makes none; TAA runs, no failure kept) */
     if (s_dl.dfail && (s_dl.dw != w || s_dl.dh != h || s_dl.dow != uw || s_dl.doh != uh)) s_dl.dfail = 0;
     if (s_dl.dfail) return 0;
     static unsigned gen;
