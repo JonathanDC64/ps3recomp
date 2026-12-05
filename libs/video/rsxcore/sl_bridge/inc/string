@@ -1,0 +1,28 @@
+/*
+ * string: a stand-in so the Streamline headers parse with no C++ library (MIT).
+ * This source is ours. The bridge is built with no standard include folders
+ * (build_sl_bridge.cmake); the headers name these and use them only in inline
+ * helpers the bridge never calls, so declarations are all that is needed.
+ */
+#pragma once
+#include <type_traits>
+namespace std {
+class string {
+public:
+    string();
+    string(const char*);
+    ~string();
+};
+class wstring {
+public:
+    wstring();
+    wstring(const wchar_t*);
+    ~wstring();
+};
+string operator+(const string&, const string&);
+string operator+(const string&, const char*);
+wstring operator+(const wstring&, const wstring&);
+wstring operator+(const wstring&, const wchar_t*);
+string to_string(unsigned);
+wstring to_wstring(unsigned);
+}
