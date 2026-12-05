@@ -262,6 +262,20 @@ static void rf_vp_pass(RfJob* const j)
                            "(said once)\n");
                 }
             }
+            /* RSX_UI_RES's safety net (rsxc_ui.inc): whatever the picks decided, a
+             * frame-sized target still at the render scale at the display copy is
+             * scaled up there, not copied 1:1 into the larger display buffer. */
+            if (ui_on() && j->present) {
+                u32 net_before = 0;
+                const int net_t = ui_net(draws, j->n, &net_before);
+                if (net_t >= 0 && net_t != ui_t) {
+                    ui_net_log(net_t, net_before, j->n, ui_t >= 0);
+                    if (ui_t < 0) {   /* (a batch has one split: the pick's on another target stays) */
+                        ui_t = net_t;
+                        ui_before = net_before;
+                    }
+                }
+            }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
              * frame, so a draw's binds look nothing up (today's took gh_base and
@@ -403,8 +417,17 @@ static void rf_vp_pass(RfJob* const j)
                  * depth surface (or not using depth) keep the shared buffer. */
                 int wz = dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))
                        ? zeta_find(dr->zeta) : -1;
-                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u))
-                    wz = cur_z;   /* depth unused: don't rebind just to drop it */
+                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u)) {
+                    /* depth unused: don't rebind just to drop it. Not when that depth surface is
+                     * smaller than the target (RSX_UI_RES: the scene's, at the render scale, kept
+                     * for the display copy that follows a split at the display buffers' size):
+                     * D3D12 and Vulkan clip the draw to the smallest attachment, and the picture
+                     * came out cut to the render scale, the rest black. The shared buffer covers
+                     * every target (depth_buffer_fit). */
+                    const u32 tw = want >= 0 ? s_d3d.off_rt[want].hw : s_d3d.host_w;
+                    const u32 th = want >= 0 ? s_d3d.off_rt[want].hh : s_d3d.host_h;
+                    if (dr->ctgt == 0 || (s_zeta[cur_z].hw >= tw && s_zeta[cur_z].hh >= th)) wz = cur_z;
+                }
                 /* A draw that samples the depth surface it is bound to and does
                  * not write depth (Demon's Souls's light shafts test against
                  * the scene depth and fade by it) binds it read-only, so it can
