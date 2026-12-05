@@ -589,6 +589,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     const u32 w = r->hw, h = r->hh;
     const int up = ow && oh;   /* RSX_UPSCALE: the output at the UI's size, not into T */
     const u32 uw = up ? ow : w, uh = up ? oh : h;
+    if (!up_rule_sizes_ok(w, h, uw, uh)) return 0;   /* (a render size past the output: none is made; TAA runs, no failure kept) */
     if (s_ffx.dfail && (s_ffx.dw != w || s_ffx.dh != h || s_ffx.dow != uw || s_ffx.doh != uh)) s_ffx.dfail = 0;
     if (s_ffx.dfail) return 0;
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);

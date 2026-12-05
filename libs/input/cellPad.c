@@ -58,6 +58,9 @@
 #if PAD_BACKEND_SDL3
   #include <SDL3/SDL.h>
   #include "pad_sdl3_slots.h"
+  #ifdef _WIN32
+  #include "pad_bg_start.h"   /* (SDL's gamepads start on a thread of their own) */
+  #endif
   /* The system libraries the static SDL3 uses on Windows (its SDL3-static target's list).
    * ps3recomp_runtime_deps.cmake names SDL3-static.lib for a host that links the runtime as a prebuilt library, but
    * only libraries built here; these come with this file instead, as xinput.lib did. (Off Windows SDL opens its
@@ -216,6 +219,9 @@ static const char* pad_next_pair(const char* e, int* dst, const char** v, size_t
 
 #if PAD_BACKEND_SDL3
 static SDL_Gamepad* s_sdl3_pads[PAD_MAX_HOST_PORTS];
+/* SDL's gamepads have started (pad_sdl3_start). Until then nothing here calls SDL's joystick or gamepad functions,
+ * SDL_LockJoysticks included: on Windows the start runs on a thread of its own and holds that lock all along. */
+static int pad_sdl3_ready(void);
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -1173,7 +1179,7 @@ static void pad_sdl3_update(void)
 
 static void pad_poll_sdl3(void)
 {
-    if (!SDL_WasInit(SDL_INIT_GAMEPAD)) {   /* (SDL didn't start: pad_sdl3_start said so) */
+    if (!pad_sdl3_ready()) {   /* (SDL hasn't started yet, or couldn't: pad_sdl3_start says so) */
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
             s_host_state[i].connected = 0;
             s_poll_dev[i] = RUMBLE_NONE;
@@ -1213,43 +1219,78 @@ static void pad_sdl3_add_devices(const char* hint)
 }
 #endif
 
-static BOOL CALLBACK pad_sdl3_start_once(PINIT_ONCE once, void* arg, void** ctx)
+/* SDL's gamepads, started once for the process: by cellPadInit, or before it by a title's menus
+ * (cellPad_host_pads). They stay up after cellPadEnd, which only closes the pads. Starting can be slow: some PCs take
+ * ~40 s in SDL_InitSubSystem (a 0.2.1 report, with a remapping tool's virtual pad), so the log says how long. */
+static int pad_sdl3_start_now(void* arg)
 {
-    (void)once; (void)arg; (void)ctx;
+    (void)arg;
+    const Uint64 t0 = SDL_GetTicks();
 #if PAD_HID_SONY_ON   /* (Windows: pad_hid_sony.c has them; off Windows SDL reads them too) */
     pad_sdl3_add_devices(SDL_HINT_JOYSTICK_BLACKLIST_DEVICES);
     pad_sdl3_add_devices(SDL_HINT_HIDAPI_IGNORE_DEVICES);
 #endif
     /* No SDL window here: cellPad decides itself whether a pad counts in the background (PAD_FOCUS_ONLY). */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    int ok = 1;
     if (!SDL_WasInit(SDL_INIT_GAMEPAD) && !SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         printf("[cellPad] SDL couldn't start its gamepads (%s): only the Sony pads and the keyboard are read\n",
                SDL_GetError());
+        ok = 0;
     } else {
         const int v = SDL_GetVersion();
         printf("[cellPad] SDL %d.%d.%d reads the controllers\n", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
                SDL_VERSIONNUM_MICRO(v));
     }
+    printf("[cellPad] SDL's gamepads took %.1f s to start\n", (double)(SDL_GetTicks() - t0) / 1000.0);
     fflush(stdout);
+    return ok;
+}
+
+#ifdef _WIN32
+/* On a thread of its own, and nobody waits: until it is done there are no SDL pads (the Sony pads over HID and the
+ * keyboard still work), then they come in as any pad plugged in would. */
+static PadBgStart s_sdl3_start = PAD_BG_START_INIT(pad_sdl3_start_now, NULL);
+
+static void pad_sdl3_start(void)
+{
+    pad_bg_start(&s_sdl3_start);
+}
+
+static int pad_sdl3_ready(void)
+{
+    return pad_bg_state(&s_sdl3_start) == PAD_BG_READY;
+}
+#else
+/* Off Windows SDL is also the host's window and sound, and it starts here, on the first caller, as it always has. */
+static BOOL CALLBACK pad_sdl3_start_once(PINIT_ONCE once, void* arg, void** ctx)
+{
+    (void)once; (void)arg; (void)ctx;
+    pad_sdl3_start_now(NULL);
     return TRUE;
 }
 
-/* SDL's gamepads, started once for the process: by cellPadInit, or before it by a title's menus
- * (cellPad_host_pads). They stay up after cellPadEnd, which only closes the pads. */
 static void pad_sdl3_start(void)
 {
     static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&s_once, pad_sdl3_start_once, NULL, NULL);
 }
 
+static int pad_sdl3_ready(void)
+{
+    return SDL_WasInit(SDL_INIT_GAMEPAD) != 0;
+}
+#endif
+
 static void pad_init_backend(void)
 {
     pad_sdl3_start();
-    if (SDL_WasInit(SDL_INIT_GAMEPAD)) pad_sdl3_sync_slots(s_sdl3_pads, PAD_MAX_HOST_PORTS);
+    if (pad_sdl3_ready()) pad_sdl3_sync_slots(s_sdl3_pads, PAD_MAX_HOST_PORTS);
 }
 
 static void pad_shutdown_backend(void)
 {
+    if (!pad_sdl3_ready()) return;   /* (no pads open yet) */
     SDL_LockJoysticks();
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         if (s_sdl3_pads[i]) {
@@ -1724,9 +1765,10 @@ int cellPad_host_stick_raw(int stick, float* x, float* y)
         memcpy(v[i], hid[k].raw, sizeof v[i]);
     }
 #elif PAD_BACKEND_SDL3
-    SDL_LockJoysticks();
+    const int sdl_on = pad_sdl3_ready();
+    if (sdl_on) SDL_LockJoysticks();
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        SDL_Gamepad* gp = s_sdl3_pads[i];
+        SDL_Gamepad* gp = sdl_on ? s_sdl3_pads[i] : NULL;
         dev[i] = RUMBLE_NONE;
         if (!gp || !SDL_GamepadConnected(gp)) continue;
         dev[i] = PAD_DEV(RUMBLE_SDL, i);
@@ -1735,7 +1777,7 @@ int cellPad_host_stick_raw(int stick, float* x, float* y)
         v[i][2] = SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX) / 32767.0f;
         v[i][3] = SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY) / 32767.0f;
     }
-    SDL_UnlockJoysticks();
+    if (sdl_on) SDL_UnlockJoysticks();
 #if PAD_HID_SONY_ON
     PadHidSonyState hid[PAD_HID_SONY_MAX];
     const int n = pad_hid_sony_poll(hid, PAD_HID_SONY_MAX);
@@ -1790,8 +1832,8 @@ int cellPad_host_pads(CellPadHostPad* out, int max)
         pad_host_pad_out(&out[n++], PAD_DEV(RUMBLE_XINPUT, i), &hs);
     }
 #elif PAD_BACKEND_SDL3
-    pad_sdl3_start();   /* (a title's menus can come before cellPadInit) */
-    if (SDL_WasInit(SDL_INIT_GAMEPAD)) {
+    pad_sdl3_start();   /* (a title's menus can come before cellPadInit; never waits on Windows) */
+    if (pad_sdl3_ready()) {
         pad_sdl3_update();
         SDL_LockJoysticks();
         for (int i = 0; i < PAD_MAX_HOST_PORTS && n < max; i++) {

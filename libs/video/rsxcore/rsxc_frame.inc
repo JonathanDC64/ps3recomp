@@ -177,6 +177,10 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
+            /* RSX_AA=5: DLSS's start and its feature, made in a frame with no
+             * 3D scene so the first DLSS frame does not wait (rsxc_dlss.inc);
+             * NGX's create leaves its own heaps and state on the list. */
+            if (j->present && aa_t < 0 && aa_mode() == 5 && taa_wants() && dlss_prewarm()) vp_pass_binds(rc, vpso, j);
             /* RSX_UI_RES (rsxc_ui.inc): where the scene ends and the HUD,
              * drawn at the display buffers' size, begins. ui_done: the slot
              * this batch moved to T' (the draws after it keep it there). The
@@ -250,7 +254,10 @@ static void rf_vp_pass(RfJob* const j)
             u32 up_w = 0, up_h = 0;
             int up_skip = 0;   /* FSR and DLSS are not asked this batch: TAA runs */
             s_up.pend = 0;
-            if (taa && ui_t >= 0 && ui_t == aa_t && up_on() && aa_mode() >= 4) {
+            if (taa && up_on() && aa_mode() >= 4 && !up_settled()) {
+                up_skip = 1;   /* (a window resize: the render targets follow the display buffers one batch later, and the
+                                * old render size against the new output makes no upscaler: TAA now, nothing remembered) */
+            } else if (taa && ui_t >= 0 && ui_t == aa_t && up_on() && aa_mode() >= 4) {
                 if (ui_before > aa_before) aa_before = ui_before;
                 up_w = s_d3d.host_w; up_h = s_d3d.host_h;
             } else if (taa && up_on() && aa_mode() >= 4) {
