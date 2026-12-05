@@ -859,6 +859,13 @@ jobs:
           # 32 dwords and the registers after it are not constants.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_transform_constants libs/video/tests/test_rsx_transform_constants.c libs/video/rsx_commands.c
           /tmp/test_rsx_transform_constants
+          # The upscaler and frame generation rules (rsxc_up_rules.h, rsxc_fg_auto.h): which engine runs and why
+          # not, for every AA x Upscaler x FG x HDR pairing, and Auto's amount. Header only, no GPU: a pairing that
+          # breaks fails here.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Werror -UNDEBUG -I libs/video/rsxcore -o /tmp/test_rsx_fg_auto libs/video/tests/test_rsx_fg_auto.c
+          /tmp/test_rsx_fg_auto
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -Werror -UNDEBUG -I libs/video/rsxcore -o /tmp/test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c
+          /tmp/test_rsx_up_rules
 
       # The Win32 shim every POSIX host runs the runtime through: interlocked
       # widths and return conventions, SRW/CS/condition variables, events,

@@ -155,6 +155,7 @@
 #include <softpub.h>
 
 #include "rsxc_fg_auto.h"
+#include "rsxc_up_rules.h"
 
 static int rc_display_refresh_mhz(void);   /* (rsxc_api.inc: the window's display) */
 static int rc_display_mode_mhz(void);
@@ -508,11 +509,10 @@ static void fgm_why(int expected, int no_inputs);
 static void fgm_pace(void);
 
 /* The AA is one the engine takes its inputs from: FSR's frame generation any temporal one (RSX_AA=3 TAA, 4 FSR, 5 DLSS),
- * DLSS's the two upscalers (4, 5). */
+ * DLSS's the two upscalers (4, 5). The rule is upr_fg_takes (rsxc_up_rules.h). */
 static int fg_aa_ok(void)
 {
-    const int m = aa_mode();
-    return s_fg.kind == FG_DLSS ? m == 4 || m == 5 : m >= 3;
+    return upr_fg_takes(s_fg.kind == FG_DLSS ? FG_MAKER_DLSS : FG_MAKER_FSR, aa_mode());
 }
 
 /* ui_mode (rsxc_ui.inc): the UI split is on while frame generation can run, as
@@ -977,18 +977,8 @@ static void fgm_why(int expected, int no_inputs)
         if (!fg_wanted()) why = FG_WHY_NONE;
         else if (fgm_menu_up()) why = FG_WHY_MENU;   /* (the menu opened while the game draws nothing: repaints only) */
         else if (why == FG_WHY_MENU) why = FG_WHY_NO_INPUTS;   /* (it closed, and the game has not drawn since) */
-    } else if (s_hdr.active) {
-        why = FG_WHY_HDR;
-    } else if (s_fgm.held < 2) {
-        why = s_fgm.knob >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;   /* (a fixed amount under 2: the engine makes none) */
-    } else if (fgm_menu_up()) {
-        why = FG_WHY_MENU;
-    } else if (!fg_aa_ok()) {
-        why = FG_WHY_NO_AA;
-    } else if (!s_fgm.front) {
-        why = FG_WHY_NOT_FRONT;
-    } else if (no_inputs) {
-        why = FG_WHY_NO_INPUTS;
+    } else {   /* (the order is fg_why_pick's, rsxc_up_rules.h) */
+        why = fg_why_pick(s_hdr.active, s_fgm.held, s_fgm.knob, fgm_menu_up(), fg_aa_ok(), s_fgm.front, no_inputs);
     }
     s_fgm.why = why;
 }
@@ -1094,19 +1084,7 @@ int rsxc_fg_why(void)
 }
 
 /* The words for a code, plain (for the "why" line). */
-const char* rsxc_fg_why_text(int why)
-{
-    switch (why) {
-    case FG_WHY_PAST_DISPLAY: return "the frame rate times two is past the display's refresh";
-    case FG_WHY_HDR:          return "HDR output is on";
-    case FG_WHY_NOT_FRONT:    return "the game window is not in front";
-    case FG_WHY_NO_INPUTS:    return "no game picture to make frames from (menu, movie or loading)";
-    case FG_WHY_ENGINE:       return "frame generation could not start here";
-    case FG_WHY_MENU:         return "the F1 menu is open (frame generation waits for it to close)";
-    case FG_WHY_NO_AA:        return "frame generation needs an Upscaler: TAA, FSR or DLSS (DLSS frame generation: FSR or DLSS)";
-    default:                  return "";
-    }
-}
+const char* rsxc_fg_why_text(int why) { return fg_why_text(why); }   /* (rsxc_up_rules.h) */
 
 /* For the frame rate counter (the port declares them under _WIN32): the engine chosen in Settings now, FG_MAKER_*
  * (rsxc_fg_auto.h): 0 when frame generation is Off, the engine that is asked for otherwise (running or not). */

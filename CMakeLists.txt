@@ -766,6 +766,16 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_rsx_fg_auto PRIVATE -UNDEBUG)
     endif()
     add_test(NAME rsx_fg_auto COMMAND test_rsx_fg_auto)
+    # The upscaler and frame generation rules: which engine runs and why not, every AA x Upscaler x FG x HDR
+    # pairing (rsxc_up_rules.h). No GPU.
+    add_executable(test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c)
+    target_include_directories(test_rsx_up_rules PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_up_rules PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_up_rules PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_up_rules COMMAND test_rsx_up_rules)
     # RSX local memory's size and base (vm_local.c): PS3_LOCAL_MB, read once, so one run per value.
     add_executable(test_vm_local runtime/memory/tests/test_vm_local.c runtime/memory/vm_local.c)
     target_include_directories(test_vm_local PRIVATE runtime/memory)

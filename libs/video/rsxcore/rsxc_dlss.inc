@@ -449,18 +449,7 @@ int rsxc_up_why(void)
 }
 
 /* The words for a code, plain, to read after "<engine> is not running: " ("" for none). */
-const char* rsxc_up_why_text(int why)
-{
-    switch (why) {
-    case UP_WHY_BACKEND: return "it needs the D3D12 renderer";
-    case UP_WHY_FILES:   return "its files are missing";
-    case UP_WHY_RUNTIME: return "the Microsoft Visual C++ runtime it needs is missing";
-    case UP_WHY_GPU:     return "this graphics card cannot run it (it needs an NVIDIA RTX card)";
-    case UP_WHY_DRIVER:  return "the graphics driver is too old for it: update the driver";
-    case UP_WHY_START:   return "it could not start (the log says why)";
-    default:             return "";
-    }
-}
+const char* rsxc_up_why_text(int why) { return upr_why_text(why); }   /* (rsxc_up_rules.h) */
 #endif
 
 #else  /* !_WIN32 */
