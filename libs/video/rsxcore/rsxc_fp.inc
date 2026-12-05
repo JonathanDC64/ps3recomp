@@ -412,6 +412,7 @@ static int mvb_on(void)
 static DWORD WINAPI mvb_worker(LPVOID arg)
 {
     (void)arg;
+    t_pso_bg = 1;
     for (;;) {
         WaitForSingleObject(s_mvb_sem, INFINITE);
         for (int i = 0; i < MVB_MAX; i++) {

@@ -524,6 +524,22 @@ static void pso_builds_finish(void)
 
 /* RSX_LIGHT_SHADOWS (rsxc_pl.inc): the mode of the batch being recorded, 0 off. */
 static int s_pl_m;
+#define PL_GEN_PER_FRAME 2   /* edited texts made a frame (vp_get_fp_pso_x) */
+/* The frame being counted: edited texts made, put off, and the render
+ * thread's time making them (pl_gen_flush says it once the frame has >= 8 ms). */
+static u64 s_pl_gen_frame = ~0ull;
+static u32 s_pl_gen_n, s_pl_gen_off;
+static double s_pl_gen_ms;
+static void pl_gen_flush(void)
+{
+    static int said;
+    if (s_pl_gen_ms >= 8.0 && said < 32 && ++said)
+        fprintf(stderr, "[LIGHTSHADOWS] frame %llu: %.1f ms making %u receiver texts on the render thread "
+                "(%u put off to later frames)\n", (unsigned long long)s_pl_gen_frame, s_pl_gen_ms, s_pl_gen_n,
+                s_pl_gen_off);
+    s_pl_gen_n = s_pl_gen_off = 0;
+    s_pl_gen_ms = 0.0;
+}
 
 /* Compiled guest-FP pipeline for a draw (VS by cache slot + the FP at fp_addr).
  * ls_ok 0: not the light shadows' edited text (the fallback while it builds). */
@@ -618,6 +634,22 @@ static gpu_pipeline vp_get_fp_pso_x(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
                                d2c_mask, uvclamp, hdrv, fxv, mv, 0);
     }
+    /* The edited text is made on this thread: a second decompile and the
+     * edit, a few ms a program, and a new area brings dozens of lit programs
+     * in one frame (30 of them made one frame wait 123 ms, with every
+     * pipeline built in the background). So only PL_GEN_PER_FRAME are made
+     * a frame; the other draws take the plain program and the variant is
+     * asked for again at the next pre-pass. */
+    if (key.lsv) {
+        if (s_pl_gen_frame != s_d3d.frame_count) { pl_gen_flush(); s_pl_gen_frame = s_d3d.frame_count; }
+        if (s_pl_gen_n >= PL_GEN_PER_FRAME) {
+            s_pl_gen_off++;
+            s_pl_v_wait++;
+            return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                   d2c_mask, uvclamp, hdrv, fxv, mv, 0);
+        }
+        s_pl_gen_n++;
+    }
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -679,7 +711,9 @@ static gpu_pipeline vp_get_fp_pso_x(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * run while the title re-patched them per material (Demon's Souls's level
      * surfaces drew black or saturated). The cube mask goes to the decompiler
      * so cube units are declared and sampled as cubes. */
+    const double gen_t0 = key.lsv ? perf_now() : 0.0;
     int n = fp_build_hlsl(vm_base + off, exp32, cube_mask, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1, (int)key.lsv);
+    if (key.lsv) s_pl_gen_ms += (perf_now() - gen_t0) * 1000.0;
     if (n <= 0) return vp_fp_insert(&key);
     if (key.lsv && !strstr(hlsl, "pl_cube_vis(")) {
         /* The edit was skipped or did not fit (rsxc_light_wants says no from
