@@ -358,11 +358,13 @@ int rsxc_light_mode(void)
  * unit 15 otherwise, or samples it, is left alone). The light is matched to
  * its cube by colour and end, the cubes' lights being at fp_constants[124 +
  * i]: a program with more inline constants than 124 is left alone. The atlas
- * is 3 faces wide and 2 per light high. Soft edges (the look test, 11-18):
- * the bilinear 2x2 compare at 3x3 points (2x2 on integrated GPUs) 3 texels
- * apart, and a full shadow takes 60% of the light. RSX_LIGHT_SHADOWS_SOFT
- * (texels, 0 = the plain 2x2) and _STRENGTH (percent) are read at program
- * build. */
+ * is 3 faces wide and 2 per light high. Soft edges: a tent R texels wide
+ * each way, over 2R x 2R texels (R 3, 2 on integrated GPUs: the loads of
+ * the earlier bilinear 2x2 at 3x3 points 3 texels apart, without their
+ * steps, which showed as stripes along a long shadow, 12-05), and a full
+ * shadow takes all of the light (60% before 12-05: too faint by a fire).
+ * RSX_LIGHT_SHADOWS_SOFT (R, 0 or 1 = the plain 2x2, at most 4) and
+ * _STRENGTH (percent) are read at program build. */
 int rsxc_pl_spread = 9;
 static int str_insert(char* hlsl, size_t cap, char* at, const char* s)
 {
@@ -437,10 +439,9 @@ static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n)
         }
     static int soft = -1, strength = -1;
     PS3_KNOB(soft, ps3_env_int("RSX_LIGHT_SHADOWS_SOFT", 3));
-    PS3_KNOB(strength, ps3_env_int("RSX_LIGHT_SHADOWS_STRENGTH", 60));
-    const int sf = soft < 0 ? 0 : soft > 16 ? 16 : soft, st = strength < 0 ? 0 : strength > 100 ? 100 : strength;
-    const int npts = sf > 0 ? (rsxc_pl_spread == 4 ? 4 : 9) : 1;
-    const char* off = npts == 4 ? "(float2(q & 1, q >> 1) - 0.5)" : "float2(q % 3 - 1, q / 3 - 1)";
+    PS3_KNOB(strength, ps3_env_int("RSX_LIGHT_SHADOWS_STRENGTH", 100));
+    const int r = soft < 1 ? 1 : soft > 4 ? 4 : (rsxc_pl_spread == 4 && soft > 2) ? 2 : soft;
+    const int st = strength < 0 ? 0 : strength > 100 ? 100 : strength;
     char fn[4096];
     snprintf(fn, sizeof fn,
         "static const float3 pl_R[6] = { float3(0,0,-1), float3(0,0,1), float3(1,0,0), float3(1,0,0), float3(1,0,0), float3(-1,0,0) };\n"
@@ -468,20 +469,19 @@ static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n)
         "    const float2 pf0 = c0 + uv * fs - 0.5;\n"
         "    const float n = 0.3, fa = end + 1.0;\n"
         "    const float A = fa / (fa - n), B = -n * fa / (fa - n);\n"
+        "    const float2 t = pf0 - floor(pf0), b = floor(pf0) - %d.0;\n"
         "    float sum = 0.0;\n"
-        "    [unroll] for (int q = 0; q < %d; q++) {\n"
-        "        const float2 pf = pf0 + (%d > 1 ? %s * %d.0 : float2(0.0, 0.0));\n"
-        "        const float2 b = floor(pf), t = pf - b;\n"
-        "        float lit[4];\n"
-        "        [unroll] for (int i = 0; i < 4; i++) {\n"
-        "            const int2 px = int2(clamp(b + float2(i & 1, i >> 1), c0, c0 + fs - 1.0));\n"
+        "    [unroll] for (int j = 0; j < %d; j++) {\n"
+        "        const float wy = %d.0 - abs(t.y + %d.0 - j);\n"
+        "        [unroll] for (int i = 0; i < %d; i++) {\n"
+        "            const float wx = %d.0 - abs(t.x + %d.0 - i);\n"
+        "            const int2 px = int2(clamp(b + float2(i, j), c0, c0 + fs - 1.0));\n"
         "            const float d = rsx_tex15.Load(int3(px, 0)).x;\n"
-        "            lit[i] = (d >= 1.0 || B / (d - A) + 0.05 >= vz) ? 1.0 : 0.0;\n"
+        "            sum += wx * wy * ((d >= 1.0 || B / (d - A) + 0.05 >= vz) ? 1.0 : 0.0);\n"
         "        }\n"
-        "        sum += lerp(lerp(lit[0], lit[1], t.x), lerp(lit[2], lit[3], t.x), t.y);\n"
         "    }\n"
         "    return lerp(1.0, sum / %d.0, %d.0 / 100.0);\n"
-        "}\n", PL_MAX_LIGHTS, PL_ID_K, PL_ID_K, PL_ID_K, npts, npts, off, sf, npts, st);
+        "}\n", PL_MAX_LIGHTS, PL_ID_K, PL_ID_K, PL_ID_K, r - 1, 2 * r, r, r - 1, 2 * r, r, r - 1, r * r * r * r, st);
     char* m = strstr(hlsl, "main(PSInput input)");
     if (!m) return 0;
     char* line = m;
