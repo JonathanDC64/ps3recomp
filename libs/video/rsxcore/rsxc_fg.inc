@@ -1141,7 +1141,16 @@ static int fg_repaint_held(void)
  * warnings are many and harmless: plugins found twice, a note per state read). */
 static void sl_log(int level, const char* msg)
 {
-    if (!msg || !*msg || (level < 2 && !s_sl.verbose)) return;
+    if (!msg || !*msg) return;
+    if (level < 2 && !s_sl.verbose) {
+        /* RSX_FG_LOG=1: the warnings about what is tagged where (extents, the back buffer's rectangle, the HUD-less
+         * picture) pass too: the line that tells a mismatch of the picture's rectangle from another cause. */
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        if (lg <= 0 || !(strstr(msg, "xtent") || strstr(msg, "ubrect") || strstr(msg, "udless") || strstr(msg, "HUD") ||
+                         strstr(msg, "ackbuffer") || strstr(msg, "back buffer") || strstr(msg, "resolution")))
+            return;
+    }
     const size_t n = strlen(msg);
     printf("[SL] %s%s", msg, msg[n - 1] == '\n' ? "" : "\n");
 }
@@ -1527,6 +1536,25 @@ static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
     double inv[16];
     if (!mv_inv4(v2c, inv)) return;
     for (int i = 0; i < 16; i++) c2v[i] = (float)inv[i];
+
+    {   /* RSX_FG_LOG=1: what the inputs are, once per change: the textures' own sizes against the extents given, the lens, the
+         * jitter and the vectors' scale (a size or a lens that differs from the window's picture is where a mismatch shows) */
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        static u32 said_zw, said_zh, said_mw, said_mh, said_rw, said_rh, said_ww;
+        static float said_fx, said_fy, said_cx, said_cy;
+        const u32 zw = s_zeta[sc->z].hw, zh = s_zeta[sc->z].hh;
+        if (lg > 0 && (zw != said_zw || zh != said_zh || s_taa.w != said_mw || s_taa.h != said_mh || w != said_rw || h != said_rh ||
+                       s_d3d.win_w != said_ww || fabsf(sc->fx - said_fx) > 1e-3f || fabsf(sc->fy - said_fy) > 1e-3f ||
+                       fabsf(sc->cx - said_cx) > 1e-3f || fabsf(sc->cy - said_cy) > 1e-3f)) {
+            said_zw = zw; said_zh = zh; said_mw = s_taa.w; said_mh = s_taa.h; said_rw = w; said_rh = h; said_ww = s_d3d.win_w;
+            said_fx = sc->fx; said_fy = sc->fy; said_cx = sc->cx; said_cy = sc->cy;
+            printf("[FG] DLSS inputs: extent %ux%u at 0,0, depth texture %ux%u, motion texture %ux%u, lens fx %.4f fy %.4f (aspect %.4f, "
+                   "the picture's %.4f) cx %.4f cy %.4f, jitter %.3f,%.3f px, vectors' scale %.1f,%.1f, near %.3f far %.1f%c",
+                   w, h, zw, zh, s_taa.w, s_taa.h, sc->fx, sc->fy, sc->fy / sc->fx, (double)s_d3d.width / (double)s_d3d.height,
+                   sc->cx, sc->cy, jo[0], jo[1], 1.0f, 1.0f, sc->znear, sc->zfar, 10);
+        }
+    }
 
     fg_lock();
     LARGE_INTEGER qn;
