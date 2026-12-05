@@ -489,7 +489,10 @@ static int fg_start_run(void)
         printf("[FG] frame generation needs D3D12 on Windows: off\n");
         return 0;
     }
-    if (fg_engine() == 2) return sl_start();   /* (DLSS frame generation: its own files and swap chain) */
+    if (fg_engine() == 2) {   /* (DLSS frame generation: its own files and swap chain) */
+        if (dlss_bg_sl_pending()) return 0;   /* (RSX_DLSS_BG: its start is on its thread, the plain swap chain stands: fg_switch makes Streamline's once it ends) */
+        return sl_start();
+    }
     if (!fg_ffx_ready()) {
         s_fgsw.pre = 1;
         return 0;
@@ -514,7 +517,7 @@ static int fg_start_run(void)
 static int fg_start(void)
 {
     const int r = fg_start_run();
-    s_fgsw.failed = fg_engine() >= 1 && !s_fg.on ? fg_engine() : -1;
+    s_fgsw.failed = fg_engine() >= 1 && !s_fg.on && !dlss_bg_sl_pending() ? fg_engine() : -1;   /* (pending: fg_switch tries it) */
     s_fgsw.retry = s_fgsw.failed >= 0 && s_fgsw.pre;   /* (missing files: tried again after the next setenv) */
     s_fgsw.failed_gen = ps3_env_gen;
     return r;
@@ -1439,27 +1442,35 @@ static void sl_set(int mode, unsigned frames)
     s_sl.frames = frames;
 }
 
-/* RSX_FG=2: Streamline's files, its start and the device, once in a run (it is never shut down and started
- * again). 1 when it is up (or was), else the reason said, 0 (the plain swap chain is as it was). */
-static int sl_prepare(void)
-{
-    if (s_sl.mod) return 1;
-    if (s_fgsw.sl_dead) {
-        printf("[FG] DLSS frame generation could not start earlier in this run, and Streamline cannot start twice: restart the game\n");
-        return 0;
-    }
-    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
-    if (!dev) return 0;
+/* What sl_prepare reads from the environment, read where it is asked for (the render thread): sl_prepare_run reads
+ * none, so the thread of RSX_DLSS_BG (rsxc_dlss.inc) can run it. */
+typedef struct {
     wchar_t dir[FFX_PATH_MAX];
+    wchar_t logdir[FFX_PATH_MAX];   /* RSX_SL_LOGDIR=<folder>: Streamline writes its own sl.log there (verbose with RSX_SL_LOG=1) */
+    int     verbose;
+} SlArgs;
+
+static void sl_args(SlArgs* a)
+{
+    sl_dir(a->dir);
+    a->verbose = ps3_env_int("RSX_SL_LOG", 0) > 0;
+    a->logdir[0] = 0;
+    const char* const le = getenv("RSX_SL_LOGDIR");
+    if (le && *le && MultiByteToWideChar(CP_UTF8, 0, le, -1, a->logdir, FFX_PATH_MAX) <= 0) a->logdir[0] = 0;
+}
+
+/* sl_prepare's work: the files, the start, the device. 1 when it is up, else the reason said, 0. */
+static int sl_prepare_run(const SlArgs* a, void* dev)
+{
+    const wchar_t* const dir = a->dir;
     char u8[FFX_PATH_MAX * 3];
-    sl_dir(dir);
     ffx_utf8(dir, u8, sizeof u8);
     const char* const miss = sl_load(dir);
     if (miss) {
         printf("[FG] no Streamline files in %s (%s): DLSS frame generation off\n", u8, miss);
         return 0;
     }
-    s_sl.verbose = ps3_env_int("RSX_SL_LOG", 0) > 0;
+    s_sl.verbose = a->verbose;
     HANDLE hold = NULL;
     const char* const bad = sl_signature(dir, &hold);
     if (bad) {
@@ -1469,11 +1480,7 @@ static int sl_prepare(void)
         return 0;
     }
     if (hold) printf("[FG] sl.interposer.dll is signed by NVIDIA\n");
-    wchar_t logdir[FFX_PATH_MAX];   /* RSX_SL_LOGDIR=<folder>: Streamline writes its own sl.log there (verbose with RSX_SL_LOG=1) */
-    logdir[0] = 0;
-    const char* const le = getenv("RSX_SL_LOGDIR");
-    if (le && *le && MultiByteToWideChar(CP_UTF8, 0, le, -1, logdir, FFX_PATH_MAX) <= 0) logdir[0] = 0;
-    const int started = s_sl.init(dir, logdir[0] ? logdir : NULL, s_sl.verbose, sl_log);
+    const int started = s_sl.init(dir, a->logdir[0] ? a->logdir : NULL, s_sl.verbose, sl_log);
     if (hold) CloseHandle(hold);
     if (!started) {
         printf("[FG] Streamline did not start (%s): DLSS frame generation off\n", s_sl.why());
@@ -1492,6 +1499,26 @@ static int sl_prepare(void)
     }
     s_fgsw.sl_feat = 1;   /* (loaded by the start) */
     return 1;
+}
+
+/* RSX_FG=2: Streamline's files, its start and the device, once in a run (it is never shut down and started
+ * again). 1 when it is up (or was), else the reason said, 0 (the plain swap chain is as it was). With RSX_DLSS_BG
+ * the thread did it (waited for here, and its answer taken once). */
+static int sl_prepare(void)
+{
+    const int bg = dlss_bg_sl_take();
+    if (bg) return bg == 1;
+    dlss_bg_sl_idle();   /* (the thread's NGX start, if it is on one, ends first: NGX and Streamline are not called at once) */
+    if (s_sl.mod) return 1;
+    if (s_fgsw.sl_dead) {
+        printf("[FG] DLSS frame generation could not start earlier in this run, and Streamline cannot start twice: restart the game\n");
+        return 0;
+    }
+    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    if (!dev) return 0;
+    SlArgs a;
+    sl_args(&a);
+    return sl_prepare_run(&a, dev);
 }
 
 /* RSX_FG=2, from fg_start (the swap chain stands): Streamline's files, its start, the device (sl_prepare), the
@@ -2405,6 +2432,7 @@ static void fg_switch(void)
         return;
     }
     if (knob == s_fgsw.failed && !(s_fgsw.retry && s_fgsw.failed_gen != ps3_env_gen)) return;
+    if (knob == 2 && dlss_bg_sl_running()) return;   /* (RSX_DLSS_BG: Streamline's start is on its thread: the next frame asks again) */
     if (s_swap_gone || s_device_lost || !s_rc_dev) return;
     LARGE_INTEGER t0, t1, fq;
     QueryPerformanceCounter(&t0);

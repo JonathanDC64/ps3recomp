@@ -194,6 +194,7 @@ static int init_d3d12(u32 width, u32 height)
         s_rc_dev = rc_be_create(&dd);
         if (!start_step("device", s_rc_dev != NULL)) return -1;
     }
+    dlss_bg_start();   /* (RSX_DLSS_BG: NVIDIA's start begins now and overlaps the rest of the game's start) */
     rc_forms_pick();
 
     pso_lib_open();
