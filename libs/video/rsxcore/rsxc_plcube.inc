@@ -29,6 +29,22 @@ static int s_plc_nlights;
 static float s_plc_prev[PL_MAX_LIGHTS][8];
 static u8 s_plc_prev_carried[PL_MAX_LIGHTS];
 static int s_plc_nprev;
+/* This batch's cube lights someone carries (the player's own glow), set
+ * with the cubes; the others (torches, braziers) get the screen pass
+ * (rsxc_plscreen.inc) when RSX_LIGHT_SHADOWS_SCREEN is on. s_pls_seen and
+ * s_pls_ran count the scene batches checked and those it ran in. */
+static u8 s_plc_carried[PL_MAX_LIGHTS];
+static u32 s_pls_seen, s_pls_ran;
+static int knob_pls(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_LIGHT_SHADOWS_SCREEN", 1)); return v == 1 ? 1 : 0; }
+/* Where each cube is drawn from. The light's place, except a light the
+ * screen pass takes: RSX_LIGHT_SHADOWS_SCREEN_LIFT cm (live, 100) above it.
+ * The game puts a torch's or a brazier's point light at the foot of the fire
+ * (the 1-1 torch by the first stairs: 10-15 cm below the floor around it),
+ * so the floor faces away from it and no shadow from there falls on the
+ * floor; from about the flame's height a character's shadow lands on the
+ * ground beside it. */
+static float s_plc_org[PL_MAX_LIGHTS][3];
+static float pl_lift(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_LIGHT_SHADOWS_SCREEN_LIFT", 100)); return (float)(v < 0 ? 0 : v > 300 ? 300 : v) * 0.01f; }
 
 static int pl_prev_of(const float* v)
 {
@@ -121,7 +137,11 @@ static void pl_cube_bind_lit(u32 n)
     const u32 par = (u32)s_d3d.vp_parity;
     float tmp[PL_MAX_LIGHTS * 4];
     memset(tmp, 0, sizeof tmp);
+    /* A light the screen pass takes (not carried) is left out here: no cube
+     * for the receiver to find, its term unshadowed. */
+    const int scr = knob_pls();
     for (int l = 0; ok && l < s_plc_nlights; l++) {
+        if (scr && !s_plc_carried[l]) continue;
         memcpy(&tmp[l * 4], &s_plc_light[l][0], 12);
         tmp[l * 4 + 3] = s_plc_light[l][7];
     }
@@ -150,6 +170,7 @@ static void pl_cube_prepare(const D3D12DrawRecord* draws, u32 n)
     s_plc_nd = s_plc_faces = 0;
     s_plc_have = 0;
     s_plc_nlights = 0;
+    memset(s_plc_carried, 0, sizeof s_plc_carried);
     const int mode = s_pl_m;
     if (mode) {
         if (!s_rf_thread_on()) pl_cube_build(draws, n, mode);
@@ -187,10 +208,7 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     static float buf[RSX_MAX_VERTEX_CONSTANTS * 4 + 8];
     u8 carried[PL_MAX_LIGHTS] = {0};
     for (int l = 0; l < nl; l++) {
-        const float* L = s_plc_light[l];
-        float M[6][4][4];
-        const float fa = L[7] + 1.0f;
-        for (int f = 0; f < 6; f++) pl_face_matrix(f, L, 0.3f, fa, M[f]);
+        const float* const Lt = s_plc_light[l];
         /* Someone carries the light when a character's first bone is within
          * 40 cm of it across and 2 m up or down (the player's light: 9-12 cm
          * across, about 1 m above it, in the Palace and the torch captures),
@@ -199,14 +217,22 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
          * the player's own shadow from it. Only then are the meshes within
          * the cut left out, its bearer's; a torch or a brazier keeps
          * everyone, so the player casts from it. */
-        const int pv = pl_prev_of(L);
+        const int pv = pl_prev_of(Lt);
         const float keep = pv >= 0 && s_plc_prev_carried[pv] ? 0.36f : 0.16f;
         float lcut = 0.0f;
         for (u32 i = 0; i < s_plc_n; i++) {
             const float* t = s_plc_m[i].t;
-            const float ax = t[0] - L[0], ay = t[1] - L[1], az = t[2] - L[2];
+            const float ax = t[0] - Lt[0], ay = t[1] - Lt[1], az = t[2] - Lt[2];
             if (ax * ax + az * az < keep && ay * ay < 4.0f) { lcut = cut; carried[l] = 1; break; }
         }
+        /* The cube's place (s_plc_org): lifted for a light the screen pass takes */
+        float L[8];
+        memcpy(L, Lt, sizeof L);
+        if (!carried[l] && knob_pls()) L[1] += pl_lift();
+        memcpy(s_plc_org[l], L, sizeof s_plc_org[l]);
+        float M[6][4][4];
+        const float fa = L[7] + 1.0f;
+        for (int f = 0; f < 6; f++) pl_face_matrix(f, L, 0.3f, fa, M[f]);
         for (u32 i = 0; i < s_plc_n && s_plc_nd < sizeof s_plc_d / sizeof s_plc_d[0]; i++) {
             const PlCubeMesh* m = &s_plc_m[i];
             const D3D12DrawRecord* dr = m->rec < n ? &draws[m->rec] : NULL;
@@ -249,6 +275,7 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     s_plc_have = 1;
     memcpy(s_plc_prev, s_plc_light, sizeof s_plc_prev);
     memcpy(s_plc_prev_carried, carried, sizeof carried);
+    memcpy(s_plc_carried, carried, sizeof carried);
     s_plc_nprev = nl;
 }
 
@@ -284,10 +311,10 @@ static void pl_report(int nl)
     } else snprintf(lt, sizeof lt, "no light within reach (none in view)");
     fprintf(stderr, "[LIGHTSHADOWS] frame %llu: %s; %u caster meshes, %u face draws%s; atlas %ux%u; "
             "lit programs: %d edited, %d skipped, %d not tried; lit draws: %u edited, %u plain meanwhile "
-            "(%u variants queued, %u built)\n", (unsigned long long)s_d3d.frame_count, lt, s_plc_n, s_plc_faces,
+            "(%u variants queued, %u built); screen pass ran in %u of %u scene batches that wanted it\n", (unsigned long long)s_d3d.frame_count, lt, s_plc_n, s_plc_faces,
             s_plc_lost ? " (more not kept)" : "", s_plc_z >= 0 && s_plc_have ? s_zeta[s_plc_z].hw : 0,
             s_plc_z >= 0 && s_plc_have ? s_zeta[s_plc_z].hh : 0, ed, sk, un, s_pl_v_ready, s_pl_v_wait,
-            s_pl_v_queued, s_pl_v_done);
+            s_pl_v_queued, s_pl_v_done, s_pls_ran, s_pls_seen);
 }
 
 /* The debug view's pipeline (RSX_LIGHT_SHADOWS_VIEW=1): the atlas sampled as depth, one

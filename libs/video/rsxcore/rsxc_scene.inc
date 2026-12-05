@@ -89,9 +89,10 @@ static int knob_jitter(void);
 static int knob_ao(void);
 static int taa_wants(void);   /* (rsxc_taa.inc: TAA needs the cameras) */
 static int knob_cs(void);
+static int pls_on(void);   /* (rsxc_plscreen.inc: the light shadows' screen pass needs the cameras) */
 
 /* Whether draws note their cameras: some pass or the log wants the scene. */
-static int sc_on(void) { return knob_scene_log() > 0 || knob_jitter() > 0 || knob_ao() > 0 || taa_wants() || knob_cs() > 0; }
+static int sc_on(void) { return knob_scene_log() > 0 || knob_jitter() > 0 || knob_ao() > 0 || taa_wants() || knob_cs() > 0 || pls_on(); }
 
 /* vp_record_cb, for a new bank: its camera's place in this batch's list (+1),
  * or 0 when c0-c3 are plainly no perspective camera (row 3's xyz not a unit
