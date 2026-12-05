@@ -140,7 +140,7 @@ static u32 up_lod_pct(const D3D12DrawRecord* dr)
 /* An upscaler (FSR, DLSS) that has run this batch and not yet landed: its
  * picture is in s_ffx.tex[1], ow x oh, fp16 T's format (up_land). */
 static struct {
-    int pend, fp16;
+    int pend, fp16, pq;
     u32 ow, oh;
 } s_up;
 
