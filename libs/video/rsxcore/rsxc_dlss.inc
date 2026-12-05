@@ -46,7 +46,8 @@
  * RSX_DLSS_DIR=<folder> (the bridge's and the model's place); RSX_DLSS_DATA=
  * <folder> (NGX's log and cache; default the same folder); RSX_DLSS_JSIGN=-1
  * (tests: both jitter offsets flipped, 2: x only, 3: y only); RSX_DLSS_LOG=1
- * (every 600 runs, =n: every n: runs, resets, failures); RSX_DLSS_LDR (bit 1:
+ * (every 600 runs, =n: every n: runs, resets, failures); RSX_DLSS_LDR (default 1;
+ * =0: the old linear colour with IsHDR off; bit 1:
  * an RGBA8 T goes to DLSS as the game wrote it, sRGB encoded, not linear, the
  * guide's LDR input; bit 2: and without AutoExposure, which LDR does not need;
  * bit 4: the linear colour with IsHDR set, the guide's other way for it).
@@ -291,7 +292,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     if (gen != ps3_env_gen) {
         gen = ps3_env_gen;
         jsign = ps3_env_int("RSX_DLSS_JSIGN", 1);
-        ldrk = ps3_env_int("RSX_DLSS_LDR", 0);
+        ldrk = ps3_env_int("RSX_DLSS_LDR", 1);
     }
     /* RGBA8 T: the guide's LDR input is the colour as the game wrote it (perceptual, sRGB), with IsHDR off */
     const int pq = !fp16 && (ldrk & 1);
