@@ -5,6 +5,7 @@
  *   cmake --build build --target test_rsx_fg_auto && ctest --test-dir build -R rsx_fg_auto
  */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
