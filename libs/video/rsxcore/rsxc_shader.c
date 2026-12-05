@@ -1461,7 +1461,11 @@ int rsxc_shader_hlsl(int fragment, const u8* ucode, u32 ucode_len, u32 vp_start_
         u8* buf = (u8*)calloc(1, RSX_FP_MAX_BYTES);
         if (!buf) return 0;
         memcpy(buf, ucode, ucode_len < RSX_FP_MAX_BYTES ? ucode_len : RSX_FP_MAX_BYTES);
-        int n = fp_build_hlsl(buf, exp32, cube_mask, d2c_mask, out, cap, 0, 0, rsxc_light_mode() != 0);
+        /* (Never the receiver edit: the start's passes and the index make the
+         * plain texts, which a lit draw takes while its edited one builds in
+         * the background; they would otherwise be missing, and the draw would
+         * compile them on the spot. The edited ones come from the manifest.) */
+        int n = fp_build_hlsl(buf, exp32, cube_mask, d2c_mask, out, cap, 0, 0, 0);
         free(buf);
         /* 3: as a draw without a depth test on a scaled target has it (the
          * sprite-edge clamp, vp_get_fp_pso). */
