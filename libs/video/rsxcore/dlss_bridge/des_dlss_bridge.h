@@ -87,9 +87,9 @@ const char* des_dlss_why(void);
  * after a start that worked). An optional export: a bridge built before it is not asked for it (the renderer then
  * reads des_dlss_why's text). Not a version change: nothing else about the calls moved. */
 #define DES_DLSS_WHY_NONE   0
-#define DES_DLSS_WHY_START  1   /* NGX did not start, or no capability list: the log has its code */
+#define DES_DLSS_WHY_START  1   /* NGX did not start, no capability list, or DLSS is not available for a reason NGX does not call the card */
 #define DES_DLSS_WHY_DRIVER 2   /* the graphics driver is too old for DLSS */
-#define DES_DLSS_WHY_GPU    3   /* NGX started and this graphics card has no DLSS (not an RTX card) */
+#define DES_DLSS_WHY_GPU    3   /* NGX started and says this graphics card does not support DLSS (FeatureNotSupported) */
 int des_dlss_why_code(void);
 
 #ifdef __cplusplus

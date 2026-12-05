@@ -69,6 +69,8 @@ static struct {
     int           load;                /* 0 not tried, 1 ready (bridge loaded, NGX started), -1 no files (looked for
                                         * again after a setenv), -2 the bridge or NGX said no (not again) */
     unsigned      lgen;                /* ps3_env_gen when it was -1 */
+    wchar_t       miss[FFX_PATH_MAX];  /* the bridge the load found missing (up_appeared: looked at again) */
+    unsigned      mtick;
     HMODULE       mod;
     wchar_t       dir[FFX_PATH_MAX], data[FFX_PATH_MAX];   /* NGX keeps pointers to them */
     DlssApiFn     api;
@@ -135,6 +137,7 @@ static void dlss_dirs(void)
 static int dlss_load(void* dev)
 {
     if (s_dl.load == -1 && s_dl.lgen != ps3_env_gen) s_dl.load = 0;   /* a setenv since: look again */
+    if (s_dl.load == -1 && up_appeared(s_dl.miss, &s_dl.mtick)) s_dl.load = 0;   /* the files came */
     if (s_dl.load) return s_dl.load > 0;
     s_dl.load = -1;
     s_dl.lgen = ps3_env_gen;
@@ -167,6 +170,10 @@ static int dlss_load(void* dev)
             if (s_dl.mod) { FreeLibrary(s_dl.mod); s_dl.mod = NULL; }
             printf("[DLAA] no DLSS bridge (%ls) in %s: TAA instead\n", DLSS_DLL_BRIDGE, u);
             s_up_why_dlss = UP_WHY_FILES;
+            _snwprintf(s_dl.miss, FFX_PATH_MAX, L"%ls\\%ls", s_dl.dir, DLSS_DLL_BRIDGE);
+            s_dl.miss[FFX_PATH_MAX - 1] = 0;
+            if (!s_dl.dir[0] || GetFileAttributesW(s_dl.miss) != INVALID_FILE_ATTRIBUTES) s_dl.miss[0] = 0;
+            s_dl.mtick = (unsigned)GetTickCount() | 1u;
             return 0;
         }
         if (s_dl.api() != DES_DLSS_API) {
