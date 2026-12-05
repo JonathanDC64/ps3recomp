@@ -233,7 +233,7 @@ static void rf_vp_pass(RfJob* const j)
                 if (ui_t >= 0 && ui_before > 0) {   /* (a 2D frame splits at op 0) */
                     if (ao_before >= 0 && ui_before < (u32)ao_before) ui_before = (u32)ao_before;
                     if (mb_at != ~0u && ui_before <= mb_at) ui_before = mb_at + 1;
-                    if (ui_before >= j->n) ui_t = -1;
+                    if (ui_before >= j->n) { ui_t = -1; s_ui_why = "the split comes after the batch's last op"; }
                 }
                 if (ui_t >= 0 || j->n >= AA_MIN_SCENE)   /* (not the one-op batches) */
                     ui_log(ui_t, ui_before, j->n);
