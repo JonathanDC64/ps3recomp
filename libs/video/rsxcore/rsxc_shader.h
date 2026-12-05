@@ -82,7 +82,10 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max);
  *  rsxc_fp_build_hlsl   fp_build_hlsl: a fragment program's text, its
  *                       inline constants from b1 (ucode readable for
  *                       RSX_FP_MAX_BYTES); note = 1 records the variant in
- *                       fp_variants.txt. Returns the instruction count.
+ *                       fp_variants.txt; ls = 1 makes the light shadows'
+ *                       receiver edit where the program has one (RSX_LIGHT_SHADOWS,
+ *                       below; its text then has pl_cube_vis). Returns the
+ *                       instruction count.
  *  rsxc_fp_baked        1 if the last one had more constants than b1 holds
  *                       (baked into its text).
  *  rsxc_fp_inject_uvclamp  the pixel half of the sprite-edge clamp; 0 leaves
@@ -101,7 +104,7 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max);
  *                       write-back's RSX_WRITE_COLOR_LOG): entry i into
  *                       *ea and *len; returns how many there are. */
 int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
-                       char* hlsl, size_t cap, u32 fp_addr, int note);
+                       char* hlsl, size_t cap, u32 fp_addr, int note, int ls);
 int rsxc_fp_baked(void);
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap);
 const char* rsxc_uvclamp_gs_hlsl(size_t* len);
@@ -117,6 +120,39 @@ int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);
 u32 rsxc_fp_units_at(u32 off);
 int rsxc_fp_seen(int i, u32* ea, u32* len);
+
+/* RSX_LIGHT_SHADOWS (rsxc_pl.inc): the host's table of the fragment programs
+ * with point lights, by rsx_fp_code_hash; k[i] = light i's fp_constants
+ * indices: its two position slots (xyz position, w falloff scale) and its two
+ * colour slots (xyz colour, w falloff end).
+ *  rsxc_light_row_make   one program's row, from its ucode (usz bytes) and,
+ *                        for each of its n lights (1-4), the ucode byte
+ *                        offsets of those four inline constants. 0 when an
+ *                        offset is not one of the program's constants.
+ *  rsxc_light_table_set  the table (copied), once, before rendering starts;
+ *                        a later call is ignored. With none, the knob does
+ *                        nothing.
+ *  rsxc_light_table_size / rsxc_light_lookup  its size; a program's row (n, or
+ *                        0 when it has none).
+ *  rsxc_light_edited     1 when the program's text has the receiver edit (it
+ *                        is skipped for a program that uses unit 15 or more
+ *                        than 124 constants): only then do its draws get the
+ *                        atlas and the cubes' lights.
+ *  rsxc_light_wants      1 when a draw of the program should ask for the
+ *                        edited text (it has a row, and the edit has not been
+ *                        skipped or failed for it).
+ *  rsxc_light_stats      the table's programs with the edit made / skipped or
+ *                        failed / not tried yet. */
+typedef struct rsxc_light_row { uint32_t hash; uint8_t n; uint8_t k[4][4]; } rsxc_light_row;
+int rsxc_light_row_make(const uint8_t* ucode, uint32_t usz, int n, const uint32_t (*offs)[4], rsxc_light_row* out);
+void rsxc_light_table_set(const rsxc_light_row* rows, uint32_t n);
+int rsxc_light_table_size(void);
+int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4]);
+int rsxc_light_edited(uint32_t hash);
+int rsxc_light_wants(uint32_t hash);
+void rsxc_light_stats(int* edited, int* skipped, int* untried);
+int rsxc_light_mode(void);    /* RSX_LIGHT_SHADOWS, 0-2; 0 without a table */
+extern int rsxc_pl_spread;   /* the soft edge's points: 9, or 4 on integrated GPUs */
 
 /* A vertex program as the state holds it at its transform program start. */
 typedef struct rsxc_vs_program {
