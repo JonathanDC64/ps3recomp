@@ -217,6 +217,7 @@ static int ffx_load(void)
         char u[FFX_PATH_MAX * 3];
         ffx_utf8(dir, u, sizeof u);
         printf("[FSR] no AMD FidelityFX files in %s: TAA instead\n", u);
+        s_up_why_fsr = UP_WHY_FILES;
         return 0;
     }
     s_ffx.load = 1;
@@ -272,6 +273,7 @@ static int ffx_version(void* dev)
     if (best < 0) {
         printf("[FSR] the FidelityFX upscaler has no version %s* (query code %u, %u listed): TAA instead\n",
                want, (unsigned)rc, (unsigned)n);
+        s_up_why_fsr = UP_WHY_FILES;
     } else {
         s_ffx.ver_id = ids[best];
         snprintf(s_ffx.ver_name, sizeof s_ffx.ver_name, "%s", names[best]);
@@ -344,6 +346,7 @@ static int ffx_context(void* dev, u32 w, u32 h, u32 ow, u32 oh, u32 fl)
             printf("[FSR] the FidelityFX context could not be made (code %u) at %ux%u -> %ux%u: TAA instead\n",
                    (unsigned)rc, w, h, ow, oh);
         }
+        s_up_why_fsr = UP_WHY_START;
         return 0;
     }
     s_ffx.ctx = ctx;
@@ -383,6 +386,7 @@ static int ffx_ready(void)
     sc_shader_drop(&pl); sc_shader_drop(&po);
     if (!s_ffx.lin.v || !s_ffx.out[0].v || !s_ffx.out[1].v) {
         printf("[FSR] the passes could not be made: TAA instead\n");
+        s_up_why_fsr = UP_WHY_START;
         return 0;
     }
     s_ffx.pfail = 0;
@@ -430,7 +434,7 @@ static int ffx_targets(u32 w, u32 h, u32 ow, u32 oh)
     s_ffx.tw = w; s_ffx.th = h; s_ffx.tow = ow; s_ffx.toh = oh;
     s_ffx.lvalid = 0;
     s_ffx.tmade = ffx_tex_make(0, w, h) && ffx_tex_make(1, ow, oh);
-    if (!s_ffx.tmade) printf("[FSR] no %ux%u -> %ux%u targets: TAA instead\n", w, h, ow, oh);
+    if (!s_ffx.tmade) { printf("[FSR] no %ux%u -> %ux%u targets: TAA instead\n", w, h, ow, oh); s_up_why_fsr = UP_WHY_START; }
     return s_ffx.tmade;
 }
 
@@ -630,6 +634,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
             printf("[FSR] the FidelityFX dispatch failed (code %u) at %ux%u -> %ux%u: TAA instead\n", (unsigned)rc, w, h, uw, uh);
         }
         s_ffx.dfail = 1;
+        s_up_why_fsr = UP_WHY_START;
         s_ffx.dw = w; s_ffx.dh = h; s_ffx.dow = uw; s_ffx.doh = uh;
         zeta_transition(sc->z, zst);
         if (vel) mvt_state(c, vst);
@@ -649,6 +654,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     if (vel) mvt_state(c, vst);
     s_taa.hok = 1;
     s_taa.by = 4;
+    s_up_why_fsr = UP_WHY_NONE;
     s_ffx.lvalid = 1;
     s_ffx.lw = w; s_ffx.lh = h; s_ffx.low = uw; s_ffx.loh = uh; s_ffx.lfmt = r->dxgi;
     return 1;

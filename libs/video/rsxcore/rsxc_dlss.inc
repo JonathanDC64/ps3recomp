@@ -63,6 +63,7 @@ typedef int         (*DlssEvalFn)(const DesDlssEval*);
 typedef void        (*DlssReleaseFn)(void);
 typedef void        (*DlssShutdownFn)(void*);
 typedef const char* (*DlssWhyFn)(void);
+typedef int         (*DlssWhyCodeFn)(void);
 
 static struct {
     int           load;                /* 0 not tried, 1 ready (bridge loaded, NGX started), -1 no files (looked for
@@ -77,6 +78,7 @@ static struct {
     DlssReleaseFn release;
     DlssShutdownFn shutdown;
     DlssWhyFn     why;
+    DlssWhyCodeFn why_code;            /* none in a bridge built before it */
     int           feat;                /* a feature is there, made for fw x fh -> fow x foh (fpct: the quality) and ffl */
     u32           fw, fh, fow, foh, fpct, ffl;
     int           used;                /* the feature was made or run on a command list ... */
@@ -92,6 +94,15 @@ static struct {
     LARGE_INTEGER t_last;
     u32           runs, resets, fails, lines;
 } s_dl;
+
+/* UP_WHY_* for a start that the bridge refused: its code (DES_DLSS_WHY_*, -1 from a bridge that has none: its text
+ * says, for the one answer the player can do something about). */
+static int dlss_why_of(int code, const char* text)
+{
+    if (code == DES_DLSS_WHY_DRIVER || (code < 0 && text && strstr(text, "too old"))) return UP_WHY_DRIVER;
+    if (code == DES_DLSS_WHY_GPU) return UP_WHY_GPU;
+    return UP_WHY_START;
+}
 
 /* The folder the bridge and the model are in, in s_dl.dir (and the data folder). */
 static void dlss_dirs(void)
@@ -139,6 +150,7 @@ static int dlss_load(void* dev)
             if (!s_dl.mod && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_MOD_NOT_FOUND) {
                 printf("[DLAA] the DLSS bridge in %s cannot load: it needs the Microsoft Visual C++ 2015-2022 "
                        "runtime (x64): TAA instead\n", u);
+                s_up_why_dlss = UP_WHY_RUNTIME;
                 return 0;
             }
         }
@@ -154,6 +166,7 @@ static int dlss_load(void* dev)
         if (!s_dl.mod || !s_dl.api || !s_dl.init || !s_dl.create || !s_dl.eval || !s_dl.release || !s_dl.shutdown || !s_dl.why) {
             if (s_dl.mod) { FreeLibrary(s_dl.mod); s_dl.mod = NULL; }
             printf("[DLAA] no DLSS bridge (%ls) in %s: TAA instead\n", DLSS_DLL_BRIDGE, u);
+            s_up_why_dlss = UP_WHY_FILES;
             return 0;
         }
         if (s_dl.api() != DES_DLSS_API) {
@@ -161,11 +174,14 @@ static int dlss_load(void* dev)
             FreeLibrary(s_dl.mod);
             s_dl.mod = NULL;
             s_dl.load = -2;
+            s_up_why_dlss = UP_WHY_FILES;
             return 0;
         }
+        s_dl.why_code = (DlssWhyCodeFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_why_code");   /* (optional: an older bridge has none) */
     }
     if (!s_dl.init(dev, s_dl.dir, s_dl.data)) {
         printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
+        s_up_why_dlss = dlss_why_of(s_dl.why_code ? s_dl.why_code() : -1, s_dl.why());
         s_dl.load = -2;
         return 0;
     }
@@ -208,6 +224,7 @@ static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 f
             said = 1;
             printf("[DLAA] the DLSS feature could not be made at %ux%u -> %ux%u: %s: TAA instead\n", w, h, ow, oh, s_dl.why());
         }
+        s_up_why_dlss = UP_WHY_START;
         return 0;
     }
     s_dl.feat = 1;
@@ -350,6 +367,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
             printf("[DLAA] the DLSS call failed at %ux%u -> %ux%u: %s: TAA instead\n", w, h, uw, uh, s_dl.why());
         }
         s_dl.dfail = 1;
+        s_up_why_dlss = UP_WHY_START;
         s_dl.dw = w; s_dl.dh = h; s_dl.dow = uw; s_dl.doh = uh;
         if (vel) mvt_state(c, vst);
         s_dl.lvalid = 0;
@@ -365,6 +383,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     if (vel) mvt_state(c, vst);
     s_taa.hok = 1;
     s_taa.by = 5;
+    s_up_why_dlss = UP_WHY_NONE;
     s_dl.lvalid = 1;
     s_dl.lw = w; s_dl.lh = h; s_dl.low = uw; s_dl.loh = uh; s_dl.lfmt = r->dxgi;
     return 1;
@@ -405,12 +424,39 @@ static void dlss_shutdown(void)
     if (s_dl.load == 1) s_dl.load = 0;
 }
 
+#if defined(RC_UP_D3D12)
+/* For a menu (the port declares them under _WIN32; the D3D12 renderer's, as rsxc_fg_why is):
+ * why the upscaler RSX_AA names (4 FSR 3.1, 5 DLSS) is not running, as UP_WHY_* (rsxc_up.inc): 0 when it is, when none
+ * is named, or before it was first asked for (TAA runs in its place while it is not). */
+int rsxc_up_why(void)
+{
+    const int m = aa_mode();
+    if (m != 4 && m != 5) return UP_WHY_NONE;
+    if (m == 4 ? !rc_be_ffx : !rc_be_dlss) return UP_WHY_BACKEND;
+    return m == 4 ? s_up_why_fsr : s_up_why_dlss;
+}
+
+/* The words for a code, plain, to read after "<engine> is not running: " ("" for none). */
+const char* rsxc_up_why_text(int why)
+{
+    switch (why) {
+    case UP_WHY_BACKEND: return "it needs the D3D12 renderer";
+    case UP_WHY_FILES:   return "its files are missing";
+    case UP_WHY_RUNTIME: return "the Microsoft Visual C++ runtime it needs is missing";
+    case UP_WHY_GPU:     return "this graphics card cannot run it (it needs an NVIDIA RTX card)";
+    case UP_WHY_DRIVER:  return "the graphics driver is too old for it: update the driver";
+    case UP_WHY_START:   return "it could not start (the log says why)";
+    default:             return "";
+    }
+}
+#endif
+
 #else  /* !_WIN32 */
 
 static void dlss_shutdown(void) {}
 static int up_engine_ok(void) { return 0; }
 static int up_engine_tried(void) { return 1; }
-static void up_forget(void) {}
+static void up_forget(void) { (void)s_up_why_fsr; (void)s_up_why_dlss; }
 
 static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok,
                     u32 ow, u32 oh)
