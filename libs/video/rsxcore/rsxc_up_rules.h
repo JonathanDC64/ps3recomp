@@ -152,4 +152,18 @@ static inline UprOut upr_decide(const UprIn* in)
     return o;
 }
 
+/* For a menu's notes, before the game runs (rsxc_up_rule_fg_why): the rules for these choices alone, with the engine taken
+ * as ready, the renderer D3D12 and a fixed 2x (so the display does not matter): FG_WHY_NONE, FG_WHY_HDR or FG_WHY_NO_AA. */
+static inline int upr_fg_rule(int maker, int aa, int hdr)
+{
+    UprIn in;
+    memset(&in, 0, sizeof in);
+    in.aa = aa;
+    in.fg = maker;
+    in.fg_mult = 2;
+    in.hdr = hdr;
+    in.d3d12 = in.fg_gpu = in.fg_files = 1;
+    return upr_decide(&in).fg_why;
+}
+
 #endif

@@ -274,6 +274,14 @@ int main(void)
         assert(o.fg_run == 0 && o.fg_why == FG_WHY_NONE && !counter(&in, &o, 60)[0]);
     }
 
+    /* the menu's question (upr_fg_rule): HDR first, then the AA; FSR takes TAA, DLSS does not */
+    for (int aa = 0; aa <= 5; aa++)
+        for (int fg = 0; fg <= 2; fg++) {
+            assert(upr_fg_rule(fg, aa, 1) == (fg ? FG_WHY_HDR : FG_WHY_NONE));
+            assert(upr_fg_rule(fg, aa, 0) == (fg && !upr_fg_takes(fg, aa) ? FG_WHY_NO_AA : FG_WHY_NONE));
+        }
+    assert(upr_fg_rule(FG_MAKER_FSR, UPR_AA_TAA, 0) == FG_WHY_NONE && upr_fg_rule(FG_MAKER_DLSS, UPR_AA_TAA, 0) == FG_WHY_NO_AA);
+
     if (sweep()) return 1;
     printf("rsx_up_rules: ok\n");
     return 0;

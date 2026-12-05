@@ -1086,6 +1086,11 @@ int rsxc_fg_why(void)
 /* The words for a code, plain (for the "why" line). */
 const char* rsxc_fg_why_text(int why) { return fg_why_text(why); }   /* (rsxc_up_rules.h) */
 
+/* For the Frame generation row's notes (the port declares it under _WIN32), before the game runs with these choices: the
+ * rules alone (upr_fg_rule, rsxc_up_rules.h) for engine maker (FG_MAKER_*), RSX_AA aa and HDR output: FG_WHY_NONE,
+ * FG_WHY_HDR or FG_WHY_NO_AA. The same rules the counter's line and the [FG] log come from. */
+int rsxc_up_rule_fg_why(int maker, int aa, int hdr) { return upr_fg_rule(maker, aa, hdr); }
+
 /* For the frame rate counter (the port declares them under _WIN32): the engine chosen in Settings now, FG_MAKER_*
  * (rsxc_fg_auto.h): 0 when frame generation is Off, the engine that is asked for otherwise (running or not). */
 int rsxc_fg_maker(void) { return fg_engine(); }
