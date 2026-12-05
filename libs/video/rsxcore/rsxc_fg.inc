@@ -243,6 +243,7 @@ static struct {
     int        sl_feat;    /* the DLSS-G plugin is loaded (Streamline's start loads it; des_sl_feature) */
     int        old_kind;   /* the engine going (FG_*): DLSS-G's plugin unloads once its swap chain is released */
     int        made;       /* a make function ran in this replace: the old swap chain is gone */
+    int        bg_said;    /* RSX_DLSS_BG: the thread's Streamline start failed and said why: the switch adds no line */
 } s_fgsw = { -1 };
 
 /* The frames frame generation has made since the start: the game's frame rate
@@ -1140,6 +1141,9 @@ static int fg_repaint_held(void)
     return s_fgm.held >= 2 && s_fgm.why == FG_WHY_NONE && s_fgm.front;
 }
 
+/* RSX_FG_LOG for sl_log while sl_prepare_run runs (-1: read the knob; it may run on RSX_DLSS_BG's thread). */
+static volatile int s_sl_start_lg = -1;
+
 /* Streamline's lines: its errors, and all of them with RSX_SL_LOG=1 (its
  * warnings are many and harmless: plugins found twice, a note per state read). */
 static void sl_log(int level, const char* msg)
@@ -1147,10 +1151,15 @@ static void sl_log(int level, const char* msg)
     if (!msg || !*msg) return;
     if (level < 2 && !s_sl.verbose) {
         /* RSX_FG_LOG=1: the warnings about what is tagged where (extents, the back buffer's rectangle, the HUD-less
-         * picture) pass too: the line that tells a mismatch of the picture's rectangle from another cause. */
+         * picture) pass too: the line that tells a mismatch of the picture's rectangle from another cause. During
+         * sl_prepare_run the value it was given (the thread of RSX_DLSS_BG reads no environment). */
         static int lg = -1;
-        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
-        if (lg <= 0 || !(strstr(msg, "xtent") || strstr(msg, "ubrect") || strstr(msg, "udless") || strstr(msg, "HUD") ||
+        int l = s_sl_start_lg;
+        if (l < 0) {
+            PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+            l = lg;
+        }
+        if (l <= 0 || !(strstr(msg, "xtent") || strstr(msg, "ubrect") || strstr(msg, "udless") || strstr(msg, "HUD") ||
                          strstr(msg, "ackbuffer") || strstr(msg, "back buffer") || strstr(msg, "resolution")))
             return;
     }
@@ -1381,19 +1390,30 @@ typedef struct {
     wchar_t dir[FFX_PATH_MAX];
     wchar_t logdir[FFX_PATH_MAX];   /* RSX_SL_LOGDIR=<folder>: Streamline writes its own sl.log there (verbose with RSX_SL_LOG=1) */
     int     verbose;
+    int     fglog;                  /* RSX_FG_LOG, for sl_log while the start runs */
 } SlArgs;
 
 static void sl_args(SlArgs* a)
 {
     sl_dir(a->dir);
     a->verbose = ps3_env_int("RSX_SL_LOG", 0) > 0;
+    a->fglog = ps3_env_int("RSX_FG_LOG", 0);
     a->logdir[0] = 0;
     const char* const le = getenv("RSX_SL_LOGDIR");
     if (le && *le && MultiByteToWideChar(CP_UTF8, 0, le, -1, a->logdir, FFX_PATH_MAX) <= 0) a->logdir[0] = 0;
 }
 
 /* sl_prepare's work: the files, the start, the device. 1 when it is up, else the reason said, 0. */
+static int sl_prepare_body(const SlArgs* a, void* dev);
 static int sl_prepare_run(const SlArgs* a, void* dev)
+{
+    s_sl_start_lg = a->fglog > 0 ? a->fglog : 0;
+    const int r = sl_prepare_body(a, dev);
+    s_sl_start_lg = -1;
+    return r;
+}
+
+static int sl_prepare_body(const SlArgs* a, void* dev)
 {
     const wchar_t* const dir = a->dir;
     char u8[FFX_PATH_MAX * 3];
@@ -1440,6 +1460,7 @@ static int sl_prepare_run(const SlArgs* a, void* dev)
 static int sl_prepare(void)
 {
     const int bg = dlss_bg_sl_take();
+    s_fgsw.bg_said = bg == 2;
     if (bg) return bg == 1;
     dlss_bg_sl_idle();   /* (the thread's NGX start, if it is on one, ends first: NGX and Streamline are not called at once) */
     if (s_sl.mod) return 1;
@@ -2369,8 +2390,10 @@ static void fg_switch(void)
     }
     /* the new engine's files first: a failure leaves everything as it was */
     if ((knob == 1 && !fg_ffx_ready()) || (knob == 2 && !sl_prepare())) {
-        printf("[FG] not switched to %s: it cannot start here (tried again after the next change of a setting)\n",
-               fg_engine_name(knob));
+        if (!s_fgsw.bg_said)   /* (the thread's start already said why) */
+            printf("[FG] not switched to %s: it cannot start here (tried again after the next change of a setting)\n",
+                   fg_engine_name(knob));
+        s_fgsw.bg_said = 0;
         s_fgsw.failed = knob;
         s_fgsw.retry = 1;
         s_fgsw.failed_gen = ps3_env_gen;
