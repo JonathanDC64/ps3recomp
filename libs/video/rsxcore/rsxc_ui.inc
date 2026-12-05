@@ -63,6 +63,8 @@ static int ui_mode(void)
     return s_ui_mode;
 }
 static int ui_on(void) { return ui_mode() != 0; }
+/* RSX_UI_NET=0 (live): the safety net off, for an A/B (ui_net). */
+static int knob_ui_net(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_UI_NET", 1)); return v; }
 static int knob_ui_log(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_UI_LOG", 1)); return v; }
 
 /* The display buffers' size: the render scale's (today's), or the UI's. */
@@ -281,6 +283,60 @@ static int ui_pick(const D3D12DrawRecord* draws, u32 ndraws, int aa_t, u32 aa_be
     }
     *before = b;
     return t;
+}
+
+/* The safety net. A presented batch whose display copy (the last draw into a
+ * display buffer) samples a frame-sized target that is still at the render
+ * scale after this batch's draws would put it into the larger display buffer
+ * 1:1: the picture cut to the render-scaled top-left, the rest black. Whatever
+ * the pick above found (or refused), that never goes out: T is scaled into
+ * T' right before the display copy (a plain linear scale, no upscaler).
+ * Returns T's slot and *before (the display copy's op), or -1. */
+static int ui_net(const D3D12DrawRecord* draws, u32 ndraws, u32* before)
+{
+    const u32 n = ndraws < MAX_DRAWS ? ndraws : MAX_DRAWS;
+    int t = -1;
+    u32 dc = 0;
+    if (!knob_ui_net()) return -1;
+    for (u32 d = n; d-- > 0; ) {
+        const D3D12DrawRecord* dr = &draws[d];
+        if (!dr->is_vp || dr->is_clear || dr->rt_off || !(dr->cmask & 7u)) continue;
+        u64 best = 0;
+        for (int u = 0; u < RSX_FP_UNITS; u++) {
+            const int s = dr->tex_rt[u];
+            if (s < 0) continue;
+            const u64 a = (u64)s_d3d.off_rt[s].w * s_d3d.off_rt[s].h;
+            if (a > best) { best = a; t = s; }
+        }
+        if (t >= 0) { dc = d; break; }
+    }
+    if (t < 0) return -1;
+    const OffRT* T = &s_d3d.off_rt[t];
+    if ((u64)T->w * T->h * 2u < (u64)s_d3d.width * s_d3d.height) return -1;   /* not frame-sized: a picture in a picture */
+    if (T->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && T->dxgi != GPU_FORMAT_R16G16B16A16_FLOAT) return -1;
+    if (off_rt_own_hw(T) == s_d3d.host_w && off_rt_own_hh(T) == s_d3d.host_h) return -1;   /* at the display's size anyway */
+    int back = 0;   /* a draw into it before the copy brings a slot at T' back to T */
+    for (u32 d = 0; d < dc && !back; d++)
+        if (draws[d].is_vp && !draws[d].is_clear && draws[d].rt_off == T->off) back = 1;
+    if (T->ui_in && !back) return -1;   /* already at the display's size */
+    *before = dc;
+    return t;
+}
+
+static void ui_net_log(int t, u32 before, u32 n, int by_pick)
+{
+    const int lv = knob_ui_log();
+    if (lv <= 0) return;
+    static int said_sz[4];
+    static u32 said_w, said_h;
+    if (lv == 1) {   /* once per change of the picture's size, as the split line */
+        if (said_w == s_d3d.host_w && said_h == s_d3d.host_h && said_sz[0] == t && said_sz[1] == by_pick) return;
+        said_w = s_d3d.host_w; said_h = s_d3d.host_h; said_sz[0] = t; said_sz[1] = by_pick;
+    }
+    printf("[UI] safety net: T=0x%08X %ux%u (host %ux%u) would reach the display buffers (%ux%u) at the render scale; "
+           "scaled before its display copy at op %u of %u (%s)%c", s_d3d.off_rt[t].off, s_d3d.off_rt[t].w, s_d3d.off_rt[t].h,
+           off_rt_own_hw(&s_d3d.off_rt[t]), off_rt_own_hh(&s_d3d.off_rt[t]), s_d3d.host_w, s_d3d.host_h, before, n,
+           by_pick ? "the pick split another target: not scaled" : *s_ui_why ? s_ui_why : "the pick found no split", 10);
 }
 
 static void ui_log(int t, u32 before, u32 n)
