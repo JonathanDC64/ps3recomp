@@ -24,7 +24,7 @@
  * rsxc_plcube.inc draws them again into a cube around each light. */
 #define PL_MAX_LIGHTS 4
 #define PL_ID_K       124   /* fp_constants[124 + i]: the colour and end of cube i's light (rsxc_shader.c) */
-typedef struct { float v[8]; u32 draws; } PlLight;   /* p.xyz, scale, c.xyz, end */
+typedef struct { float v[8]; u32 draws, age, seen; } PlLight;   /* p.xyz, scale, c.xyz, end; age, seen: pl_hold's */
 static PlLight s_pl_l[96];
 static u32 s_pl_nl, s_pl_last_slot = ~0u;
 
@@ -156,7 +156,7 @@ static void pl_note(u32 foff)
         if (j == s_pl_nl) {
             if (s_pl_nl == sizeof s_pl_l / sizeof s_pl_l[0]) continue;
             memcpy(s_pl_l[j].v, v, sizeof v);
-            s_pl_l[j].draws = 0;
+            s_pl_l[j].draws = s_pl_l[j].age = s_pl_l[j].seen = 0;
             s_pl_nl++;
         }
         s_pl_l[j].draws++;
