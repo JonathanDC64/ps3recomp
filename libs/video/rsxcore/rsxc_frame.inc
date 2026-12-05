@@ -96,6 +96,7 @@ static void rf_vp_pass(RfJob* const j)
     const gpu_pass disp_pass = j->disp_pass;
     D3D12DrawRecord* const draws = j->draws;
     RF_CP(5);
+    if (j->present) up_presented();   /* (up_drew's clock: every presented batch, a 2D one too) */
     /* VP pass: real decompiled vertex program + atlas alpha-test PS. Feeds raw
      * float4 attrib0 from vp_vb and the vp_c[] constant bank. */
     if (s_d3d.vp_ready && j->n > 0) {
@@ -315,9 +316,15 @@ static void rf_vp_pass(RfJob* const j)
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if ((taa && ((aa_mode() == 4 && !up_skip && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
-                                 (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
-                                 taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok))) || aa_run_rt(aa_t)) rebind = 1;
+                    int ran = 0;   /* the engine that ran (up_drew: 3 TAA, 4 FSR, 5 DLSS, or aa_mode's 1 or 2) */
+                    if (taa) {
+                        if (aa_mode() == 4 && !up_skip && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ran = 4;
+                        else if (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ran = 5;
+                        else if (taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) ran = 3;
+                    }
+                    if (!ran && aa_run_rt(aa_t)) ran = aa_mode() == 2 ? 2 : 1;   /* (FXAA where TAA has no camera; SMAA may fall to it) */
+                    if (ran) rebind = 1;
+                    up_drew(ran, ran >= 4 ? up_w : 0, ran >= 4 ? up_h : 0, aa_t);
                     aa_t = -1;
                 }
                 /* RSX_MBLUR: its passes in place of the title's blur (when they
