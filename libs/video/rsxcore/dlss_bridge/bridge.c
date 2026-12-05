@@ -30,6 +30,7 @@ static int                  g_up;       /* NGX started */
 static NVSDK_NGX_Handle*    g_feat;
 static NVSDK_NGX_Parameter* g_params;
 static char                 g_why[96];
+static int                  g_code;     /* DES_DLSS_WHY_* of the last start that failed */
 
 /* "<what> (NGX 0x<code>)" into g_why, by hand: there is no C runtime here. */
 static void why(const char* what, unsigned code)
@@ -61,6 +62,8 @@ EXPORT int des_dlss_api(void) { return DES_DLSS_API; }
 
 EXPORT const char* des_dlss_why(void) { return g_why; }
 
+EXPORT int des_dlss_why_code(void) { return g_code; }
+
 EXPORT int des_dlss_init(void* dev, const wchar_t* ngx_dir, const wchar_t* data_dir)
 {
     if (g_up) return 1;
@@ -76,12 +79,14 @@ EXPORT int des_dlss_init(void* dev, const wchar_t* ngx_dir, const wchar_t* data_
                                                              NVSDK_NGX_Version_API);
     if (r != NVSDK_NGX_Result_Success) {
         why("NGX did not start", (unsigned)r);
+        g_code = DES_DLSS_WHY_START;
         return 0;
     }
     NVSDK_NGX_Parameter* caps = 0;
     r = NVSDK_NGX_D3D12_GetCapabilityParameters(&caps);
     if (r != NVSDK_NGX_Result_Success || !caps) {
         why("NGX has no capability list", (unsigned)r);
+        g_code = DES_DLSS_WHY_START;
         NVSDK_NGX_D3D12_Shutdown1((ID3D12Device*)dev);
         return 0;
     }
@@ -92,10 +97,15 @@ EXPORT int des_dlss_init(void* dev, const wchar_t* ngx_dir, const wchar_t* data_
     NVSDK_NGX_D3D12_DestroyParameters(caps);
     if (need) {
         why_only("the graphics driver is too old for DLSS");
+        g_code = DES_DLSS_WHY_DRIVER;
     } else if (!avail) {
-        why("DLSS is not available on this GPU", (unsigned)init);
+        /* Available is 0 for more than a card without DLSS (NGX could not load its feature, or it could not start it):
+         * only NGX's own "not supported" says the card, anything else is a start that failed */
+        why("DLSS is not available", (unsigned)init);
+        g_code = init == (int)NVSDK_NGX_Result_FAIL_FeatureNotSupported ? DES_DLSS_WHY_GPU : DES_DLSS_WHY_START;
     } else {
         g_up = 1;
+        g_code = DES_DLSS_WHY_NONE;
         return 1;
     }
     NVSDK_NGX_D3D12_Shutdown1((ID3D12Device*)dev);

@@ -30,6 +30,7 @@
 #include "rsxc_ffx.inc"
 #include "rsxc_fg.inc"
 #include "rsxc_dlss.inc"
+#include "rsxc_sharp.inc"   /* (after the engines: it runs behind them) */
 #include "rsxc_mblur.inc"
 #include "rsxc_cs.inc"
 #include "rsxc_bdepth.inc"     /* (before rsxc_frame: bd_reset) */
