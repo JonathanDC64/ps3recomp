@@ -118,6 +118,11 @@ int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended);
 #define RSXC_MV_CUT_COS  0.9063f
 #define RSXC_MV_CUT_STEP 2.0f
 int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened);
+/* RSX_MV_REACH (rsxc_mv.inc's mv_reach; tested in test_mv_cut.c): how far (m) from where a draw stood in the last
+ * scene its match may be: RSXC_MV_JUMP at 60 fps or more, scaled by the time between the two scenes up to twice
+ * that at 30 fps or less (dt in seconds; 0 or less: no time known, the 60 fps reach). */
+#define RSXC_MV_JUMP 5.0f
+float rsxc_mv_reach(double dt);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);

@@ -29,7 +29,8 @@
 #define MV_KEEP_F4    (RSX_MAX_VERTEX_CONSTANTS + 2)   /* constants, posscale, posoffset */
 #define MV_KEEP_BYTES (MV_KEEP_F4 * 16u)
 #define MV_KEEP_MAX   4096u                            /* banks kept a scene (34 MB at most) */
-#define MV_JUMP       5.0f   /* a match further (m) than this from where the draw stood then is another object */
+#define MV_JUMP       RSXC_MV_JUMP   /* a match further (m) than this from where the draw stood then is another object
+                                      * (5 m, at 60 fps; RSX_MV_REACH scales it by the time between scenes: mv_reach) */
 
 typedef struct { u32 key, first, kept; float t[3]; } MvDraw;
 typedef struct {
@@ -43,7 +44,9 @@ static int s_mv_have;        /* the other table is a scene */
 static u32 s_vcb_kept = MV_NONE;    /* the kept copy of bank s_vcb_last's constants, this batch */
 static u32 s_vcb_mvprev = MV_NONE;  /* the last scene's kept bank in s_vcb_last + 1, or none */
 static struct { u64 cand, hit, tie, twin, kept, jump, lost; double t; u32 scenes;
-                u64 res[2][6]; } s_mv_st;   /* res: RSX_MV_LOG's matches by how far off the step, single / copies */
+                u64 res[2][6];
+                u64 beyond[3], thru; } s_mv_st;   /* beyond: matches 5 m or more off, <7.5, <10, more; thru: of them let
+                                                 * through by RSX_MV_REACH */   /* res: RSX_MV_LOG's matches by how far off the step, single / copies */
 static int s_mv_no_target;   /* the velocity target could not be made (mvt_ready): no twins */
 
 static void mv_cm_forget(void);   /* (below) */
@@ -241,6 +244,8 @@ static u32 mv_find(u32 key, u32 first, const float t[3], float* res, u32* copies
  * fastest object seen moved 3.4 m a scene) is none (mv_note), and of draws
  * that took the same match (the same mesh, range and kept bank), all but the
  * nearest are drawn without their twin (mv_claims). */
+static float mv_reach(void);   /* (below, after s_mv_cm) */
+
 static int mv_guard(void)
 {
     static int v = -1;
@@ -268,7 +273,12 @@ static void mv_note(D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 firs
                 const int b = res < 0.01f ? 0 : res < 0.1f ? 1 : res < 0.5f ? 2 : res < 1.0f ? 3 : res < 3.0f ? 4 : 5;
                 s_mv_st.res[cp > 1u][b]++;
                 dr->mv_res = res;
-                if (res >= MV_JUMP && mv_guard()) { dr->mv_prev = MV_NONE; s_mv_st.jump++; }
+                if (res >= MV_JUMP) {
+                    s_mv_st.beyond[res < 7.5f ? 0 : res < 10.0f ? 1 : 2]++;
+                    if (!mv_guard()) {}
+                    else if (res >= mv_reach()) { dr->mv_prev = MV_NONE; s_mv_st.jump++; }
+                    else s_mv_st.thru++;
+                }
             }
         }
         /* Unmatched (new in view): a twin all the same, its last constants
@@ -336,6 +346,7 @@ static struct {
     u32 gap;                         /* batches with no scene since the last scene */
     float m[16]; int m_ok;           /* mv_pick: a far point's last place from this one's (mv_far) */
     u32 bn;                          /* batches ended while RSX_MV was on (this batch is bn + 1) */
+    double st;                       /* when the last scene's batch first had a camera (0: not known) */
     u32 sn;                          /* the number of the last batch that became a scene (0: none):
                                       * the scene this batch's twins measure velocity from */
     double same_s, within_s, mag_s; u32 scenes, cuts, gaps;   /* RSX_MV_LOG */
@@ -359,6 +370,24 @@ static void mv_cm_forget(void)   /* RSX_MV turned on or off: no scene before cou
     s_mv_cm.cut = s_mv_cm.m_ok = 0;   /* (no far-point matrix from before: RfJob's mv_far) */
     s_mv_cm.sn = 0; s_mv_cm.bn++;     /* (no batch before follows on from this one) */
     mv_cm_reset();
+}
+
+/* RSX_MV_REACH (live; 0 off: always MV_JUMP): the guard's reach as a speed, MV_JUMP a 60th of a second, scaled
+ * by the time since the last scene up to twice that at 30 fps (rsxc_mv_reach). Worked out once a batch, at its
+ * first candidate: the time of its camera, or now. */
+static float mv_reach(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_MV_REACH", 0));
+    if (!on) return MV_JUMP;
+    static u32 bn = 0xFFFFFFFFu;
+    static float r = MV_JUMP;
+    if (bn != s_mv_cm.bn) {
+        bn = s_mv_cm.bn;
+        const double now = s_mv_cm.have[s_mv_cur] ? s_mv_cm.t[s_mv_cur] : perf_now();
+        r = rsxc_mv_reach(s_mv_cm.st > 0.0 ? now - s_mv_cm.st : 0.0);
+    }
+    return r;
 }
 
 static void mv_cm_note(const D3D12DrawRecord* dr, const rsx_state* st)
@@ -628,6 +657,7 @@ static void mv_batch_end(void)
     if (s_mv_cm.lok) { memcpy(s_mv_cm.lcam, s_mv_cm.cam[s_mv_cur], sizeof s_mv_cm.lcam); s_mv_cm.lt = s_mv_cm.t[s_mv_cur]; }
     if (b->nq >= MV_SCENE_MIN) {
         s_mv_cm.sn = me;
+        s_mv_cm.st = s_mv_cm.have[s_mv_cur] ? s_mv_cm.t[s_mv_cur] : 0.0;
         mv_cm_scene();
         mvbl_scene();
         qsort(b->d, b->n, sizeof *b->d, mv_cmp);
@@ -664,6 +694,11 @@ static void mv_batch_end(void)
                         s_mv_cm.mag_s / s_mv_cm.scenes, s_mv_cm.cuts, s_mv_cm.gaps, 10);
             fprintf(stderr, "[MV] camera turn a batch, degrees: <0.5 %u, <1 %u, <2 %u, <4 %u, <8 %u, <25 or more %u, a cut %u (%u let through by the rate)%c",
                     s_mv_cm.turn[0], s_mv_cm.turn[1], s_mv_cm.turn[2], s_mv_cm.turn[3], s_mv_cm.turn[4], s_mv_cm.turn[5], s_mv_cm.turn[6], s_mv_cm.widened, 10);
+            fprintf(stderr, "[MV] matches 5 m or more off: <7.5 m %llu, <10 m %llu, more %llu; let through by the reach"
+                    " (RSX_MV_REACH) %llu, dropped %llu%c",
+                    (unsigned long long)s_mv_st.beyond[0], (unsigned long long)s_mv_st.beyond[1],
+                    (unsigned long long)s_mv_st.beyond[2], (unsigned long long)s_mv_st.thru,
+                    (unsigned long long)s_mv_st.jump, 10);
             memset(s_mv_cm.turn, 0, sizeof s_mv_cm.turn); s_mv_cm.widened = 0;
             s_mv_cm.scenes = s_mv_cm.cuts = s_mv_cm.gaps = 0; s_mv_cm.same_s = s_mv_cm.within_s = s_mv_cm.mag_s = 0.0;
             memset(&s_mv_st, 0, sizeof s_mv_st);

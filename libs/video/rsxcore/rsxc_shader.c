@@ -1325,6 +1325,17 @@ int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* 
     return cut;
 }
 
+/* The pairing reach (rsxc_shader.h): a speed, not a length. The guard was set at 5 m a scene; an object that
+ * moves that far in a 60th moves twice as far in a 30th, so a base of 30 fps lost its real matches past 5 m
+ * (they fell to the camera's motion: a fast enemy ghosts). Clamped to 1..2 60ths, as the camera cut's rate. */
+float rsxc_mv_reach(double dt)
+{
+    double r = dt * 60.0;
+    if (!(r >= 1.0)) r = 1.0;   /* (no time, NaN, or faster than 60: the plain reach) */
+    else if (r > 2.0) r = 2.0;
+    return (float)(RSXC_MV_JUMP * r);
+}
+
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch) { return vs_inject_uvclamp(hlsl, cap, fetch); }
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4) { return vs_inject_mv(hlsl, cap, bank_f4); }
 int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended) { return fp_inject_mv(hlsl, cap, blended); }
