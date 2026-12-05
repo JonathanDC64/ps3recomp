@@ -372,6 +372,7 @@ typedef struct {
     u32 hdrv;               /* HDR: a scene program's clamp limit (dr_hdrv), float bits, or 0 (PSO key) */
     u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
     u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
+    u32 lsv;                /* RSX_LIGHT_SHADOWS: 1 for the program with the receiver edit (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
     int pending;            /* not built yet: 1 in this frame's batch (psj), 2 a twin in the background (mvb_add) */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */

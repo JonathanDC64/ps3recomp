@@ -35,6 +35,8 @@
 #endif
 #ifndef FPCB_KMAX
 #define FPCB_KMAX         128
+#define PL_MAX_LIGHTS     4     /* rsxc_pl.inc */
+#define PL_ID_K           124
 #endif
 
 /* The shader cache's directory and key are the compile service's
@@ -244,8 +246,263 @@ static void fpv_note(const u8* ucode, u32 exp32, u32 cube, u32 d2c)
  * are in its text: a pipeline the pipeline index cannot make again from
  * the game's files, which hold other values. */
 static int s_fp_baked;
+/* RSX_LIGHT_SHADOWS (rsxc_pl.inc, docs/158 4.3): the host's table of the
+ * programs with point lights. rsxc_light_row_make turns a program's slots,
+ * as ucode byte offsets, into fp_constants indices; rsxc_light_table_set
+ * keeps a sorted copy, published once (the draw path reads it from the FIFO
+ * thread). */
+static rsxc_light_row* volatile s_lt_rows;
+static volatile u32 s_lt_n;
+static u8* s_lt_flags;   /* per row: 1 the receiver edit was made, 2 it was skipped or failed (a variant) */
+int rsxc_light_row_make(const uint8_t* ucode, uint32_t usz, int n, const uint32_t (*offs)[4], rsxc_light_row* out)
+{
+    if (!ucode || !out || !offs || n < 1 || n > 4) return 0;
+    u32 at[FPCB_KMAX];
+    const int nk = rsx_fp_const_offsets(ucode, usz, at, FPCB_KMAX);
+    if (nk > FPCB_KMAX) return 0;
+    memset(out, 0, sizeof *out);
+    out->hash = rsx_fp_code_hash(ucode, usz);
+    out->n = (uint8_t)n;
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < 4; j++) {
+            int k = 0;
+            while (k < nk && at[k] != offs[i][j]) k++;
+            if (k == nk) return 0;
+            out->k[i][j] = (uint8_t)k;
+        }
+    return 1;
+}
+static int lt_cmp(const void* a, const void* b)
+{
+    const u32 x = ((const rsxc_light_row*)a)->hash, y = ((const rsxc_light_row*)b)->hash;
+    return x < y ? -1 : x > y;
+}
+void rsxc_light_table_set(const rsxc_light_row* rows, uint32_t n)
+{
+    rsxc_light_row* t = n ? (rsxc_light_row*)malloc(n * sizeof *t) : NULL;
+    if (n && !t) return;
+    if (n) {
+        memcpy(t, rows, n * sizeof *t);
+        qsort(t, n, sizeof *t, lt_cmp);
+    }
+    if (s_lt_rows) {   /* once: the draw path reads it without a lock */
+        free(t);
+        fprintf(stderr, "[LIGHTSHADOWS] the light table is set already; this one is not used\n");
+        return;
+    }
+    u8* fl = n ? (u8*)calloc(n, 1) : NULL;
+    if (n && !fl) { free(t); return; }
+    for (u32 i = 0; i < n; i++)
+        if (t[i].n > 4) t[i].n = 4;
+    s_lt_flags = fl;
+    s_lt_n = n;
+    s_lt_rows = t;
+}
+/* The row of a hash, or -1. */
+static int lt_find(uint32_t hash)
+{
+    const rsxc_light_row* r = s_lt_rows;
+    u32 lo = 0, hi = r ? s_lt_n : 0;
+    while (lo < hi) {
+        const u32 mid = (lo + hi) / 2;
+        if (r[mid].hash < hash) lo = mid + 1; else hi = mid;
+    }
+    return r && lo < s_lt_n && r[lo].hash == hash ? (int)lo : -1;
+}
+int rsxc_light_edited(uint32_t hash)
+{
+    const int i = lt_find(hash);
+    return i >= 0 && s_lt_flags[i] == 1;
+}
+/* 1 when a draw of the program should ask for the edited text: it has a row
+ * and no variant of it has been skipped or has failed. */
+int rsxc_light_wants(uint32_t hash)
+{
+    const int i = lt_find(hash);
+    return i >= 0 && !(s_lt_flags[i] & 2);
+}
+/* The table's programs with the edit made, skipped or failed, and not yet tried. */
+void rsxc_light_stats(int* edited, int* skipped, int* untried)
+{
+    int e = 0, s = 0, u = 0;
+    for (u32 i = 0; s_lt_flags && i < s_lt_n; i++) {
+        if (s_lt_flags[i] & 2) s++; else if (s_lt_flags[i] & 1) e++; else u++;
+    }
+    if (edited) *edited = e;
+    if (skipped) *skipped = s;
+    if (untried) *untried = u;
+}
+int rsxc_light_table_size(void) { return s_lt_rows ? (int)s_lt_n : 0; }
+int rsxc_light_lookup(uint32_t hash, uint8_t (*k)[4])
+{
+    const int i = lt_find(hash);
+    if (i < 0) return 0;
+    memcpy(k, s_lt_rows[i].k, sizeof s_lt_rows[i].k);
+    return s_lt_rows[i].n;
+}
+
+/* The knob RSX_LIGHT_SHADOWS, 0-2 (rsxc_pl.inc); 0 while there is no table. */
+int rsxc_light_mode(void)
+{
+    static int v = 0;
+    PS3_KNOB(v, ps3_env_int("RSX_LIGHT_SHADOWS", 0));
+    return (v <= 0 || !rsxc_light_table_size()) ? 0 : v >= 2 ? 2 : 1;
+}
+
+/* The receivers' edit, made when fp_build_hlsl is asked for it (ls: a draw's
+ * edited variant, rsxc_pipeline.inc, or the start's pass with the knob on);
+ * a program's plain text and its edited text are two cache entries, so the
+ * knob never flushes the pipelines. Every program in the
+ * table: each light's colour slots (both of id 0x74+n, xyz only: .w is the
+ * falloff end) are multiplied by its visibility from the cube atlas at unit
+ * 15, which no point-lit program samples (checked: a program that declares
+ * unit 15 otherwise, or samples it, is left alone). The light is matched to
+ * its cube by colour and end, the cubes' lights being at fp_constants[124 +
+ * i]: a program with more inline constants than 124 is left alone. The atlas
+ * is 3 faces wide and 2 per light high. Soft edges (the look test, 11-18):
+ * the bilinear 2x2 compare at 3x3 points (2x2 on integrated GPUs) 3 texels
+ * apart, and a full shadow takes 60% of the light. RSX_LIGHT_SHADOWS_SOFT
+ * (texels, 0 = the plain 2x2) and _STRENGTH (percent) are read at program
+ * build. */
+int rsxc_pl_spread = 9;
+static int str_insert(char* hlsl, size_t cap, char* at, const char* s)
+{
+    const size_t sl = strlen(s), used = strlen(hlsl);
+    if (used + sl + 1 > cap) return 0;
+    memmove(at + sl, at, used - (size_t)(at - hlsl) + 1);
+    memcpy(at, s, sl);
+    return 1;
+}
+static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n);
+static int fp_inject_lightshadows(char* hlsl, size_t cap, const u8* ucode, u32 fp_addr)
+{
+    if (!rsxc_light_table_size()) return 1;
+    u8 k[4][4];
+    const u32 h = rsx_fp_code_hash(ucode, RSX_FP_MAX_BYTES);
+    const int n = rsxc_light_lookup(h, k), row = lt_find(h);
+    if (n <= 0 || row < 0) return 1;
+    u32 at[FPCB_KMAX];
+    if (rsx_fp_const_offsets(ucode, RSX_FP_MAX_BYTES, at, FPCB_KMAX) > PL_ID_K) { s_lt_flags[row] |= 2; return 1; }
+    /* Unit 15 takes the atlas. A program with only 2D units declares them as
+     * one array (rsx_fp_decompiler.c): it becomes 15 and a lone unit 15, when
+     * the program does not use unit 15. */
+    static const char arr[] = "Texture2D    rsx_tex[16] : register(t0);\n";
+    char* ad = strstr(hlsl, arr);
+    static int skipped;
+    if (ad ? strstr(hlsl, "rsx_tex[15]") != NULL
+           : ((!strstr(hlsl, "Texture2D   rsx_tex15 : register(t15);") && !strstr(hlsl, "Texture2D rsx_tex15 : register(t15);"))
+              || strstr(hlsl, "rsx_tex15.") || strstr(hlsl, "rsx_tex["))) {
+        if (skipped < 4 && ++skipped) fprintf(stderr, "[LIGHTSHADOWS] fp=0x%X: unit 15 not free, no shadows\n", fp_addr);
+        s_lt_flags[row] |= 2;
+        return 1;
+    }
+    /* On a copy: a text that would not fit stays as it was (unshadowed). */
+    char* w = (char*)malloc(cap);
+    int ok = w != NULL;
+    if (ok) {
+        memcpy(w, hlsl, strlen(hlsl) + 1);
+        ok = fp_lightshadows_edit(w, cap, (const u8 (*)[4])k, n);
+        if (ok) memcpy(hlsl, w, strlen(w) + 1);
+    }
+    free(w);
+    s_lt_flags[row] |= ok ? 1 : 2;
+    static int said;
+    if (said < 2 && ++said)
+        fprintf(stderr, "[LIGHTSHADOWS] fp=0x%X: receiver edit, %d lights%s\n", fp_addr, n, ok ? "" : ": did not fit, no shadows");
+    return 1;
+}
+static int fp_lightshadows_edit(char* hlsl, size_t cap, const u8 (*k)[4], int n)
+{
+    static const char arr[] = "Texture2D    rsx_tex[16] : register(t0);\n";
+    char* ad = strstr(hlsl, arr);
+    if (ad) {
+        strstr(ad, "[16]")[2] = '5';   /* rsx_tex[16] -> rsx_tex[15] */
+        if (!str_insert(hlsl, cap, ad + sizeof arr - 1, "Texture2D   rsx_tex15 : register(t15);\n")) return 0;
+    }
+    /* Light i's colour slots: fp_constants[c] -> (fp_constants[c] * pl_vi) */
+    for (int i = 0; i < n; i++)
+        for (int s = 2; s < 4; s++) {
+            if (s == 3 && k[i][3] == k[i][2]) break;
+            char from[32], to[48];
+            snprintf(from, sizeof from, "fp_constants[%u]", k[i][s]);
+            snprintf(to, sizeof to, "(fp_constants[%u] * pl_v%d)", k[i][s], i);
+            const size_t fl = strlen(from), tl = strlen(to);
+            for (char* p = strstr(hlsl, from); p; p = strstr(p, from)) {
+                if (p[fl] >= '0' && p[fl] <= '9') { p += fl; continue; }
+                const size_t used = strlen(hlsl);
+                if (used - fl + tl + 1 > cap) return 0;
+                memmove(p + tl, p + fl, used - (size_t)(p + fl - hlsl) + 1);
+                memcpy(p, to, tl);
+                p += tl;
+            }
+        }
+    static int soft = -1, strength = -1;
+    PS3_KNOB(soft, ps3_env_int("RSX_LIGHT_SHADOWS_SOFT", 3));
+    PS3_KNOB(strength, ps3_env_int("RSX_LIGHT_SHADOWS_STRENGTH", 60));
+    const int sf = soft < 0 ? 0 : soft > 16 ? 16 : soft, st = strength < 0 ? 0 : strength > 100 ? 100 : strength;
+    const int npts = sf > 0 ? (rsxc_pl_spread == 4 ? 4 : 9) : 1;
+    const char* off = npts == 4 ? "(float2(q & 1, q >> 1) - 0.5)" : "float2(q % 3 - 1, q / 3 - 1)";
+    char fn[4096];
+    snprintf(fn, sizeof fn,
+        "static const float3 pl_R[6] = { float3(0,0,-1), float3(0,0,1), float3(1,0,0), float3(1,0,0), float3(1,0,0), float3(-1,0,0) };\n"
+        "static const float3 pl_U[6] = { float3(0,1,0), float3(0,1,0), float3(0,0,-1), float3(0,0,1), float3(0,1,0), float3(0,1,0) };\n"
+        "float pl_cube_vis(float3 p, float4 lp, float4 lc) {\n"
+        "    int li = -1;\n"
+        "    [unroll] for (int i = 0; i < %d; i++)\n"
+        "        if (li < 0 && fp_constants[%d + i].w > 0.0 && all(abs(float4(lp.xyz, lc.w) - fp_constants[%d + i]) <= 1e-3 * (1.0 + abs(fp_constants[%d + i])))) li = i;\n"
+        "    if (li < 0) return 1.0;\n"
+        "    const float end = lc.w;\n"
+        "    const float3 v = p - lp.xyz;\n"
+        "    if (dot(v, v) >= end * end) return 1.0;\n"
+        "    const float3 a = abs(v);\n"
+        "    int f; float vz;\n"
+        "    if (a.x >= a.y && a.x >= a.z) { f = v.x > 0 ? 0 : 1; vz = a.x; }\n"
+        "    else if (a.y >= a.z) { f = v.y > 0 ? 2 : 3; vz = a.y; }\n"
+        "    else { f = v.z > 0 ? 4 : 5; vz = a.z; }\n"
+        "    if (vz < 0.3) return 1.0;\n"
+        "    const float2 ndc = float2(dot(v, pl_R[f]), dot(v, pl_U[f])) / vz;\n"
+        "    const float2 uv = saturate(float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5));\n"
+        "    float w, h; rsx_tex15.GetDimensions(w, h);\n"
+        "    const float fsz = w / 3.0;\n"
+        "    const float2 fs = float2(fsz, fsz);\n"
+        "    const float2 c0 = float2(f %% 3, li * 2 + f / 3) * fs;\n"
+        "    const float2 pf0 = c0 + uv * fs - 0.5;\n"
+        "    const float n = 0.3, fa = end + 1.0;\n"
+        "    const float A = fa / (fa - n), B = -n * fa / (fa - n);\n"
+        "    float sum = 0.0;\n"
+        "    [unroll] for (int q = 0; q < %d; q++) {\n"
+        "        const float2 pf = pf0 + (%d > 1 ? %s * %d.0 : float2(0.0, 0.0));\n"
+        "        const float2 b = floor(pf), t = pf - b;\n"
+        "        float lit[4];\n"
+        "        [unroll] for (int i = 0; i < 4; i++) {\n"
+        "            const int2 px = int2(clamp(b + float2(i & 1, i >> 1), c0, c0 + fs - 1.0));\n"
+        "            const float d = rsx_tex15.Load(int3(px, 0)).x;\n"
+        "            lit[i] = (d >= 1.0 || B / (d - A) + 0.05 >= vz) ? 1.0 : 0.0;\n"
+        "        }\n"
+        "        sum += lerp(lerp(lit[0], lit[1], t.x), lerp(lit[2], lit[3], t.x), t.y);\n"
+        "    }\n"
+        "    return lerp(1.0, sum / %d.0, %d.0 / 100.0);\n"
+        "}\n", PL_MAX_LIGHTS, PL_ID_K, PL_ID_K, PL_ID_K, npts, npts, off, sf, npts, st);
+    char* m = strstr(hlsl, "main(PSInput input)");
+    if (!m) return 0;
+    char* line = m;
+    while (line > hlsl && line[-1] != '\n') line--;
+    if (!str_insert(hlsl, cap, line, fn)) return 0;
+    m = strstr(hlsl, "main(PSInput input)");
+    char* body = m ? strchr(m, '{') : NULL;
+    char* nl = body ? strchr(body, '\n') : NULL;
+    if (!nl) return 0;
+    for (int i = n - 1; i >= 0; i--) {
+        char v[192];
+        snprintf(v, sizeof v, "    const float4 pl_v%d = float4((float3)pl_cube_vis(input.tc0.xyz, fp_constants[%u], "
+                 "fp_constants[%u]), 1.0);\n", i, k[i][0], k[i][2]);
+        if (!str_insert(hlsl, cap, nl + 1, v)) return 0;
+    }
+    return 1;
+}
+
 static int fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
-                         char* hlsl, size_t cap, u32 fp_addr, int note)
+                         char* hlsl, size_t cap, u32 fp_addr, int note, int ls)
 {
     /* Only the units the program samples: the masks come from whatever the
      * draw has bound, and a cube or depth texture left on an unused unit
@@ -270,6 +527,10 @@ static int fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask
     if (n <= 0) { static int _e=0; if(_e < 16 && ++_e) printf("[FP] decompile fail (fp=0x%08X)\n", fp_addr); return n; }
     if (!fp_bind_b1(hlsl, cap, cube_mask, buffered)) {
         static int _e=0; if(_e < 16 && ++_e) printf("[FP] b1 binding failed (fp=0x%08X)\n", fp_addr);
+        return 0;
+    }
+    if (ls && !fp_inject_lightshadows(hlsl, cap, ucode, fp_addr)) {   /* RSX_LIGHT_SHADOWS */
+        static int _e=0; if(_e < 16 && ++_e) printf("[FP] light shadows edit failed (fp=0x%08X)\n", fp_addr);
         return 0;
     }
     return n;
@@ -1212,7 +1473,7 @@ int rsxc_shader_hlsl(int fragment, const u8* ucode, u32 ucode_len, u32 vp_start_
         u8* buf = (u8*)calloc(1, RSX_FP_MAX_BYTES);
         if (!buf) return 0;
         memcpy(buf, ucode, ucode_len < RSX_FP_MAX_BYTES ? ucode_len : RSX_FP_MAX_BYTES);
-        int n = fp_build_hlsl(buf, exp32, cube_mask, d2c_mask, out, cap, 0, 0);
+        int n = fp_build_hlsl(buf, exp32, cube_mask, d2c_mask, out, cap, 0, 0, rsxc_light_mode() != 0);
         free(buf);
         /* 3: as a draw without a depth test on a scaled target has it (the
          * sprite-edge clamp, vp_get_fp_pso). */
@@ -1296,9 +1557,9 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max)
 
 /* The draw path's entry points (rsxc_shader.h), over the copies above. */
 int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
-                       char* hlsl, size_t cap, u32 fp_addr, int note)
+                       char* hlsl, size_t cap, u32 fp_addr, int note, int ls)
 {
-    return fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note);
+    return fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note, ls);
 }
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }

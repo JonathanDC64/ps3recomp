@@ -522,11 +522,15 @@ static void pso_builds_finish(void)
     }
 }
 
-/* Compiled guest-FP pipeline for a draw (VS by cache slot + the FP at fp_addr). */
-static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+/* RSX_LIGHT_SHADOWS (rsxc_pl.inc): the mode of the batch being recorded, 0 off. */
+static int s_pl_m;
+
+/* Compiled guest-FP pipeline for a draw (VS by cache slot + the FP at fp_addr).
+ * ls_ok 0: not the light shadows' edited text (the fallback while it builds). */
+static gpu_pipeline vp_get_fp_pso_x(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                 gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
                                 u32 depth, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
-                                u32 hdrv, u32 fxv, u32 mv)
+                                u32 hdrv, u32 fxv, u32 mv, int ls_ok)
 {
     s_psj_last = -1;
     s_fp_vs4 = 0;
@@ -580,19 +584,40 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
     key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv; key.fxv = fxv;
     key.mv = mv != 0;
+    /* RSX_LIGHT_SHADOWS: a program with point lights, while the mode is on, is
+     * asked for as its edited text (lsv): another cache entry than the plain
+     * one, so turning the mode on or off leaves every pipeline there. */
+    key.lsv = (ls_ok && s_pl_m && rsxc_light_wants(uhash)) ? 1u : 0u;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
+      /* RSX_LIGHT_SHADOWS: the edited variant still building in the
+       * background (2), or one that failed, draws with the plain program
+       * (and then the soft-edge fallback below, if that is wanted too). */
+      if (hit && key.lsv && !hit->pso.v && hit->pending != 1) {
+          s_pl_v_wait++;
+          return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                 d2c_mask, uvclamp, hdrv, fxv, mv, 0);
+      }
+      if (hit && key.lsv) s_pl_v_ready++;
       /* RSX_SHADOW_SOFT: a soft-edge variant still building in the background
        * (2), or one that failed, draws with the original program. Its fxv is
        * 0: dr_fxv gives a shadow-sampling program the variant alone. */
       if (hit && (key.fxv & FXV_PCF) && !hit->pso.v && hit->pending != 1)
-          return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
-                               d2c_mask, uvclamp, hdrv, 0u, mv);
+          return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                 d2c_mask, uvclamp, hdrv, 0u, mv, ls_ok);
       if (hit) {
           if (hit->pending == 1) s_psj_last = (int)(hit - s_d3d.vp_fp);   /* (2: a twin built in the background, mvb_add) */
           s_fp_vs4 = (int)hit->vs4;
           return hit->pso;
       } }
+    /* A miss on the edited variant outside the pre-pass (nothing builds there
+     * in the background), or with the builders' queue full: the plain program,
+     * and the variant is asked for again at the next pre-pass. */
+    if (key.lsv && mvb_on() && s_mvb_threads >= 0 && (!s_mvb_pass || s_mvb_live >= MVB_MAX)) {
+        s_pl_v_wait++;
+        return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                               d2c_mask, uvclamp, hdrv, fxv, mv, 0);
+    }
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -654,8 +679,16 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * run while the title re-patched them per material (Demon's Souls's level
      * surfaces drew black or saturated). The cube mask goes to the decompiler
      * so cube units are declared and sampled as cubes. */
-    int n = fp_build_hlsl(vm_base + off, exp32, cube_mask, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1);
+    int n = fp_build_hlsl(vm_base + off, exp32, cube_mask, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1, (int)key.lsv);
     if (n <= 0) return vp_fp_insert(&key);
+    if (key.lsv && !strstr(hlsl, "pl_cube_vis(")) {
+        /* The edit was skipped or did not fit (rsxc_light_wants says no from
+         * now on): this key is a plain program. Marked failed, so the next
+         * draw takes the plain entry at once. */
+        vp_fp_insert(&key);
+        return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                               d2c_mask, uvclamp, hdrv, fxv, mv, 0);
+    }
     /* FP_LIST=1: every program the title actually compiles, with its size. A
      * fragment program that hangs the GPU shows up here as an implausible
      * instruction count long before it shows up as a TDR. */
@@ -850,8 +883,10 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     /* RSX_SHADOW_SOFT: the variant is compiled and built in the background
      * (mvb_add; its description now, the pixel shader its builder's), and
      * this draw takes the original program meanwhile. Outside the pre-pass,
-     * or with no room, it is built here as before. */
-    if (key.fxv & FXV_PCF) {
+     * or with no room, it is built here as before. RSX_LIGHT_SHADOWS's edited
+     * variant (lsv) goes the same way, and with no room waits for a later
+     * pre-pass instead. */
+    if ((key.fxv & FXV_PCF) || key.lsv) {
         const gpu_shader none = {0};
         gpu_pipeline_desc qd;
         vp_fp_desc(&qd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
@@ -869,9 +904,22 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
             qr.cull = cull; qr.depth = depth;
             if (qr.vs_key && qr.ps_key) { qr.magic = GM_REC_MAGIC; qr.size = sizeof qr; }
         }
-        if (mvb_add(&qd, none, &qr, &key, hlsl))
-            return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
-                                 d2c_mask, uvclamp, hdrv, 0u, mv);
+        if (mvb_add(&qd, none, &qr, &key, hlsl)) {
+            if (key.lsv) {
+                if (s_pl_v_queued == s_pl_v_done) s_pl_v_f0 = s_d3d.frame_count;
+                s_pl_v_queued++;
+                s_pl_v_wait++;
+                return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                       d2c_mask, uvclamp, hdrv, fxv, mv, 0);
+            }
+            return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                   d2c_mask, uvclamp, hdrv, 0u, mv, ls_ok);
+        }
+        if (key.lsv && mvb_on() && s_mvb_threads >= 0) {   /* (no room in the queue) */
+            s_pl_v_wait++;
+            return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                   d2c_mask, uvclamp, hdrv, fxv, mv, 0);
+        }
     }
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
     if (!GPU_VALID(pb)) {
@@ -926,3 +974,12 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     return vp_fp_insert(&key);
 }
 
+
+static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
+                                gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
+                                u32 depth, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
+                                u32 hdrv, u32 fxv, u32 mv)
+{
+    return vp_get_fp_pso_x(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                           d2c_mask, uvclamp, hdrv, fxv, mv, 1);
+}
