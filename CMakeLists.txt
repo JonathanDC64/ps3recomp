@@ -1089,6 +1089,19 @@ if(PS3RECOMP_RSX_HAL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME rsx_synth_cpu_lists COMMAND test_rsx_synth --lag 1 --env VF_TRI_LIST=0
              --out test_rsx_synth_cpu_lists.out)
 
+    # The motion vectors' camera cut test (rsxc_mv_cut), on its own: libs/video/tests/test_mv_cut.c. No GPU.
+    add_executable(test_mv_cut EXCLUDE_FROM_ALL
+        libs/video/tests/test_mv_cut.c
+        runtime/host/host_stubs.c
+    )
+    target_compile_definitions(test_mv_cut PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(test_mv_cut PRIVATE ps3recomp_runtime)
+    if(WIN32)
+        target_link_libraries(test_mv_cut PRIVATE dxguid)
+    endif()
+    set_target_properties(test_mv_cut PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME mv_cut COMMAND test_mv_cut)
+
     # The route switch's choice (libs/video/rsx_out.c: RSX_BACKEND, the starts that fall back, Vulkan's to the
     # default and the new path's D3D12 to the legacy renderer, and Vulkan's start mark), built here against
     # stand-ins for the renderers: libs/video/tests/test_rsx_out.c. No GPU, no window, and the Vulkan route's code
