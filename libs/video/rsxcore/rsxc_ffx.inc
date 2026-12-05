@@ -156,6 +156,7 @@ static const char rsx_ffx_src[] =
     "{\n"
     "    float3 c = t0.Load(int3(int2(pos.xy), 0)).rgb;\n"
     "    if (sz.w > 0.5) { c = any(isnan(c)) ? 0.0 : clamp(c, 0.0, 65000.0); }\n"
+    "    else if (sz.z > 0.5) c = saturate(c);\n"   /* (DLSS's LDR: the game's own, sRGB encoded, colour) */
     "    else c = srgb_to_lin(saturate(c));\n"
     "    return float4(c, 1.0);\n"
     "}\n"
@@ -164,6 +165,7 @@ static const char rsx_ffx_src[] =
     "{\n"
     "    float3 c = t0.Load(int3(int2(pos.xy), 0)).rgb;\n"
     "    if (sz.w > 0.5) return float4(c, 1.0);\n"
+    "    if (sz.z > 0.5) return float4(saturate(c), 1.0);\n"
     "    return float4(lin_to_srgb(saturate(c)), 1.0);\n"
     "}\n";
 
@@ -678,7 +680,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     /* FSR set its own descriptor heap, compute root signature and pipeline. */
     gpu_cmd_set_table_pools(c, s_rc_srv_pool, s_rc_samp_pool);
     if (up) {   /* 4. out: later, into T' (up_land); T is left as it is */
-        s_up.pend = 1; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
+        s_up.pend = 1; s_up.pq = 0; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
     } else {
         /* 4. out, into T (RGB only) */
         off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
@@ -715,6 +717,7 @@ static void up_land(gpu_cmd* c, int t)
     srv_write(at1, s_ffx.tex[1], TAA_FMT, GPU_SWIZZLE_IDENTITY);
     float k[32];
     memset(k, 0, sizeof k);
+    k[18] = s_up.pq ? 1.0f : 0.0f;
     k[19] = s_up.fp16 ? 1.0f : 0.0f;
     off_rt_transition(t, GPU_STATE_RENDER_TARGET);
     taa_draw(c, r->rtv, r->hw, r->hh, s_taa.lay1, s_ffx.out[s_up.fp16], at1, k);

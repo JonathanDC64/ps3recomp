@@ -46,7 +46,11 @@
  * RSX_DLSS_DIR=<folder> (the bridge's and the model's place); RSX_DLSS_DATA=
  * <folder> (NGX's log and cache; default the same folder); RSX_DLSS_JSIGN=-1
  * (tests: both jitter offsets flipped, 2: x only, 3: y only); RSX_DLSS_LOG=1
- * (every 600 runs, =n: every n: runs, resets, failures). On rf_vp_pass's thread.
+ * (every 600 runs, =n: every n: runs, resets, failures); RSX_DLSS_LDR (bit 1:
+ * an RGBA8 T goes to DLSS as the game wrote it, sRGB encoded, not linear, the
+ * guide's LDR input; bit 2: and without AutoExposure, which LDR does not need;
+ * bit 4: the linear colour with IsHDR set, the guide's other way for it).
+ * On rf_vp_pass's thread.
  */
 
 #if defined(_WIN32)
@@ -259,16 +263,19 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     if (s_dl.dfail && (s_dl.dw != w || s_dl.dh != h || s_dl.dow != uw || s_dl.doh != uh)) s_dl.dfail = 0;
     if (s_dl.dfail) return 0;
     static unsigned gen;
-    static int jsign = 1;
+    static int jsign = 1, ldrk = 0;
     if (gen != ps3_env_gen) {
         gen = ps3_env_gen;
         jsign = ps3_env_int("RSX_DLSS_JSIGN", 1);
+        ldrk = ps3_env_int("RSX_DLSS_LDR", 0);
     }
+    /* RGBA8 T: the guide's LDR input is the colour as the game wrote it (perceptual, sRGB), with IsHDR off */
+    const int pq = !fp16 && (ldrk & 1);
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
     if (!dev || !cmdl || !dlss_load(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh)) return 0;
-    u32 fl = DES_DLSS_AUTO_EXPOSURE;
-    if (fp16) fl |= DES_DLSS_HDR;
+    u32 fl = (pq && (ldrk & 2)) ? 0u : DES_DLSS_AUTO_EXPOSURE;
+    if (fp16 || (!pq && (ldrk & 4))) fl |= DES_DLSS_HDR;   /* (4: linear RGBA8 in HDR mode, the guide's other way) */
     if (!dlss_feature(cmdl, w, h, uw, uh, up ? (u32)up_pct() : 100u, fl)) return 0;
     if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
     void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
@@ -298,6 +305,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     float k[32];
     memset(k, 0, sizeof k);
     k[16] = (float)w; k[17] = (float)h;
+    k[18] = pq ? 1.0f : 0.0f;
     k[19] = fp16 ? 1.0f : 0.0f;
     ffx_state(c, 0, GPU_STATE_RENDER_TARGET);
     taa_draw(c, s_ffx.lin_rtv, w, h, s_taa.lay3, s_ffx.lin, at3 + 3, k);
@@ -361,7 +369,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
         return 0;
     }
     if (up) {   /* 4. out: later, into T' (up_land, rsxc_ffx.inc) */
-        s_up.pend = 1; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
+        s_up.pend = 1; s_up.pq = pq; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
     } else {
         /* 4. out, into T (RGB only; FSR's pass) */
         off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
