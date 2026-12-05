@@ -45,8 +45,9 @@ static u32 s_vcb_kept = MV_NONE;    /* the kept copy of bank s_vcb_last's consta
 static u32 s_vcb_mvprev = MV_NONE;  /* the last scene's kept bank in s_vcb_last + 1, or none */
 static struct { u64 cand, hit, tie, twin, kept, jump, lost; double t; u32 scenes;
                 u64 res[2][6];
-                u64 beyond[3], thru; } s_mv_st;   /* beyond: matches 5 m or more off, <7.5, <10, more; thru: of them let
-                                                 * through by RSX_MV_REACH */   /* res: RSX_MV_LOG's matches by how far off the step, single / copies */
+                u64 beyond[2][3], thru; } s_mv_st;   /* res: RSX_MV_LOG's matches by how far off the step, single / copies;
+                                                    * beyond: matches 5 m or more off, single / copies by <7.5, <10, more;
+                                                    * thru: of them, let through by RSX_MV_REACH */
 static int s_mv_no_target;   /* the velocity target could not be made (mvt_ready): no twins */
 
 static void mv_cm_forget(void);   /* (below) */
@@ -274,7 +275,7 @@ static void mv_note(D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 firs
                 s_mv_st.res[cp > 1u][b]++;
                 dr->mv_res = res;
                 if (res >= MV_JUMP) {
-                    s_mv_st.beyond[res < 7.5f ? 0 : res < 10.0f ? 1 : 2]++;
+                    s_mv_st.beyond[cp > 1u][res < 7.5f ? 0 : res < 10.0f ? 1 : 2]++;
                     if (!mv_guard()) {}
                     else if (res >= mv_reach()) { dr->mv_prev = MV_NONE; s_mv_st.jump++; }
                     else s_mv_st.thru++;
@@ -694,10 +695,11 @@ static void mv_batch_end(void)
                         s_mv_cm.mag_s / s_mv_cm.scenes, s_mv_cm.cuts, s_mv_cm.gaps, 10);
             fprintf(stderr, "[MV] camera turn a batch, degrees: <0.5 %u, <1 %u, <2 %u, <4 %u, <8 %u, <25 or more %u, a cut %u (%u let through by the rate)%c",
                     s_mv_cm.turn[0], s_mv_cm.turn[1], s_mv_cm.turn[2], s_mv_cm.turn[3], s_mv_cm.turn[4], s_mv_cm.turn[5], s_mv_cm.turn[6], s_mv_cm.widened, 10);
-            fprintf(stderr, "[MV] matches 5 m or more off: <7.5 m %llu, <10 m %llu, more %llu; let through by the reach"
+            fprintf(stderr, "[MV] matches 5 m or more off: <7.5 m, <10 m, more: single %llu %llu %llu, copies %llu %llu %llu; let through by the reach"
                     " (RSX_MV_REACH) %llu, dropped %llu%c",
-                    (unsigned long long)s_mv_st.beyond[0], (unsigned long long)s_mv_st.beyond[1],
-                    (unsigned long long)s_mv_st.beyond[2], (unsigned long long)s_mv_st.thru,
+                    (unsigned long long)s_mv_st.beyond[0][0], (unsigned long long)s_mv_st.beyond[0][1],
+                    (unsigned long long)s_mv_st.beyond[0][2], (unsigned long long)s_mv_st.beyond[1][0],
+                    (unsigned long long)s_mv_st.beyond[1][1], (unsigned long long)s_mv_st.beyond[1][2], (unsigned long long)s_mv_st.thru,
                     (unsigned long long)s_mv_st.jump, 10);
             memset(s_mv_cm.turn, 0, sizeof s_mv_cm.turn); s_mv_cm.widened = 0;
             s_mv_cm.scenes = s_mv_cm.cuts = s_mv_cm.gaps = 0; s_mv_cm.same_s = s_mv_cm.within_s = s_mv_cm.mag_s = 0.0;
