@@ -43,6 +43,9 @@ static int shp_parse(void)
     return p < 0 ? 0 : p > 100 ? 100 : p;
 }
 static int shp_pct(void) { static int v = -1; PS3_KNOB(v, shp_parse()); return v; }
+/* Set by rf_vp_pass before the engine runs (shp_plan, rsxc_sharp.inc): this batch's sharpening is the pass's, so the
+ * engines (TAA's pass, FSR's RCAS) leave theirs off. 0 where the pass cannot run: they sharpen as they do by default. */
+static int s_shp_go;
 
 /* Why the upscaler RSX_AA names (4 FSR, 5 DLSS) is not running: set where it fails, cleared when it ran (ffx_run,
  * dlss_run); rsxc_up_why (rsxc_dlss.inc) tells a menu, rsxc_up_why_text the words. TAA runs in its place. */

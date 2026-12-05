@@ -99,8 +99,10 @@ EXPORT int des_dlss_init(void* dev, const wchar_t* ngx_dir, const wchar_t* data_
         why_only("the graphics driver is too old for DLSS");
         g_code = DES_DLSS_WHY_DRIVER;
     } else if (!avail) {
-        why("DLSS is not available on this GPU", (unsigned)init);
-        g_code = DES_DLSS_WHY_GPU;
+        /* Available is 0 for more than a card without DLSS (NGX could not load its feature, or it could not start it):
+         * only NGX's own "not supported" says the card, anything else is a start that failed */
+        why("DLSS is not available", (unsigned)init);
+        g_code = init == (int)NVSDK_NGX_Result_FAIL_FeatureNotSupported ? DES_DLSS_WHY_GPU : DES_DLSS_WHY_START;
     } else {
         g_up = 1;
         g_code = DES_DLSS_WHY_NONE;

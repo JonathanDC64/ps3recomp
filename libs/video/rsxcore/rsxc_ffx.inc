@@ -88,6 +88,8 @@
 static struct {
     int                  load;                /* 0 not tried, 1 loaded, -1 no files */
     unsigned             lgen;                /* ps3_env_gen when the files were not there */
+    wchar_t              miss[FFX_PATH_MAX];  /* the file the load found missing (looked at again, up_appeared) */
+    unsigned             mtick;
     PfnFfxCreateContext  create;
     PfnFfxDestroyContext destroy;
     PfnFfxQuery          query;
@@ -174,10 +176,25 @@ static void ffx_msg(uint32_t type, const wchar_t* m)
     printf("[FSR] AMD %s: %s\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", u);
 }
 
+/* A file a load found missing, now there (looked at once a second at most): a download that finished moves the
+ * engine on without a setenv, and the reason the menu shows (FILES) goes with the load that works. Cleared when it
+ * says yes, so a file that is there but does not load is not tried again every second. */
+static int up_appeared(wchar_t* path, unsigned* tick)
+{
+    if (!path[0]) return 0;
+    const unsigned now = (unsigned)GetTickCount();
+    if (*tick && (unsigned)(now - *tick) < 1000u) return 0;
+    *tick = now | 1u;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return 0;
+    path[0] = 0;
+    return 1;
+}
+
 /* The DLLs, once: 1 when the four calls are there. */
 static int ffx_load(void)
 {
     if (s_ffx.load < 0 && s_ffx.lgen != ps3_env_gen) s_ffx.load = 0;   /* a setenv since: look again */
+    if (s_ffx.load < 0 && up_appeared(s_ffx.miss, &s_ffx.mtick)) s_ffx.load = 0;   /* the files came */
     if (s_ffx.load) return s_ffx.load > 0;
     s_ffx.load = -1;
     s_ffx.lgen = ps3_env_gen;
@@ -218,6 +235,10 @@ static int ffx_load(void)
         ffx_utf8(dir, u, sizeof u);
         printf("[FSR] no AMD FidelityFX files in %s: TAA instead\n", u);
         s_up_why_fsr = UP_WHY_FILES;
+        _snwprintf(s_ffx.miss, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_LOADER);
+        s_ffx.miss[FFX_PATH_MAX - 1] = 0;
+        if (GetFileAttributesW(s_ffx.miss) != INVALID_FILE_ATTRIBUTES) s_ffx.miss[0] = 0;   /* there, but not loading */
+        s_ffx.mtick = (unsigned)GetTickCount() | 1u;
         return 0;
     }
     s_ffx.load = 1;
@@ -614,7 +635,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     dd.renderSize.height = h;
     dd.upscaleSize.width = uw;
     dd.upscaleSize.height = uh;
-    const float own = shp_pct() < 0 ? sharp : 0.0f;   /* (RSX_SHARPEN sharpens once, rsxc_sharp.inc) */
+    const float own = s_shp_go ? 0.0f : sharp;   /* (RSX_SHARPEN sharpens once, rsxc_sharp.inc) */
     dd.enableSharpening = own > 0.0f;
     dd.sharpness = own;
     dd.frameTimeDelta = dt;

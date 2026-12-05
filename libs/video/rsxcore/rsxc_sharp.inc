@@ -24,7 +24,7 @@
  * Where: on the target that holds the finished scene at the output's size and
  * nothing of the HUD yet. With the UI split (rsxc_ui.inc) that is T' right after
  * the split (and up_land, for FSR and DLSS below native); without it, T right
- * after the engine's pass. The pass reads a copy of the target (off_rt_snapshot)
+ * after the engine's pass. The pass reads a copy of the target (shp_snapshot: its own texture, at the output's size)
  * and the scene's depth, and draws into the target's RGB. One full-screen pass,
  * at the output's size, only while the percentage is above 0.
  *
@@ -140,6 +140,9 @@ static struct {
     u32          runs, lines;
     int          lpct;     /* the percent last logged (-2: none yet) */
     int          said;
+    gpu_texture  snap;     /* the pass's own copy of the target (shp_snapshot), and what it was made for */
+    u32          sw, sh, sdxgi, recreated;
+    gpu_state    sst;
 } s_shp = {{0}, {{0}, {0}}, 0, 0, 0, -2, 0};
 
 /* The pass's pipelines, on TAA's layout with a four-wide table. */
@@ -176,28 +179,78 @@ static int shp_ready(void)
     return 1;
 }
 
+/* Whether this batch's sharpening is the pass's, asked before the engine runs (the scene sc, ui_t the UI split's
+ * target, -1: none), so the engine leaves its own sharpening off exactly when shp_run can draw (0% too: none at all).
+ * The pass waits for the finished scene: T' after the split (the scene's own slot), or T with no split and nothing
+ * for up_land to land (no upscale). It needs the pool's tables, a target it can read and draw, the depth, TAA's
+ * 1 x 1 texture and its pipelines. */
+static int shp_plan(const SceneCam* sc, int ui_t)
+{
+    if (shp_pct() < 0 || !sc || sc->z < 0 || sc->t < 0) return 0;
+    if (!s_shp_slots) {   /* turned on live in a session whose pool was made without its tables */
+        if (!s_shp.said++) printf("[SHARPEN] the pool has no tables for it: set RSX_SHARPEN or RSX_SHARPEN_SLOTS=1 at the start\n");
+        return 0;
+    }
+    if (ui_t >= 0 ? ui_t != sc->t : up_on()) return 0;
+    const OffRT* r = &s_d3d.off_rt[sc->t];
+    if (!GPU_VALID(r->tex) || (r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && r->dxgi != GPU_FORMAT_R16G16B16A16_FLOAT) ||
+        !GPU_VALID(s_zeta[sc->z].tex))
+        return 0;
+    if (!GPU_VALID(s_taa.tex[3]) && !taa_tex_make(3, 1, 1)) return 0;
+    return shp_ready();
+}
+
+/* The pass's own copy of the target. The engines' (off_rt_snapshot) is at the render size, the pass's at the
+ * output's: one texture for both would be made again twice a frame. Otherwise as off_rt_snapshot. */
+static gpu_texture shp_snapshot(int slot)
+{
+    OffRT* r = &s_d3d.off_rt[slot];
+    if (!GPU_VALID(r->tex)) return k_rc_no_tex;
+    if (GPU_VALID(s_shp.snap) && (s_shp.sw != r->hw || s_shp.sh != r->hh || s_shp.sdxgi != r->dxgi))
+        rc_grave_tex(&s_shp.snap);   /* the open list may still use it */
+    if (!GPU_VALID(s_shp.snap)) {
+        gpu_texture_desc td;
+        memset(&td, 0, sizeof td);
+        td.width = r->hw; td.height = r->hh; td.layers = 1; td.mips = 1;
+        td.format = (gpu_format)r->dxgi; td.samples = 1;
+        td.use = GPU_USE_SAMPLED | GPU_USE_COPY_DST;
+        td.state = GPU_STATE_COPY_DEST;
+        s_shp.snap = gpu_texture_create(s_rc_dev, &td);
+        if (!GPU_VALID(s_shp.snap)) return k_rc_no_tex;
+        s_shp.sw = r->hw; s_shp.sh = r->hh; s_shp.sdxgi = r->dxgi;
+        s_shp.sst = GPU_STATE_COPY_DEST;
+        s_shp.recreated++;
+    }
+    const gpu_state back = r->st;
+    off_rt_transition(slot, GPU_STATE_COPY_SOURCE);
+    if (s_shp.sst != GPU_STATE_COPY_DEST)
+        gpu_cmd_barrier(s_rc_cmd, s_shp.snap, s_shp.sst, GPU_STATE_COPY_DEST);
+    gpu_cmd_copy_texture_whole(s_rc_cmd, s_shp.snap, r->tex);
+    gpu_cmd_barrier(s_rc_cmd, s_shp.snap, GPU_STATE_COPY_DEST, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    s_shp.sst = GPU_STATE_PIXEL_SHADER_RESOURCE;
+    off_rt_transition(slot, back);
+    return s_shp.snap;
+}
+
 /* The sharpening pass on slot t (the scene's target: T, or T' after the split), with the scene's depth (sc->z). 1
  * when it drew (the caller binds the batch's state again). */
 static int shp_run(const SceneCam* sc, int t)
 {
     const int pct = shp_pct();
-    if (pct <= 0 || !sc || sc->z < 0 || t < 0) return 0;
-    if (!s_shp_slots) {   /* turned on live in a session whose pool was made without its tables */
-        if (!s_shp.said++) printf("[SHARPEN] the pool has no tables for it: set RSX_SHARPEN or RSX_SHARPEN_SLOTS=1 at the start\n");
-        return 0;
-    }
+    if (pct <= 0 || !sc || sc->z < 0 || t < 0 || !s_shp_slots) return 0;
     OffRT* r = &s_d3d.off_rt[t];
     const int fp16 = r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT;
     if (!GPU_VALID(r->tex) || (r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && !fp16) || !GPU_VALID(s_zeta[sc->z].tex) ||
         !GPU_VALID(s_taa.tex[3]) || !shp_ready())
         return 0;
-    if (!GPU_VALID(off_rt_snapshot(t))) return 0;
+    const gpu_texture snap = shp_snapshot(t);
+    if (!GPU_VALID(snap)) return 0;
     gpu_cmd* const c = s_rc_cmd;
     const u32 at = POST_SRV_SHP + 4u * s_rf_par;   /* (this batch's half's) */
     const gpu_state zst = s_zeta[sc->z].st;
     zeta_transition(sc->z, GPU_STATE_PIXEL_SHADER_RESOURCE);
     taa_state(c, 3, GPU_STATE_PIXEL_SHADER_RESOURCE);
-    srv_write(at + 0, r->snap_tex, (gpu_format)r->dxgi, GPU_SWIZZLE_IDENTITY);
+    srv_write(at + 0, snap, (gpu_format)r->dxgi, GPU_SWIZZLE_IDENTITY);
     srv_write(at + 1, s_zeta[sc->z].tex, rc_ds_depth_srv(), GPU_SWIZZLE_IDENTITY);
     srv_write(at + 2, s_taa.tex[3], TAA_FMT, GPU_SWIZZLE_IDENTITY);
     srv_write(at + 3, s_taa.tex[3], TAA_FMT, GPU_SWIZZLE_IDENTITY);
