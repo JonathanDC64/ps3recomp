@@ -53,7 +53,7 @@ static int pl_igpu(void)
 /* The mode this batch (rsxc_light_mode: the knob, 0 without a table), on
  * the FIFO thread (s_pl_m: rsxc_pipeline.inc). Nothing is rebuilt on a
  * change: a lit program's plain and edited pipelines are separate cache
- * entries (lsv). The soft edge's 2x2 for integrated GPUs is set before the
+ * entries (lsv). The smaller soft edge for integrated GPUs is set before the
  * first draw, so before any edited text is made for a draw. */
 static int pl_mode(void)
 {
