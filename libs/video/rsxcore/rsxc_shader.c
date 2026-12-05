@@ -17,6 +17,7 @@
  */
 #if defined(PS3RECOMP_RSX_HAL)
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -656,8 +657,12 @@ static int vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4)
  * the last scene, as fractions of the target, y down. (Its draw binds one
  * target: a text's other targets went nowhere.) PSInput takes TEXCOORD8/9
  * when it lacks them, then the vertex twin's MVCUR and MVPREV, so the two
- * signatures match. Apply it last. 0 leaves the text as it was. */
-static int fp_inject_mv(char* hlsl, size_t cap)
+ * signatures match. Apply it last. 0 leaves the text as it was.
+ * blended: the draw blends by its own alpha (source alpha, one minus source alpha), and the velocity
+ * target takes the same blend. The velocity's alpha is then 1 where the colour's is half or more and 0
+ * where it is less, so the target keeps what is under it there and takes the velocity whole elsewhere
+ * (a blend of the two would mix a velocity with MV_UNSET, the far fill, into one that is neither). */
+static int fp_inject_mv(char* hlsl, size_t cap, int blended)
 {
     static const char psi[] = "struct PSInput {\n";
     static const char tc89[] = "    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n";
@@ -677,6 +682,13 @@ static int fp_inject_mv(char* hlsl, size_t cap)
         "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
         "    return _r;\n"
         "}\n";
+    static const char tail2b[] =
+        "    const float2 _v = (input.mv0.xy / input.mv0.w - input.mv1.xy / input.mv1.w) * float2(0.5, -0.5);\n"
+        "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
+        "    _r.mv.w = _r.t0.a >= 0.5 ? 1.0 : 0.0;\n"
+        "    return _r;\n"
+        "}\n";
+    const char* const tail2s = blended ? tail2b : tail2;
     char* p = strstr(hlsl, psi);
     char* pe = p ? strstr(p, "};\n") : NULL;
     if (!pe || strstr(hlsl, "MVCUR")) return 0;
@@ -688,14 +700,14 @@ static int fp_inject_mv(char* hlsl, size_t cap)
     const char* q = strstr(p, "TEXCOORD8");
     const int has89 = q && q < pe;
     const size_t grow = (has89 ? 0 : sizeof tc89 - 1) + sizeof ins - 1 + (l1 > l0 ? l1 - l0 : 0) +
-                        sizeof tail0 - 1 + strlen(tail1[f]) + sizeof tail2 - 1;
+                        sizeof tail0 - 1 + strlen(tail1[f]) + strlen(tail2s);
     if (strlen(hlsl) + grow + 1 > cap) return 0;
     /* main first (after PSInput; the new name is no longer), then PSInput's end. */
     memmove(m + l1, m + l0, strlen(m + l0) + 1);
     memcpy(m, main1[f], l1);
     strcat(hlsl, tail0);
     strcat(hlsl, tail1[f]);
-    strcat(hlsl, tail2);
+    strcat(hlsl, tail2s);
     if (!has89) pe = txt_ins(hlsl, cap, pe, tc89, sizeof tc89 - 1);
     txt_ins(hlsl, cap, pe, ins, sizeof ins - 1);
     return 1;
@@ -1290,9 +1302,32 @@ int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
 }
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
+/* The camera cut test, apart from the state so a unit test can run it (libs/video/tests/test_mv_cut.c;
+ * rsxc_mv.inc's mv_cm_pick calls it).
+ * co: the cosine of the camera's turn since the last batch, sn: its step (m); pdeg, pstep: the last batch's turn
+ * (degrees) and step, 0 after a cut or none; rate: 1 for a base of 60 fps or more, 2 for 30 (the limits at 25
+ * degrees and 2 m are a batch's at 60: a base of 30 turns twice as far in one batch), at most 3.
+ * At rate 1 the limits are those two. At more, they are scaled by the rate, but only while the camera was already
+ * moving (the last batch turned 6 degrees or stepped 0.25 m) and this batch's turn and step are about what a
+ * continuing move gives: at most twice the last one's plus 6 degrees, plus 0.5 m. A stick turn ramps up over
+ * several batches; a shot change, a warp or a load starts from rest or jumps in one, and is caught as before.
+ * Returns 1 for a cut; *widened is set to 1 if the unscaled limits would have called it one. */
+int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened)
+{
+    const int was = co < RSXC_MV_CUT_COS || sn > RSXC_MV_CUT_STEP;
+    int cut = was;
+    if (was && rate > 1 && (pdeg >= 6.0 || pstep >= 0.25)) {
+        const double deg = acos(co < -1.0 ? -1.0 : co > 1.0 ? 1.0 : co) * 57.29578;
+        if (deg <= 2.0 * pdeg + 6.0 && sn <= 2.0 * pstep + 0.5)
+            cut = co < cos((rate > 3 ? 3 : rate) * 25.0 / 57.29578) || sn > RSXC_MV_CUT_STEP * (rate > 3 ? 3 : rate);
+    }
+    if (widened) *widened = was && !cut;
+    return cut;
+}
+
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch) { return vs_inject_uvclamp(hlsl, cap, fetch); }
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4) { return vs_inject_mv(hlsl, cap, bank_f4); }
-int rsxc_fp_inject_mv(char* hlsl, size_t cap) { return fp_inject_mv(hlsl, cap); }
+int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended) { return fp_inject_mv(hlsl, cap, blended); }
 const char* rsxc_uvclamp_gs_hlsl(size_t* len) { return uvclamp_gs_src(len); }
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt) { return fp_out_anchor(hlsl, end, want_stmt); }
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr) { return fp_set_out(hlsl, cap, expr); }

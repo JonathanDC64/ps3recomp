@@ -268,6 +268,8 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
     if (!dev || !cmdl || !dlss_load(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh)) return 0;
     u32 fl = DES_DLSS_AUTO_EXPOSURE;
+    { static int ae = -1; PS3_KNOB(ae, ps3_env_int("RSX_DLSS_AUTOEXP", 1));
+      if (!ae) fl &= ~DES_DLSS_AUTO_EXPOSURE; }   /* (a diagnostic: DLSS with no exposure of its own) */
     if (fp16) fl |= DES_DLSS_HDR;
     if (!dlss_feature(cmdl, w, h, uw, uh, up ? (u32)up_pct() : 100u, fl)) return 0;
     if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
