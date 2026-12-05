@@ -43,17 +43,18 @@ static void expect(const UprIn* in, UprOut* e)
     e->up_why = !named_up ? 0 : !in->d3d12 ? UP_WHY_BACKEND : in->up_fail;
     e->aa_run = named_up && e->up_why ? 3 : aa;
     e->upscale = in->scale_pct > 0 && in->scale_pct < 100 && (e->aa_run == 3 || e->aa_run == 4 || e->aa_run == 5);
-    e->scale_pct = e->upscale ? (e->aa_run == 5 && in->scale_pct < 33 ? 33 : in->scale_pct < 25 ? 25 : in->scale_pct) : 100;
+    /* (DLSS's floor goes with the choice on D3D12, running or not: the renderer keeps the scale for TAA in its place) */
+    e->scale_pct = e->upscale ? (aa == 5 && in->d3d12 && in->scale_pct < 33 ? 33 : in->scale_pct < 25 ? 25 : in->scale_pct) : 100;
     e->dlaa = e->aa_run == 5 && !e->upscale;
     if (in->fg != 1 && in->fg != 2) return;
     if (!in->d3d12 || !in->fg_gpu || !in->fg_files || in->fg_fail) { e->fg_why = FG_WHY_ENGINE; return; }
     if (in->hdr) { e->fg_why = FG_WHY_HDR; return; }
     int mult;
     if (in->fg_mult >= 2) {
-        const int most = in->fg == 1 ? 2 : in->fg_most;
+        const int most = in->fg == 1 ? 2 : in->fg_most < 2 ? 2 : in->fg_most;
         mult = in->fg_mult > most ? most : in->fg_mult;
     } else if (in->cap_mhz <= 0) {
-        mult = in->refresh_mhz >= 119400 ? 2 : 0;   /* (119.88 Hz counts as 120) */
+        mult = in->refresh_mhz >= 119403 ? 2 : 0;   /* (120 Hz less 0.5%: 119.88 Hz counts as 120) */
     } else {
         mult = in->cap_mhz * 2 <= in->refresh_mhz * 1.005 ? 2 : 0;
         if (in->fg == 2 && in->cap_mhz >= 45000)
@@ -80,9 +81,10 @@ static int sweep(void)
 {
     static const int scales[] = {0, 20, 30, 67, 100};
     static const int fails[] = {UP_WHY_NONE, UP_WHY_FILES, UP_WHY_GPU, UP_WHY_START};
-    static const int hz[] = {60000, 119880, 144000};
+    static const int hz[] = {60000, 119402, 119403, 144000};
     static const int caps[] = {0, 29970, 59940};
     static const int mults[] = {0, 2, 4};
+    static const int mosts[] = {2, 4, 6};
     int n = 0, bad = 0;
     for (int aa = -1; aa <= 6; aa++)
     for (unsigned si = 0; si < sizeof scales / sizeof *scales; si++)
@@ -93,7 +95,8 @@ static int sweep(void)
     for (unsigned hi = 0; hi < sizeof hz / sizeof *hz; hi++)
     for (unsigned ci = 0; ci < sizeof caps / sizeof *caps; ci++)
     for (unsigned mi = 0; mi < sizeof mults / sizeof *mults; mi++)
-    for (int ready = 0; ready <= 1; ready++) {
+    for (unsigned oi = 0; oi < sizeof mosts / sizeof *mosts; oi++)
+    for (int ready = 0; ready <= 7; ready++) {   /* (bits: files, GPU, started) */
         UprIn in = base(aa, fg);
         in.scale_pct = scales[si];
         in.hdr = hdr;
@@ -102,7 +105,10 @@ static int sweep(void)
         in.refresh_mhz = hz[hi];
         in.cap_mhz = caps[ci];
         in.fg_mult = mults[mi];
-        in.fg_files = ready;
+        in.fg_files = ready & 1;
+        in.fg_gpu = (ready >> 1) & 1;
+        in.fg_fail = !((ready >> 2) & 1);
+        in.fg_most = mosts[oi];
         const UprOut o = upr_decide(&in);
         UprOut e;
         expect(&in, &e);
@@ -158,6 +164,9 @@ int main(void)
         assert(!o.dlaa && o.upscale && o.scale_pct == 67);
         in.scale_pct = 25;
         assert(run(&in).scale_pct == UPR_PCT_DLSS_MIN);          /* DLSS stops at Ultra Performance */
+        in.up_fail = UP_WHY_FILES;
+        assert(run(&in).aa_run == UPR_AA_TAA && run(&in).scale_pct == UPR_PCT_DLSS_MIN);   /* (TAA in its place keeps it, as up_pct) */
+        in.up_fail = UP_WHY_NONE;
         in.aa = UPR_AA_FSR;
         assert(run(&in).scale_pct == 25);
         in.aa = UPR_AA_SMAA;

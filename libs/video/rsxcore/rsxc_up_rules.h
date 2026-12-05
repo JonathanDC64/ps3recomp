@@ -83,6 +83,13 @@ static inline const char* upr_why_text(int why)
 /* DLSS goes down to Ultra Performance (3x) and no further: a smaller scale is this with it. */
 #define UPR_PCT_DLSS_MIN 33
 
+/* The scale in use for RSX_UPSCALE's percent (25..99; 0 off) with RSX_AA aa (up_pct): DLSS's floor while DLSS is the
+ * choice on a renderer that has it (dlss_backend), running or not (TAA in its place keeps the scale). */
+static inline int upr_pct(int pct, int aa, int dlss_backend)
+{
+    return pct > 0 && pct < UPR_PCT_DLSS_MIN && upr_aa(aa) == UPR_AA_DLSS && dlss_backend ? UPR_PCT_DLSS_MIN : pct;
+}
+
 /* The choices and what is there. Zero for anything not known; refresh 0 counts as 60 Hz (fg_auto_multiplier). */
 typedef struct UprIn {
     int aa;           /* RSX_AA */
@@ -105,7 +112,7 @@ typedef struct UprOut {
     int aa_run;       /* the AA engine that runs: RSX_AA, or TAA (3) where FSR or DLSS cannot */
     int up_why;       /* UP_WHY_*: why the named upscaler is not the one that runs */
     int upscale;      /* the 3D picture is drawn below the window's size (a scale and a temporal AA) */
-    int scale_pct;    /* the scale in use: 100 native, DLSS not under UPR_PCT_DLSS_MIN */
+    int scale_pct;    /* the scale in use: 100 native; with DLSS the choice, not under UPR_PCT_DLSS_MIN (upr_pct) */
     int dlaa;         /* DLSS at native: DLAA */
     int fg_run;       /* FG_MAKER_* that makes frames, 0 none */
     int fg_why;       /* FG_WHY_*: why it does not (0 with frame generation Off) */
@@ -127,8 +134,7 @@ static inline UprOut upr_decide(const UprIn* in)
     o.upscale = in->scale_pct > 0 && in->scale_pct < 100 && o.aa_run >= UPR_AA_TAA;
     o.scale_pct = 100;
     if (o.upscale) {
-        const int p = in->scale_pct < 25 ? 25 : in->scale_pct;
-        o.scale_pct = o.aa_run == UPR_AA_DLSS && p < UPR_PCT_DLSS_MIN ? UPR_PCT_DLSS_MIN : p;
+        o.scale_pct = upr_pct(in->scale_pct < 25 ? 25 : in->scale_pct, aa, in->d3d12);
     }
     o.dlaa = o.aa_run == UPR_AA_DLSS && !o.upscale;
 

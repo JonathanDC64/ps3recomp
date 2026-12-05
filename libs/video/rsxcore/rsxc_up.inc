@@ -57,13 +57,8 @@ static volatile int s_up_why_fsr, s_up_why_dlss;
 static int up_on(void) { return knob_upscale() > 0 && taa_wants(); }
 
 /* The percent in use: the knob's, but DLSS goes down to Ultra Performance
- * (3x) and no further, so 25..32 is 33 with it (said once by up_batch). */
-#define UP_PCT_DLSS_MIN 33
-static int up_pct(void)
-{
-    const int p = knob_upscale();
-    return p > 0 && p < UP_PCT_DLSS_MIN && aa_mode() == 5 && rc_be_dlss ? UP_PCT_DLSS_MIN : p;
-}
+ * (3x) and no further, so 25..32 is 33 with it (said once by up_batch; upr_pct, rsxc_up_rules.h). */
+static int up_pct(void) { return upr_pct(knob_upscale(), aa_mode(), rc_be_dlss); }
 static int up_engine_ok(void);   /* (rsxc_dlss.inc: FSR or DLSS, the one RSX_AA names, can run) */
 static void up_forget(void);     /* (rsxc_dlss.inc: the upscalers' history starts again) */
 static int up_engine_tried(void); /* (rsxc_dlss.inc: its DLL's load has been tried) */
