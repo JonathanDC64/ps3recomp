@@ -171,6 +171,66 @@ int main(void)
     assert(!fg_noinput_keep(0, 0));
     assert(FG_NOINPUT_KEEP == 60 && FG_GAP_US == 100000);
 
+    /* the counter's line: no FG text when frame generation is Off in Settings, whatever the state */
+    char line[64];
+    assert(!fg_counter_text(line, sizeof line, FG_MAKER_NONE, FG_WHY_NONE, 2, 170, 144000) && !line[0]);
+    assert(!fg_counter_text(line, sizeof line, FG_MAKER_NONE, FG_WHY_MENU, 0, 170, 144000) && !line[0]);
+    assert(!fg_counter_text(line, sizeof line, FG_MAKER_NONE, FG_WHY_ENGINE, 0, 170, 0) && !line[0]);
+    /* making frames: the game's rate and the amount, with the maker's name */
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, FG_WHY_NONE, 2, 170, 144000));
+    assert(!strcmp(line, "Base 170 \xC2\xB7 DLSS FG x2"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_NONE, 2, 60, 144000));
+    assert(!strcmp(line, "Base 60 \xC2\xB7 FSR FG x2"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, FG_WHY_NONE, 4, 60, 240000));
+    assert(!strcmp(line, "Base 60 \xC2\xB7 DLSS FG x4"));
+    /* no reason and no amount known yet: nothing */
+    assert(!fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_NONE, 0, 60, 144000) && !line[0]);
+    /* the states, each code, the display's rate in the past-the-display one */
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, FG_WHY_MENU, 0, 60, 144000));
+    assert(!strcmp(line, "DLSS FG paused (menu)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, FG_WHY_NOT_FRONT, 0, 60, 144000));
+    assert(!strcmp(line, "DLSS FG paused (not in front)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_NO_INPUTS, 0, 60, 144000));
+    assert(!strcmp(line, "FSR FG paused (no picture)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_PAST_DISPLAY, 0, 60, 59940));
+    assert(!strcmp(line, "FSR FG off (60 Hz display)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_PAST_DISPLAY, 0, 60, 0));
+    assert(!strcmp(line, "FSR FG off (slow display)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, FG_WHY_HDR, 0, 60, 144000));
+    assert(!strcmp(line, "DLSS FG off (HDR)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_ENGINE, 0, 60, 144000));
+    assert(!strcmp(line, "FSR FG could not start"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_FSR, FG_WHY_NO_AA, 0, 60, 144000));
+    assert(!strcmp(line, "FSR FG off (set an Upscaler)"));
+    assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, FG_WHY_NO_AA, 0, 60, 144000));
+    assert(!strcmp(line, "DLSS FG off (needs FSR/DLSS)"));
+    /* every code has a short form of about 28 characters at most with the maker's name, and no two are the same */
+    {
+        char seen[FG_WHY_NO_AA + 1][40];
+        memset(seen, 0, sizeof seen);
+        for (int why = FG_WHY_PAST_DISPLAY; why <= FG_WHY_NO_AA; why++) {
+            char st[40];
+            fg_why_short(st, sizeof st, why, 144000, FG_MAKER_DLSS);
+            assert(st[0]);
+            assert(strlen("DLSS FG ") + strlen(st) <= 29);
+            for (int o = FG_WHY_PAST_DISPLAY; o < why; o++) assert(strcmp(seen[o], st) != 0);
+            memcpy(seen[why], st, sizeof st);
+            fg_why_short(st, sizeof st, why, 59940, FG_MAKER_FSR);
+            assert(strlen("FSR FG ") + strlen(st) <= 29);
+            assert(fg_counter_text(line, sizeof line, FG_MAKER_DLSS, why, 2, 60, 144000) && strlen(line) <= 29);
+        }
+        char none[40];
+        fg_why_short(none, sizeof none, FG_WHY_NONE, 144000, FG_MAKER_FSR);
+        assert(!none[0]);   /* (no code: no words) */
+    }
+    /* a buffer that is too small is cut, never overrun */
+    {
+        char tiny[8];
+        assert(fg_counter_text(tiny, sizeof tiny, FG_MAKER_DLSS, FG_WHY_NONE, 2, 170, 144000));
+        assert(strlen(tiny) == 7);
+        assert(!fg_counter_text(NULL, 0, FG_MAKER_DLSS, FG_WHY_MENU, 0, 0, 0));
+    }
+
     printf("test_rsx_fg_auto: ok\n");
     return 0;
 }

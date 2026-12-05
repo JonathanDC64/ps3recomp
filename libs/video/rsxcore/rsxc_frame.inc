@@ -297,7 +297,7 @@ static void rf_vp_pass(RfJob* const j)
                     s_shp_go = taa && shp_plan(&taa_sc, ui_t);   /* RSX_SHARPEN: the engines leave sharpening to the pass only when it will draw */
                     taa_ran = taa && ((aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
                                       (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
-                                      taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok));
+                                      fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m, ui_t == taa_sc.t));
                     if (taa_ran || aa_run_rt(aa_t)) rebind = 1;
                     /* RSX_SHARPEN (rsxc_sharp.inc): with no UI split the scene is final in T, where the engine
                      * left it; with one it is final in T' after the split (below), so the pass waits for it */

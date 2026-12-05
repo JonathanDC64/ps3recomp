@@ -16,11 +16,14 @@
  * of AMD's is linked or in the repository: the headers in ffx/ only describe
  * the calls.
  *
- * The inputs are FSR's (RSX_AA=4, rsxc_ffx.inc): the depth, the motion
+ * The inputs are the temporal AA's, whichever it is (RSX_AA=3 TAA, 4 FSR, 5 DLSS/DLAA): the depth, the motion
  * vectors (previous UV minus current UV), the jitter, the camera, and the
- * frame time, which ffx_run has at its op in rf_vp_pass, on the batches where
- * it ran. fg_prepare then records AMD's prepare dispatch (depth and motion in
- * the form frame generation wants) on the frame's list.
+ * frame time, which the upscaler (ffx_run or dlss_run; TAA's own taa_fg_motion
+ * makes the vectors in FSR's form) has at its op in rf_vp_pass, on the batches
+ * where it ran. fg_prepare then records AMD's prepare dispatch (depth and motion in
+ * the form frame generation wants) on the frame's list. So FSR 3.1 frame generation is a
+ * choice of its own, with any of the three; with no temporal AA (Off, FXAA, SMAA) there are no
+ * vectors, and it does not generate (FG_WHY_NO_AA).
  *
  * The HUD: frame generation takes the HUD out of the picture it makes frames
  * from only when it is told what the picture looks like without it (AMD's
@@ -47,7 +50,7 @@
  * only follows a game frame that was prepared (the repaint of the overlay
  * and a frame whose scene did not run FSR are shown as they are).
  *
- * Where it does not generate: other AA than RSX_AA=4 (one line, once), HDR
+ * Where it does not generate: no temporal AA (RSX_AA under 3: one line, once), HDR
  * output (the swap chain is FP16; one line, once: SDR only for now), the
  * context failing (one line, and not tried again until a size changes), the
  * frame generation DLL not there (the start goes on without it). A frame whose
@@ -405,8 +408,8 @@ static void fg_fsr_on(void)
     s_fg.on = 1;
     s_fg.kind = FG_FSR;
     printf("[FG] FSR 3.1 frame generation x2: AMD's swap chain made (%ux%u)\n", s_fg.sw, s_fg.sh);
-    if (aa_mode() != 4) {   /* (the mode can change while running: the swap chain stays) */
-        printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating until it is\n");
+    if (aa_mode() < 3) {   /* (the mode can change while running: the swap chain stays) */
+        printf("[FG] FSR frame generation needs a temporal AA (RSX_AA=3 TAA, 4 FSR or 5 DLSS) for its motion vectors; not generating until it is\n");
         s_fg.said_aa = 1;
     }
 }
@@ -503,15 +506,23 @@ static void fgm_update(void);
 static void fgm_why(int expected, int no_inputs);
 static void fgm_pace(void);
 
+/* The AA is one the engine takes its inputs from: FSR's frame generation any temporal one (RSX_AA=3 TAA, 4 FSR, 5 DLSS),
+ * DLSS's the two upscalers (4, 5). */
+static int fg_aa_ok(void)
+{
+    const int m = aa_mode();
+    return s_fg.kind == FG_DLSS ? m == 4 || m == 5 : m >= 3;
+}
+
 /* ui_mode (rsxc_ui.inc): the UI split is on while frame generation can run, as
  * RSX_UPSCALE has it: window mode, or RSX_UI_RES's fixed size when it gives one.
  * The HUD-less picture is T' at the split, at the display size, before any HUD
- * draw (fg_split). Not when the knob went to 0 while running, or the AA is not the upscaler frame generation takes its
- * inputs from (FSR's: RSX_AA=4, the only mode that generates; DLSS's: 4 or 5). */
+ * draw (fg_split). Not when the knob went to 0 while running, or the AA is not one the engine takes its
+ * inputs from (fg_aa_ok). */
 static int fg_ui_wants(void)
 {
     if (!s_fg.on) return 0;
-    return fg_wanted() && (s_fg.kind == FG_DLSS ? aa_mode() == 4 || aa_mode() == 5 : aa_mode() == 4);
+    return fg_wanted() && fg_aa_ok();
 }
 
 /* ffxConfigure for frame number s_fg.fid (the lock held): generate or not,
@@ -971,6 +982,8 @@ static void fgm_why(int expected, int no_inputs)
         why = s_fgm.knob >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;   /* (a fixed amount under 2: the engine makes none) */
     } else if (fgm_menu_up()) {
         why = FG_WHY_MENU;
+    } else if (!fg_aa_ok()) {
+        why = FG_WHY_NO_AA;
     } else if (!s_fgm.front) {
         why = FG_WHY_NOT_FRONT;
     } else if (no_inputs) {
@@ -1084,23 +1097,24 @@ const char* rsxc_fg_why_text(int why)
     case FG_WHY_NO_INPUTS:    return "no game picture to make frames from (menu, movie or loading)";
     case FG_WHY_ENGINE:       return "frame generation could not start here";
     case FG_WHY_MENU:         return "the F1 menu is open (frame generation waits for it to close)";
+    case FG_WHY_NO_AA:        return "frame generation needs an Upscaler: TAA, FSR or DLSS (DLSS frame generation: FSR or DLSS)";
     default:                  return "";
     }
 }
 
-/* The reason in a few words, to read after "frame generation " in the frame rate counter's line ("165 fps (frame
- * generation paused: window not in front)"); "" for none. */
-const char* rsxc_fg_why_short(int why)
+/* For the frame rate counter (the port declares them under _WIN32): the engine chosen in Settings now, FG_MAKER_*
+ * (rsxc_fg_auto.h): 0 when frame generation is Off, the engine that is asked for otherwise (running or not). */
+int rsxc_fg_maker(void) { return fg_engine(); }
+
+/* The counter's line under the big number (rsxc_fg_auto.h, fg_counter_text): while frames are made "Base <base_fps> \xC2\xB7
+ * DLSS FG x2", else the state in a few words ("DLSS FG paused (menu)", "FSR FG off (60 Hz display)"). Nothing (0, out
+ * empty) when frame generation is Off in Settings. base_fps: the game's own rate, which the counter measures. */
+int rsxc_fg_counter_line(char* out, int n, int base_fps)
 {
-    switch (why) {
-    case FG_WHY_PAST_DISPLAY: return "off: 2x is past the display's rate";
-    case FG_WHY_HDR:          return "off: HDR is on";
-    case FG_WHY_NOT_FRONT:    return "paused: window not in front";
-    case FG_WHY_NO_INPUTS:    return "paused: no game picture";
-    case FG_WHY_ENGINE:       return "is not running";
-    case FG_WHY_MENU:         return "paused: menu open";
-    default:                  return "";
-    }
+    if (!out || n <= 0) return 0;
+    const int maker = fg_engine();
+    return fg_counter_text(out, (size_t)n, maker, maker ? rsxc_fg_why() : FG_WHY_NONE, rsxc_fg_auto_pick(), base_fps,
+                           s_fgm.refresh_mhz);
 }
 
 /* rc_overlay_tick: 1 while frame generation is making frames for the game's own Presents. The overlay's repaint (a Present
@@ -1946,15 +1960,33 @@ static void sl_stop(void)
     memset(&s_fg, 0, sizeof s_fg);
 }
 
-/* rf_vp_pass: the upscaler's answer, passed on. FSR's frame generation
- * prepares after FSR (RSX_AA=4) only; DLSS's takes the inputs after either
- * upscaler. split: the batch's UI split follows (fg_split). */
+/* rf_vp_pass: the upscaler's answer, passed on. Both engines take the inputs after either upscaler (FSR's run
+ * and DLSS's leave the same jitter, vectors and depth: FSR's frame generation prepares after either); TAA's are
+ * fg_ran_taa's. split: the batch's UI split follows (fg_split). */
 static int fg_ran(int ran, const SceneCam* sc, int split)
 {
     if (ran && s_fg.on) {
         s_fgm.scene_seen = 1;
         if (s_fg.kind == FG_DLSS) sl_inputs(sc, s_ffx.last_jit, s_ffx.last_reset, split);
-        else if (aa_mode() == 4) fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset, split);
+        else fg_prepare(sc, s_ffx.last_jit, s_ffx.last_reset, split);
+    }
+    return ran;
+}
+
+/* rf_vp_pass: TAA's answer (RSX_AA=3, or an upscaler that could not run), passed on. FSR's frame generation then gets
+ * its vectors from taa_fg_motion (pass 1 again, in FSR's form, over the one TAA resolved with), and the jitter this
+ * batch drew with (jit: T's pixels, as the upscalers get it; none: no jitter). DLSS's takes the upscalers' only. */
+static int fg_ran_taa(int ran, const SceneCam* sc, const float* jit, const float* mv_m, int split)
+{
+    if (ran && s_fg.on && s_fg.kind == FG_FSR && fg_wanted()) {
+        s_fgm.scene_seen = 1;
+        if (fgm_inputs_wanted()) {
+            static const float zero2[2] = {0.0f, 0.0f};
+            taa_fg_motion(sc, mv_m);
+            fg_prepare(sc, jit ? jit : zero2, !s_taa.fg_follow, split);
+        } else {
+            s_fg.skipped = 1;   /* (no prepare for it: AMD's history starts again when frames are made, as fg_prepare has it) */
+        }
     }
     return ran;
 }
@@ -2119,7 +2151,7 @@ static void fg_present_begin(int game_frame)
             s_fg.sk_off++;
         } else {
             s_fg.sk_fsr++;
-            if (aa_mode() != 4 && !s_fg.said_aa++) printf("[FG] frame generation needs RSX_AA=4 (FSR 3.1); not generating\n");
+            if (!fg_aa_ok() && !s_fg.said_aa++) printf("[FG] FSR frame generation needs a temporal AA (RSX_AA=3 TAA, 4 FSR or 5 DLSS) for its motion vectors; not generating\n");
         }
         fg_configure(0, 0);
     }
@@ -2408,6 +2440,11 @@ static void fg_stop(void)
 static int fg_ran(int ran, const SceneCam* sc, int split)
 {
     (void)sc; (void)split;
+    return ran;
+}
+static int fg_ran_taa(int ran, const SceneCam* sc, const float* jit, const float* mv_m, int split)
+{
+    (void)sc; (void)jit; (void)mv_m; (void)split;
     return ran;
 }
 static void fg_split(int slot) { (void)slot; }
