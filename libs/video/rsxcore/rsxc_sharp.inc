@@ -6,7 +6,10 @@
  * runs). A percentage turns the engines' own sharpening off (FSR's RCAS, TAA's
  * one-stop pass) and sharpens once, here, for every engine that runs on the scene
  * target (TAA, FSR, DLSS/DLAA); 0 is no sharpening at all. Written from scratch:
- * an unsharp step over the picture's four neighbours, kept inside their range
+ * an unsharp step against the blur of the picture's neighbours (half from the four
+ * next to it, half from the four two pixels away: a picture a DLSS or FSR brings up
+ * from below the window's size is soft over about two pixels, and one pixel's reach
+ * does not see that), SHP_GAIN times the strength, kept inside the neighbours' range
  * widened by 30% of itself times the strength (a step may overshoot a little, not
  * ring), with these things that make it adaptive:
  *  - contrast: hard edges get less of it than soft texture (a step that is
@@ -44,13 +47,16 @@
 
 #define SHP_NEAR_M 80.0f    /* strength starts to fall here (metres) ... */
 #define SHP_FAR_M  800.0f   /* ... and is gone here */
-#define SHP_SLACK  "0.3"    /* the push may pass the neighbours' range by this share of it, times the strength (HLSL text) */
+#define SHP_GAIN   2.5f     /* the step is the strength times this times the pixel's difference from the blur of its neighbours */
+#define SHP_REACH  0.5f     /* how much of that blur is from two pixels away rather than one */
+#define SHP_EDGE_LOSS 0.4f  /* what a hard edge loses of the strength */
+#define SHP_SLACK  "0.3"   /* the push may pass the neighbours' range by this share of it, times the strength (HLSL text) */
 
 /* shp_pct (RSX_SHARPEN's percent, -1 for "default") is in rsxc_up.inc: the engines read it. */
 
 static const char rsx_shp_src[] =
-    "cbuffer K : register(b0) { float4 p0; float4 p1; float4 p2; };\n"
-    /* p0: amount (0..1), near, far, FP16 target; p1: zk0, zk1, depth w, depth h; p2: target w, h, debug (RSX_SHARPEN_DEBUG, for the tests: 1 writes amount, depth fade, edge as R, G, B; 2 writes adapt, contrast, depth jump) */
+    "cbuffer K : register(b0) { float4 p0; float4 p1; float4 p2; float4 p3; };\n"
+    /* p0: amount (0..1), near, far, FP16 target; p1: zk0, zk1, depth w, depth h; p2: target w, h, debug (RSX_SHARPEN_DEBUG, for the tests: 1 writes amount, depth fade, edge as R, G, B; 2 writes adapt, contrast, depth jump), gain; p3: reach (0: the blur is the four neighbours, 1: the four two pixels away), hard-edge loss */
     "Texture2D<float4> t0 : register(t0);\n"   /* the target's copy */
     "Texture2D<float4> t1 : register(t1);\n"   /* the scene's depth */
     "Texture2D<float4> t2 : register(t2);\n"   /* (the 1 x 1: the table is three wide) */
@@ -104,19 +110,21 @@ static const char rsx_shp_src[] =
     "    const float3 lw = float3(0.25, 0.5, 0.25);\n"
     "    const float lb = dot(b, lw), ld = dot(d, lw), lf = dot(f, lw), lh = dot(h, lw), le = dot(e, lw);\n"
     "    const float rng = max(max(max(lb, ld), max(lf, lh)), le) - min(min(min(lb, ld), min(lf, lh)), le);\n"
-    "    const float adapt = 1.0 - 0.6 * saturate(rng * 2.5);\n"   /* soft texture gets all of it, a hard edge 40% */
+    "    const float adapt = 1.0 - p3.y * saturate(rng * 2.5);\n"   /* soft texture gets all of it, a hard edge what SHP_EDGE_LOSS leaves */
     "    const float amt = p0.x * adapt * fd * edge;\n"
     "    if (p2.z > 1.5 && p2.z < 2.5) return float4(adapt, saturate(rng * 2.5), saturate(jump), 1.0);\n"   /* RSX_SHARPEN_DEBUG=2 */
     "    if (p2.z > 0.5 && p2.z < 1.5) return float4(amt, fd, edge, 1.0);\n"   /* RSX_SHARPEN_DEBUG=1: the numbers, for the tests */
     "    if (amt <= 0.0) return float4(raw, 1.0);\n"
-    "    const float3 avg = 0.25 * (b + d + f + h);\n"
+    "    const float3 avg4 = 0.25 * (b + d + f + h);\n"
+    "    const float3 avgw = 0.25 * (tap(p + int2(0, -2)) + tap(p + int2(-2, 0)) + tap(p + int2(2, 0)) + tap(p + int2(0, 2)));\n"
+    "    const float3 avg = lerp(avg4, avgw, p3.x);\n"
     /* (a difference of a level or two of the 8 bits is grain and rounding: left alone, so it is not boosted) */
     "    const float amc = amt * smoothstep(0.002, 0.008, abs(le - dot(avg, lw)));\n"
     "    const float3 lo = min(min(min(b, d), min(f, h)), e), hi = max(max(max(b, d), max(f, h)), e);\n"
     /* The neighbours' range, widened by a little of itself (more where the contrast is soft): the push can't ring far
      * past an edge, and a pixel at a local peak of fine texture can still be lifted. */
     "    const float3 sl = (hi - lo) * (" SHP_SLACK " * amc);\n"
-    "    float3 s = clamp(e + amc * (e - avg), lo - sl, hi + sl);\n"
+    "    float3 s = clamp(e + p2.w * amc * (e - avg), lo - sl, hi + sl);\n"
     "    s = p0.w > 0.5 ? min(s, 0.995) : saturate(s);\n"
     "    return float4(dec(s), 1.0);\n"
     "}\n"
@@ -259,6 +267,13 @@ static int shp_run(const SceneCam* sc, int t)
     k[0] = (float)pct / 100.0f; k[1] = SHP_NEAR_M; k[2] = SHP_FAR_M; k[3] = fp16 ? 1.0f : 0.0f;
     k[4] = sc->zk[0]; k[5] = sc->zk[1]; k[6] = (float)s_zeta[sc->z].hw; k[7] = (float)s_zeta[sc->z].hh;
     k[8] = (float)r->hw; k[9] = (float)r->hh;
+    {   /* RSX_SHARPEN_GAIN, _REACH, _EDGE_LOSS (live, for the tests): the three SHP_ values above */
+        static float gn = -1.0f, rc = -1.0f, el = -1.0f;
+        PS3_KNOB(gn, taa_knob_f("RSX_SHARPEN_GAIN", SHP_GAIN, 0.0f, 16.0f));
+        PS3_KNOB(rc, taa_knob_f("RSX_SHARPEN_REACH", SHP_REACH, 0.0f, 1.0f));
+        PS3_KNOB(el, taa_knob_f("RSX_SHARPEN_EDGE_LOSS", SHP_EDGE_LOSS, 0.0f, 1.0f));
+        k[11] = gn; k[12] = rc; k[13] = el;
+    }
     { static int dbg = -1; PS3_KNOB(dbg, ps3_env_int("RSX_SHARPEN_DEBUG", 0)); k[10] = (float)dbg; }
     off_rt_transition(t, GPU_STATE_RENDER_TARGET);
     taa_draw(c, r->rtv, r->hw, r->hh, s_shp.lay, s_shp.pso[fp16], at, k);
