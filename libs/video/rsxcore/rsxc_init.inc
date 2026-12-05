@@ -281,7 +281,7 @@ static int init_d3d12(u32 width, u32 height)
          * null SRVs (step C4). The regions name its tables for Vulkan: the
          * per-draw windows, the AA source (POST_SRV_AA, a table per half),
          * SMAA's 3-wide windows (POST_SRV_SMAA: two per half), RSX_AO's 4-wide
-         * ones (POST_SRV_AO: three per half) and, with RSX_MBLUR_FP set,
+         * ones (POST_SRV_AO: three per half, then the light shadows' one per half) and, with RSX_MBLUR_FP set,
          * RSX_MBLUR's 4-wide ones (POST_SRV_MB: four per half, past the
          * heap's usual end). */
         {
@@ -294,7 +294,7 @@ static int init_d3d12(u32 width, u32 height)
             pd.region[0].first = DRAW_SRV_BASE; pd.region[0].tables = DRAW_SRV_SETS * MAX_DRAWS; pd.region[0].size = RSX_FP_UNITS;
             pd.region[1].first = POST_SRV_AA; pd.region[1].tables = 2; pd.region[1].size = 1;
             pd.region[2].first = POST_SRV_SMAA; pd.region[2].tables = 4; pd.region[2].size = 3;
-            pd.region[3].first = POST_SRV_AO; pd.region[3].tables = 6; pd.region[3].size = 4;   /* RSX_AO's (rsxc_ao.inc) */
+            pd.region[3].first = POST_SRV_AO; pd.region[3].tables = 8; pd.region[3].size = 4;   /* RSX_AO's (rsxc_ao.inc), the light shadows' screen pass's (rsxc_plscreen.inc) */
             {
                 const char* mbfp = getenv("RSX_MBLUR_FP");
                 const char* shp = getenv("RSX_SHARPEN");

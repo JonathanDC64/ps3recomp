@@ -45,6 +45,7 @@ static inline u32 draw_srv(u32 d)
 }
 
 #include "rsxc_plcube.inc"   /* RSX_LIGHT_SHADOWS */
+#include "rsxc_plscreen.inc"   /* RSX_LIGHT_SHADOWS: the screen pass for torches */
 
 /* The VP pass's binds for the whole batch: at its start, and again after
  * each part RSX_SUBMIT_SPLIT submits (a part's submit drops every bind,
@@ -226,11 +227,13 @@ static void rf_vp_pass(RfJob* const j)
             }
             if (!knob_cs()) s_cs.log_valid = 0;
             s_cs.go = 0;
-            if ((knob_scene_log() > 0 || knob_ao() || knob_cs()) && j->present && j->n >= AA_MIN_SCENE) {
+            s_pls.go = 0;
+            const int pls_w = pls_check(j);   /* RSX_LIGHT_SHADOWS: the screen pass wanted (rsxc_plscreen.inc) */
+            if ((knob_scene_log() > 0 || knob_ao() || knob_cs() || pls_w) && j->present && j->n >= AA_MIN_SCENE) {
                 int why = SC_RUN;
                 const int ok = scene_pick(draws, j->n, j->par, &scam, &why);
                 if (knob_scene_log() > 0) scene_log(&scam, ok, why, j->n);
-                if (ok && (knob_ao() || knob_cs())) ao_before = ao_point(draws, j->n, &scam);
+                if (ok && (knob_ao() || knob_cs() || pls_w)) ao_before = ao_point(draws, j->n, &scam);
                 if (knob_ao()) {
                     ao_log(draws, j->n, &scam, ao_before, !ok ? s_sc_why[why] : ao_before < 0 ? k_ao_no_point : NULL);
                     if (ao_before < 0) s_ao.hist_ok = 0;   /* (the next AO'd scene is not the last's) */
@@ -240,6 +243,7 @@ static void rf_vp_pass(RfJob* const j)
                     if (ao_before >= 0) cs_begin(draws, j->n, &scam, ao_before, j->par);
                     else cs_log(!ok ? s_sc_why[why] : k_ao_no_point);
                 }
+                if (pls_w) pls_begin(ok, !ok ? s_sc_why[why] : NULL, ao_before);
             }
             /* RSX_UI_RES: not before what needs T at the render size, the blur
              * (it draws as T's own pass) and AO. */
@@ -322,6 +326,7 @@ static void rf_vp_pass(RfJob* const j)
                         ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
                     rebind = ao_ran;
                     if (cs_run(&scam, j->jit, ao_ran)) rebind = 1;
+                    if (pls_run(&scam, j->jit, j->par)) rebind = 1;
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
