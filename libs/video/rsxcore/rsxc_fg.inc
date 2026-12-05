@@ -996,14 +996,15 @@ static void fgm_why(int expected, int no_inputs)
 /* Reflex's mode (RSX_FG_REFLEX, live: 0 the menu's Off, 1 low latency, 2 with boost; never off while DLSS frame
  * generation runs: 0 acts as 1) and its frame limit (Auto with no cap: the drawn rate held under the display), set
  * when they change. The lock held. */
+static int s_rf_was = -1;   /* RSX_FG_REFLEX as last seen (0 for Off); sl_begin sets it, its line covers the start */
 static void sl_reflex_apply(void)
 {
-    static int knob = -1, was = -1;   /* (was: the knob last seen; -1 before the first look, which sl_begin's line covers) */
+    static int knob = -1;
     PS3_KNOB(knob, ps3_env_int("RSX_FG_REFLEX", 1));
     const int mode = knob < 2 ? 1 : 2;
-    if (knob <= 0 && was > 0)   /* (turned Off in the menu while DLSS frame generation runs) */
+    if (knob <= 0 && s_rf_was > 0)   /* (turned Off in the menu while DLSS frame generation runs) */
         printf("[FG] NVIDIA Reflex is Off in the settings: on while DLSS frame generation runs (it needs Reflex)\n");
-    was = knob > 0 ? knob : 0;
+    s_rf_was = knob > 0 ? knob : 0;
     const unsigned limit = fgm_held() >= 2 && !fgm_menu_up() ? s_fgm.limit_us : 0u;   /* (the menu's repaints run at the display's rate) */
     if (mode == s_sl.rf_mode && limit == s_sl.rf_limit) return;
     if (!s_sl.reflex(mode, limit)) {
@@ -1446,6 +1447,7 @@ static void sl_begin(void)
 {
     const int asked = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex; 0 acts as 1) */
     const int reflex = asked < 2 ? 1 : 2;
+    s_rf_was = asked > 0 ? asked : 0;
     if (!s_sl.reflex(reflex, 0)) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
     s_sl.rf_mode = reflex;
     s_sl.rf_limit = 0;
