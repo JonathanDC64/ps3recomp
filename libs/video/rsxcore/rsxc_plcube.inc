@@ -29,6 +29,10 @@ static int s_plc_nlights;
 static float s_plc_prev[PL_MAX_LIGHTS][8];
 static u8 s_plc_prev_carried[PL_MAX_LIGHTS];
 static int s_plc_nprev;
+/* Per cube light, this batch's and the last one's (pl_hold): how many
+ * batches it has been held, and in how many the lit draws had it before. */
+static u32 s_plc_age[PL_MAX_LIGHTS], s_plc_prev_age[PL_MAX_LIGHTS];
+static u32 s_plc_seen[PL_MAX_LIGHTS], s_plc_prev_seen[PL_MAX_LIGHTS];
 /* This batch's cube lights someone carries (the player's own glow), set
  * with the cubes; the others (torches, braziers) get the screen pass
  * (rsxc_plscreen.inc) when RSX_LIGHT_SHADOWS_SCREEN is on. s_pls_seen and
@@ -54,6 +58,63 @@ static int pl_prev_of(const float* v)
         if (!memcmp(&v[4], &p[4], 4 * sizeof(float)) && dx * dx + dy * dy + dz * dz < 1.0f) return i;
     }
     return -1;
+}
+
+/* A torch or a brazier the last batch shadowed and this one's lit draws
+ * leave out is kept: the game gives each draw a few lights, and a torch
+ * 3-12 m away drops out of every draw now and then (1-70 frames on the 1-1
+ * walk; at 3-8 m often more than 20), so its shadows (and an enemy's near
+ * it) came and went. It is kept for as many batches as the draws had it
+ * before, at least PL_HOLD and at most PL_HOLD_MAX (4 s at 60 fps). It stays
+ * where it was, moved by the camera's step: the lights are camera-relative
+ * and world-aligned, and a light no one carries seen in both batches moved
+ * by minus that step. Without such a light (the held torch was often the
+ * only one left besides the player's glow) the last step is taken again, for
+ * at most PL_HOLD batches; after that nothing is held. A light is not held
+ * where this batch has one within 30 cm: the same light with another colour
+ * (a flash that fades), which would take a slot each frame. Before the pick
+ * (pl_lights_pick). */
+#define PL_HOLD     20
+#define PL_HOLD_MAX 240
+static float s_pl_step[3];
+static int s_pl_step_age = PL_HOLD + 1;   /* batches since the step was seen */
+static void pl_hold(void)
+{
+    float step[3] = {0, 0, 0};
+    int ns = 0;
+    for (u32 i = 0; i < s_pl_nl; i++) {
+        const int pv = pl_prev_of(s_pl_l[i].v);
+        if (pv < 0 || s_plc_prev_carried[pv]) continue;
+        for (int k = 0; k < 3; k++) step[k] += s_pl_l[i].v[k] - s_plc_prev[pv][k];
+        ns++;
+    }
+    if (ns) {
+        for (int k = 0; k < 3; k++) s_pl_step[k] = step[k] / (float)ns;
+        s_pl_step_age = 0;
+    } else if (s_pl_step_age <= PL_HOLD) {
+        s_pl_step_age++;
+    }
+    if (s_pl_step_age > PL_HOLD) return;
+    for (int p = 0; p < s_plc_nprev; p++) {
+        const u32 seen = s_plc_prev_seen[p];
+        const u32 most = seen < PL_HOLD ? PL_HOLD : seen > PL_HOLD_MAX ? PL_HOLD_MAX : seen;
+        if (s_plc_prev_carried[p] || s_plc_prev_age[p] >= most) continue;
+        float at[3];
+        for (int k = 0; k < 3; k++) at[k] = s_plc_prev[p][k] + s_pl_step[k];
+        int here = 0;
+        for (u32 i = 0; i < s_pl_nl && !here; i++) {
+            const float* v = s_pl_l[i].v;
+            const float dx = v[0] - at[0], dy = v[1] - at[1], dz = v[2] - at[2];
+            here = pl_prev_of(v) == p || dx * dx + dy * dy + dz * dz < 0.09f;
+        }
+        if (here || s_pl_nl == sizeof s_pl_l / sizeof s_pl_l[0]) continue;
+        PlLight* h = &s_pl_l[s_pl_nl++];
+        memcpy(h->v, s_plc_prev[p], sizeof h->v);
+        for (int k = 0; k < 3; k++) h->v[k] = at[k];
+        h->draws = 0;
+        h->age = s_plc_prev_age[p] + 1u;
+        h->seen = seen;
+    }
 }
 
 /* A bank of the batch's own numbering (vp_record_cb's rule), or ~0u. */
@@ -108,20 +169,27 @@ static int pl_lights_pick(int mode)
     const float max_end = mode < 2 ? 6.0f : 12.0f, max_d = mode < 2 ? 8.0f : 20.0f;
     int n = 0;
     float dist[PL_MAX_LIGHTS];
+    pl_hold();
     for (u32 i = 0; i < s_pl_nl; i++) {
         const float* v = s_pl_l[i].v;
         const float dt = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (!(v[7] > 0.0f && v[7] <= max_end && dt < max_d)) continue;
-        const float d = pl_prev_of(v) >= 0 ? dt * 0.8f : dt;
+        const int pv = pl_prev_of(v);
+        const float d = pv >= 0 ? dt * 0.8f : dt;
         int at = n;
         while (at > 0 && dist[at - 1] > d) at--;
         if (at >= want) continue;
         for (int j = (n < want ? n : want - 1); j > at; j--) {
             dist[j] = dist[j - 1];
             memcpy(s_plc_light[j], s_plc_light[j - 1], sizeof s_plc_light[j]);
+            s_plc_age[j] = s_plc_age[j - 1];
+            s_plc_seen[j] = s_plc_seen[j - 1];
         }
         dist[at] = d;
         memcpy(s_plc_light[at], v, sizeof s_plc_light[at]);
+        s_plc_age[at] = s_pl_l[i].age;
+        /* (seen goes on counting when a light comes back, as long as it is the same one) */
+        s_plc_seen[at] = s_pl_l[i].age ? s_pl_l[i].seen : pv >= 0 ? (s_plc_prev_seen[pv] < 100000u ? s_plc_prev_seen[pv] + 1u : s_plc_prev_seen[pv]) : 1u;
         if (n < want) n++;
     }
     return n;
@@ -275,6 +343,8 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     s_plc_have = 1;
     memcpy(s_plc_prev, s_plc_light, sizeof s_plc_prev);
     memcpy(s_plc_prev_carried, carried, sizeof carried);
+    memcpy(s_plc_prev_age, s_plc_age, sizeof s_plc_age);
+    memcpy(s_plc_prev_seen, s_plc_seen, sizeof s_plc_seen);
     memcpy(s_plc_carried, carried, sizeof carried);
     s_plc_nprev = nl;
 }

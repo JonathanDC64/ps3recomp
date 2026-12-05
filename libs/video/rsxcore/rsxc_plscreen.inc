@@ -29,11 +29,15 @@
  * share of the light a character blocks; times how much the surface faces
  * the light (a surface turned away has none), times a falloff from 0.3 of
  * the end to the end. The strongest light darkens T by
- * RSX_LIGHT_SHADOWS_SCREEN_STRENGTH percent (live, 50) of that. The light's
+ * RSX_LIGHT_SHADOWS_SCREEN_STRENGTH percent (live, 50) of that. T's white
+ * is 0.5 and the game's later passes clip above it, so a bright stone above
+ * white hardly darkened and showed as a hole in the shadow: within the
+ * shadow T is first brought down to white (fully where the shadow is full),
+ * then darkened, the same share for dim and bright pixels. The light's
  * place is its cube's (s_plc_org): RSX_LIGHT_SHADOWS_SCREEN_LIFT cm above
  * the game's, which sits at the foot of the fire, below the floor's level.
  * RSX_LIGHT_SHADOWS_SCREEN_VIEW=1 (live) shows the darkening alone, in grey
- * (white: none), where the pass reaches.
+ * (white: none, written as T's white, 0.5), where the pass reaches.
  *
  * The cubes' atlas is read at the table's t1, the scene's depth at t0, T's
  * copy at t2. The table is the pass's own (POST_SRV_PLS, one 4-wide table a
@@ -174,8 +178,12 @@ static const char rsx_pls_src[] =
     "        if (facing * fall <= 0.0) continue;\n"
     "        dark = max(dark, STRN / 100.0 * blocked(v, L.w, l) * facing * fall);\n"
     "    }\n"
-    "    if (PVIEW == 1) return float4((1.0 - dark).xxx, col.a);\n"
-    "    return float4(col.rgb * (1.0 - dark), col.a);\n"
+    "    if (PVIEW == 1) return float4((0.5 - 0.5 * dark).xxx, col.a);   // (white is 0.5)\n"
+    "    // T's white is 0.5 and the game's later passes clip above it: a lit stone at 0.8 shows white,\n"
+    "    // and at half of that still near white. So in the shadow T comes down to white first, as far\n"
+    "    // as the shadow is full, then darkens: what shows darkens by the same share everywhere.\n"
+    "    const float full = saturate(dark * 100.0 / max(STRN, 1.0));\n"
+    "    return float4(lerp(col.rgb, min(col.rgb, 0.5), full) * (1.0 - dark), col.a);\n"
     "}\n";
 
 /* The pipelines for soft radius r, strength st (percent) and view; made again when
