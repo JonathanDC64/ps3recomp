@@ -759,6 +759,15 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_pad_map PRIVATE -UNDEBUG)
     endif()
     add_test(NAME pad_map COMMAND test_pad_map)
+    # RSX_UPSCALE's rules: waiting for the render targets after a window resize, the sizes an upscaler is asked for, the line (rsxc_up_rules.h).
+    add_executable(test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c)
+    target_include_directories(test_rsx_up_rules PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_up_rules PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_up_rules PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_up_rules COMMAND test_rsx_up_rules)
     # A port's own image in place of a title's texture: the table of hooks (rsx_texture_override.c).
     add_executable(test_rsx_texture_override libs/video/tests/test_rsx_texture_override.c
                    libs/video/rsx_texture_override.c)
