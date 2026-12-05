@@ -14,6 +14,7 @@
 #define RSXC_FG_AUTO_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,7 +26,8 @@ enum {
     FG_WHY_NOT_FRONT,      /* the window is not the one in front (DLSS frame generation makes no frame then) */
     FG_WHY_NO_INPUTS,      /* menus, movies, loading: no depth and motion this frame (or no temporal upscaler) */
     FG_WHY_ENGINE,         /* the engine did not start, or cannot run here */
-    FG_WHY_MENU            /* a menu of our own UI (the F1 menu) is open: frame generation waits for it to close */
+    FG_WHY_MENU,           /* a menu of our own UI (the F1 menu) is open: frame generation waits for it to close */
+    FG_WHY_NO_AA           /* the anti-aliasing gives the engine no inputs (FSR's engine takes TAA, FSR and DLSS; DLSS's FSR and DLSS) */
 };
 
 /* The slack of the rule: a cap x M up to 0.5% past the refresh still fits, which takes a /1.001 mode (119.88 Hz,
@@ -192,6 +194,60 @@ static inline int fg_cap_mhz(const char* fps_env, const char* vsync_env, int ref
         }
     }
     return cap;
+}
+
+/* ---- The words for the frame rate counter (the port's, under the big number) ----
+ *
+ * One short line, with the engine's name ("DLSS FG", "FSR FG"): while frames are made "Base 170 \xC2\xB7 DLSS FG x2" (the
+ * game's own rate, a middle dot, the amount), else the state ("DLSS FG paused (menu)", "FSR FG off (60 Hz display)"), each
+ * about 28 characters at most. The long reasons are in the [FG] log lines and Settings' help (rsxc_fg_why_text). */
+#define FG_MAKER_NONE 0   /* frame generation is Off in Settings */
+#define FG_MAKER_FSR  1
+#define FG_MAKER_DLSS 2
+
+static inline const char* fg_maker_name(int maker)
+{
+    return maker == FG_MAKER_DLSS ? "DLSS FG" : maker == FG_MAKER_FSR ? "FSR FG" : "FG";
+}
+
+/* A code's state in a few words, to follow the engine's name: "paused (menu)". refresh_mhz is the display (the "past
+ * the display" case names it; 0: not known), maker the engine (what the Upscaler has to be differs). Empty for no code. */
+static inline void fg_why_short(char* out, size_t n, int why, int refresh_mhz, int maker)
+{
+    if (!out || n == 0) return;
+    out[0] = 0;
+    switch (why) {
+    case FG_WHY_PAST_DISPLAY:
+        if (refresh_mhz > 0) snprintf(out, n, "off (%d Hz display)", (int)((refresh_mhz + 500) / 1000));
+        else snprintf(out, n, "off (slow display)");
+        break;
+    case FG_WHY_HDR:        snprintf(out, n, "off (HDR)"); break;
+    case FG_WHY_NOT_FRONT:  snprintf(out, n, "paused (not in front)"); break;
+    case FG_WHY_NO_INPUTS:  snprintf(out, n, "paused (no picture)"); break;
+    case FG_WHY_ENGINE:     snprintf(out, n, "could not start"); break;
+    case FG_WHY_MENU:       snprintf(out, n, "paused (menu)"); break;
+    case FG_WHY_NO_AA:      snprintf(out, n, maker == FG_MAKER_DLSS ? "off (needs FSR/DLSS)" : "off (set an Upscaler)"); break;
+    default: break;
+    }
+}
+
+/* The counter's line: 1 when there is one in out, 0 when there is none to show (frame generation Off in Settings,
+ * maker 0; or no reason and no amount known yet). why 0 and mult >= 2: frames are made, base_fps the game's rate. */
+static inline int fg_counter_text(char* out, size_t n, int maker, int why, int mult, int base_fps, int refresh_mhz)
+{
+    if (!out || n == 0) return 0;
+    out[0] = 0;
+    if (maker != FG_MAKER_FSR && maker != FG_MAKER_DLSS) return 0;
+    if (why == FG_WHY_NONE) {
+        if (mult < 2) return 0;
+        snprintf(out, n, "Base %d \xC2\xB7 %s x%d", base_fps < 0 ? 0 : base_fps, fg_maker_name(maker), mult);
+        return 1;
+    }
+    char state[40];
+    fg_why_short(state, sizeof state, why, refresh_mhz, maker);
+    if (!state[0]) return 0;
+    snprintf(out, n, "%s %s", fg_maker_name(maker), state);
+    return 1;
 }
 
 #endif
