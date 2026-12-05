@@ -33,6 +33,9 @@
  * word is not a method, so a capture does not hold it): each frame then
  * presents as one batch, as in the game, from the second frame on (a pass
  * that looks for the scene behind the display copy needs that, as RSX_AO).
+ * RSX_REPLAY_HZ=<n> holds each frame to 1/n s from its start (a 30 fps cap's
+ * frame time for the passes that measure it, as DLSS's), 0 or unset: as fast
+ * as it goes.
  *
  * Each frame's time is printed for frames 0-2 (and every 120th when playing
  * until closed). RSX_REPLAY_TIMES=1 prints every frame instead, with the
@@ -324,6 +327,8 @@ int main(int argc, char** argv)
     const int times = GetEnvironmentVariableA("RSX_REPLAY_TIMES", tv, sizeof tv) < sizeof tv && atoi(tv) > 0;
     char fpv[8] = "";
     const int flip_end = GetEnvironmentVariableA("RSX_REPLAY_FLIP", fpv, sizeof fpv) && atoi(fpv) > 0;
+    char hzv[8] = "";
+    const double hz = GetEnvironmentVariableA("RSX_REPLAY_HZ", hzv, sizeof hzv) && atoi(hzv) > 0 ? (double)atoi(hzv) : 0.0;
     extern void (*g_gcm_fifo_flip_hook)(void);
     static char wv[1024] = "";
     const DWORD wn = GetEnvironmentVariableA("RSX_REPLAY_WINDOW", wv, sizeof wv);
@@ -364,6 +369,12 @@ int main(int argc, char** argv)
             } else if (k < 3 || frames == 0 && k % 120 == 0)
                 printf("[replay] frame %d: %.1f ms\n", k, 1000.0 * (double)(t1.QuadPart - t0.QuadPart) / (double)f.QuadPart);
             window_steps(played++);
+            if (hz > 0) {   /* RSX_REPLAY_HZ: hold each frame to its share of the second */
+                LARGE_INTEGER t2;
+                const double per = (double)f.QuadPart / hz;
+                do { QueryPerformanceCounter(&t2); if ((double)(t2.QuadPart - t0.QuadPart) < per - 0.002 * (double)f.QuadPart) Sleep(1); }
+                while ((double)(t2.QuadPart - t0.QuadPart) < per);
+            }
             if (rsx_d3d12_backend_pump_messages() != 0) { c = ncaps; break; }
         }
         char gpu_txt[96] = "";
