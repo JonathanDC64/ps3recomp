@@ -1,8 +1,10 @@
 /* RSX_LIGHT_SHADOWS (rsxc_pl.inc): the cubes of depth around the lights.
  * At the end of a batch, on the FIFO thread (pl_cube_prepare): the lights
  * (pl_lights_pick), and for each the batch's character meshes within its
- * reach, less its bearer's (closer than RSX_LIGHT_SHADOWS_CUT cm across, 140:
- * the player's own meshes for the player's light). Each mesh is drawn again
+ * reach, less its bearer's when someone carries it (closer than
+ * RSX_LIGHT_SHADOWS_CUT cm across, 140: the player's own meshes for the
+ * player's light; a torch has no bearer, so a character walking past it casts).
+ * Each mesh is drawn again
  * once per cube face it can reach, with its own record's pipeline, vertices
  * and textures and a copy of its constants whose c0-c3 are the face's matrix
  * (docs/158 8.3: the game's depth programs read c0-c3 as the columns of the
@@ -154,7 +156,7 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     const int rows = pl_lights_max(mode);   /* (the atlas keeps its size while the mode does) */
     s_plc_z = zeta_get(PL_CUBE_OFF, fz * 3u, fz * 2u * (u32)rows, 1);
     if (s_plc_z < 0) return;
-    static int cut_cm = -1;   /* RSX_LIGHT_SHADOWS_CUT=<cm> (live, 140): the bearer cut, across; 0 keeps the bearer */
+    static int cut_cm = -1;   /* RSX_LIGHT_SHADOWS_CUT=<cm> (live, 140): the bearer cut of a carried light, across; 0 keeps the bearer */
     PS3_KNOB(cut_cm, ps3_env_int("RSX_LIGHT_SHADOWS_CUT", 140));
     const float cut = (float)cut_cm * 0.01f;
     /* A caster draws only into the faces a 2 m sphere around its first bone
@@ -168,6 +170,17 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
         float M[6][4][4];
         const float fa = L[7] + 1.0f;
         for (int f = 0; f < 6; f++) pl_face_matrix(f, L, 0.3f, fa, M[f]);
+        /* Someone carries the light when a character's first bone is within
+         * 30 cm of it across and 2 m up or down (the player's light: 9-12 cm
+         * across, about 1 m above it, in the Palace and the torch captures).
+         * Only then are the meshes within the cut left out, its bearer's; a
+         * torch or a brazier keeps everyone, so the player casts from it. */
+        float lcut = 0.0f;
+        for (u32 i = 0; i < s_plc_n; i++) {
+            const float* t = s_plc_m[i].t;
+            const float ax = t[0] - L[0], ay = t[1] - L[1], az = t[2] - L[2];
+            if (ax * ax + az * az < 0.09f && ay * ay < 4.0f) { lcut = cut; break; }
+        }
         for (u32 i = 0; i < s_plc_n && s_plc_nd < sizeof s_plc_d / sizeof s_plc_d[0]; i++) {
             const PlCubeMesh* m = &s_plc_m[i];
             const D3D12DrawRecord* dr = m->rec < n ? &draws[m->rec] : NULL;
@@ -175,7 +188,7 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
             if (dr->ctgt != 0 || !dr->zeta || dr->rt_w != 2048 || dr->rt_h != 2048) continue;   /* (still the shadow pass's) */
             const float dx = m->t[0] - L[0], dy = m->t[1] - L[1], dz = m->t[2] - L[2];
             if (dx * dx + dy * dy + dz * dz > (L[7] + 2.0f) * (L[7] + 2.0f)) continue;
-            if (dx * dx + dz * dz < cut * cut) continue;
+            if (dx * dx + dz * dz < lcut * lcut) continue;
             PlCubeDraw* cd = &s_plc_d[s_plc_nd];
             cd->rec = m->rec;
             cd->light = (u8)l;
