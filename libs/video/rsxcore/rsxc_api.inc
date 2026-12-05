@@ -228,6 +228,7 @@ static void rc_abort_init(void)
     extern void (*g_gcm_fifo_flip_hook)(void);
     extern void (*g_rcap_mark_hook)(int end);
     rf_stop();
+    dlss_shutdown();   /* (RSX_DLSS_BG: its thread ends before the device goes) */
     g_gcm_fifo_flip_hook = NULL;
     g_rsx_report_hook = NULL;
     g_rcap_mark_hook = NULL;

@@ -1149,6 +1149,13 @@ static int s_rc_have_image;
 static void swap_follow(gpu_texture img);   /* (step VW, rsxc_hdr.inc) */
 /* RSX_FG (rsxc_fg.inc): each does nothing without it. */
 static int  fg_start(void);                 /* init_d3d12: -1 when the swap chain is lost */
+static void dlss_bg_start(void);            /* init_d3d12: RSX_DLSS_BG, NVIDIA's start on a thread (rsxc_dlss.inc) */
+#if defined(RC_FG_D3D12)
+static int  dlss_bg_sl_take(void);          /* ... Streamline's part: 0 none, 1 up, 2 it said no (waits for the thread) */
+static int  dlss_bg_sl_running(void);       /* ... the thread is running (either job) */
+static void dlss_bg_sl_idle(void);          /* ... waits for it */
+static int  dlss_bg_sl_pending(void);       /* ... on the thread, or ended and not taken */
+#endif
 static void fg_present_begin(int game_frame);   /* swap_present: before a Present, and the lock it is under */
 static void fg_present_end(void);               /* ... and after it */
 static void fg_resizing(void);              /* swap_resize: before ResizeBuffers or SetFullscreenState */
