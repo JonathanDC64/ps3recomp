@@ -522,7 +522,10 @@ static int blit_t_slot(void)
 /* write_t: with HDR on, write T (or nothing) at the table's second entry. 0
  * when the caller knows the entry already holds this T, or T is not used (the
  * shader does not sample it then): rsxc_fg.inc's single table, which frames
- * in flight may be reading. */
+ * in flight may be reading. write_t < 0: the picture at the first entry is the
+ * whole scene already (RSX_FG's HUD-less pass reads the split target, which holds
+ * the highlights above 1 itself), so T is left out and its highlights are not
+ * added twice. */
 static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table, int write_t)
 {
     gpu_pass pass;
@@ -551,7 +554,7 @@ static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table, 
         gpu_cmd_set_pipeline(c, sharp ? s_of.pso : s_d3d.blit_pso);
     }
     int use_t = 0;
-    if (hdr) {   /* T's highlights at the table's second entry, for this frame only */
+    if (hdr && write_t >= 0) {   /* T's highlights at the table's second entry, for this frame only */
         const int t = blit_t_slot();
         gpu_view_desc v;
         blit_srv_none(&v);

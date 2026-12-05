@@ -59,7 +59,7 @@
  * output with RSX_FG_HDR=0 (one line, once), the
  * context failing (one line, and not tried again until a size changes), the
  * frame generation DLL not there (the start goes on without it). A frame whose
- * batch had no split on an RGBA8 T (or an FP16 T) has no HUD-less picture: it
+ * batch had no split on an RGBA8 T (or an FP16 T, with HDR output on) has no HUD-less picture: it
  * is generated from the whole picture, HUD included (counted).
  *
  * The context is made for the window's size (the swap chain's: the picture
@@ -217,8 +217,6 @@ static struct {
     gpu_table_pool pool;             /* the HUD-less pass's table: T' at 0, nothing at 1 */
     int         pool_fail;
     u32         pool_src;            /* the texture the table holds at 0 (T''s id) */
-    u32         pool_t;              /* with HDR on, the T it holds at 1 (its id; pool_t_ok: written) */
-    int         pool_t_ok;
     int         hl_ok;               /* the HUD-less target was drawn for the next Present */
     LARGE_INTEGER t_last;
     int         t_valid;
@@ -304,6 +302,14 @@ static int fg_hdr_blocks(void)
     if (!s_hdr.active) return 0;
     if (!fg_hdr_knob()) return 1;
     return s_fg.kind == FG_DLSS && !s_hdr.pq;
+}
+
+/* The split target r can give the HUD-less picture: RGBA8, or FP16 while HDR output is on (rsxc_hdr.inc promotes the
+ * scene target to FP16 with the title's highlights named). The picture is drawn through the frame's HDR blit
+ * (fg_split), so it is encoded like the frame. */
+static int fg_hl_src_ok(const OffRT* r)
+{
+    return fg_hl_source_ok(r->dxgi == GPU_FORMAT_R8G8B8A8_UNORM, r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT, s_hdr.active);
 }
 
 /* rsxc_hdr.inc's hdr_pq_want: HDR output wants HDR10, as DLSS frame generation runs (unless RSX_FG_HDR=0). */
@@ -739,8 +745,8 @@ static void fg_prepare(const SceneCam* sc, const float* jo, int reset, int split
         return;
     }
     gpu_cmd* const c = s_rc_cmd;
-    /* The HUD-less picture is T' at the split (RGBA8, window picture's size): not for an FP16 T. */
-    s_fg.hl_want = split && r->dxgi == GPU_FORMAT_R8G8B8A8_UNORM && GPU_VALID(s_d3d.off_rt[sc->t].tex);
+    /* The HUD-less picture is T' at the split (the window picture's size): RGBA8, or FP16 with HDR output on (the scene target is FP16 then). */
+    s_fg.hl_want = split && fg_hl_src_ok(r) && GPU_VALID(s_d3d.off_rt[sc->t].tex);
 
     /* A gap since the last prepared frame (a load, a long stall): this frame starts the history again (reset), and no
      * frame is made between it and the one before. */
@@ -1683,8 +1689,8 @@ static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
         s_sl.given = s_sl.index;
         s_sl.iww = s_d3d.win_w;
         s_sl.iwh = s_d3d.win_h;
-        /* The HUD-less picture is T' at the split (RGBA8, the window picture's size): not for an FP16 T. */
-        s_fg.hl_want = split && r->dxgi == GPU_FORMAT_R8G8B8A8_UNORM && GPU_VALID(r->tex);
+        /* The HUD-less picture is T' at the split (the window picture's size): RGBA8, or FP16 with HDR output on. */
+        s_fg.hl_want = split && fg_hl_src_ok(r) && GPU_VALID(r->tex);
     } else if (!s_sl.said_inp++) {
         printf("[FG] DLSS frame generation inputs were refused (%s): no generated frame for it\n", s_sl.why());
     }
@@ -2155,10 +2161,10 @@ static void fg_split(int slot)
     if (!s_fg.on || !(dl ? s_sl.given == s_sl.index : s_fg.prepared) || !s_fg.hl_want || !s_rc_have_image || fg_hdr_blocks()) return;
     s_fg.hl_want = 0;
     OffRT* const r = &s_d3d.off_rt[slot];
-    if (!r->ui_in || !GPU_VALID(r->tex) || r->dxgi != GPU_FORMAT_R8G8B8A8_UNORM || r->hw != s_d3d.host_w ||
+    if (!r->ui_in || !GPU_VALID(r->tex) || !fg_hl_src_ok(r) || r->hw != s_d3d.host_w ||
         r->hh != s_d3d.host_h) {
         if (!s_fg.said_hl++)
-            printf("[FG] no HUD-less picture (the split's target is %ux%u, RGBA8 needed, at the display buffers' %ux%u): "
+            printf("[FG] no HUD-less picture (the split's target is %ux%u, RGBA8 (FP16 with HDR on) needed, at the display buffers' %ux%u): "
                    "the generated frame is made from the whole picture\n",
                    r->hw, r->hh, s_d3d.host_w, s_d3d.host_h);
         return;   /* (DLSS: fg_tail gives its rectangle alone) */
@@ -2177,21 +2183,10 @@ static void fg_split(int slot)
     const gpu_state back = r->st;
     off_rt_transition(slot, GPU_STATE_PIXEL_SHADER_RESOURCE);
     if (s_fg.hl_st != GPU_STATE_RENDER_TARGET) gpu_cmd_barrier(c, s_fg.hl, s_fg.hl_st, GPU_STATE_RENDER_TARGET);
-    /* With HDR on, the HDR blit reads T at 1. The table is the only one, so it
-     * is written only when T is another texture (after frames in flight are
-     * done with it, as at 0), or the first time; with no T the shader does not
-     * read it, and it stays. */
-    int write_t = 0;
-    if (s_hdr.active) {
-        const int t = blit_t_slot();
-        if (!s_fg.pool_t_ok || (t >= 0 && s_fg.pool_t != s_d3d.off_rt[t].tex.id)) {
-            if (s_fg.pool_t_ok) ffx_idle();
-            write_t = 1;
-            s_fg.pool_t = t >= 0 ? s_d3d.off_rt[t].tex.id : 0;
-            s_fg.pool_t_ok = 1;
-        }
-    }
-    blit_draw(c, s_fg.hl_rtv, s_fg.pool, 0, write_t);
+    /* With HDR on, T' is the whole scene (FP16, its highlights above 1 in it), so the HDR blit takes it as the
+     * picture and leaves T out (write_t -1): the frame's own blit adds T's highlights to the display copy, which
+     * read T' clamped to 1, so for a pixel outside the HUD both come to the same value (fg_hl_frame_value). */
+    blit_draw(c, s_fg.hl_rtv, s_fg.pool, 0, -1);
     gpu_cmd_barrier(c, s_fg.hl, GPU_STATE_RENDER_TARGET, FG_HL_STATE);
     s_fg.hl_st = FG_HL_STATE;
     off_rt_transition(slot, back);
@@ -2199,13 +2194,13 @@ static void fg_split(int slot)
     if (dl) sl_hudless_give(1);
 }
 
-/* rf_tail, at the present (RSX_FG=2 only): a frame with inputs whose
- * HUD-less picture was not given (no split on an RGBA8 T in the batches) tells
- * Streamline the picture's rectangle alone, so it is made from the whole
- * picture. */
+/* rf_tail, at the present (RSX_FG=2 only): a game frame whose HUD-less picture was not given (no split on an
+ * RGBA8 or HDR FP16 T in the batches, or no inputs: a menu of the game's, a movie, DLSS-G kept on through it) tells
+ * Streamline the picture's rectangle alone: the back buffer's extent is always the picture rect (never 0 x 0, which
+ * Streamline resets to the whole buffer, bars included), and the frame is made from the whole picture. */
 static void fg_tail(void)
 {
-    if (!s_fg.on || s_fg.kind != FG_DLSS || !s_sl.inputs || s_sl.hltag == s_sl.index || !s_rc_have_image || fg_hdr_blocks()) return;
+    if (!s_fg.on || s_fg.kind != FG_DLSS || !s_sl.token || !fg_wanted() || s_sl.hltag == s_sl.index || !s_rc_have_image || fg_hdr_blocks()) return;
     sl_hudless_give(0);
 }
 
