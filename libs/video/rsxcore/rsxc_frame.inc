@@ -96,6 +96,7 @@ static void rf_vp_pass(RfJob* const j)
     const gpu_pass disp_pass = j->disp_pass;
     D3D12DrawRecord* const draws = j->draws;
     RF_CP(5);
+    if (j->present) up_presented();   /* (up_drew's clock: every presented batch, a 2D one too) */
     /* VP pass: real decompiled vertex program + atlas alpha-test PS. Feeds raw
      * float4 attrib0 from vp_vb and the vp_c[] constant bank. */
     if (s_d3d.vp_ready && j->n > 0) {
@@ -170,7 +171,6 @@ static void rf_vp_pass(RfJob* const j)
             hdr_mark_scan(draws, j->n);
             int aa_t = -1;
             u32 aa_before = 0;
-            if (j->present) up_presented();   /* (up_drew's clock) */
             if (!aa_mode() || knob_aa_at_present())
                 s_aa.log_valid = 0;   /* when it comes back on, log the first choice */
             else if (j->present && j->n >= AA_MIN_SCENE) {
