@@ -185,8 +185,10 @@ static const char* s_ui_why = "";   /* why the last ui_pick found no split (the 
  * or depth-tests into it (the shared depth buffer is not T's), and not when
  * nothing but clears and the display copy draw (the one-op batches that
  * copy the last T out again: T stays where it is). Depth-tested draws into
- * small targets are no scene (aa_pick's size test): the profile list draws
- * each head into a 128x128 target, and the frame around them is a 2D one. */
+ * targets of less than half the frame's area are no scene: the profile list
+ * draws each head into a 128x128 target, the Create Profile preview into
+ * 512x512 ones, and the frame around them is a 2D one. A deferred scene
+ * draws into targets of the frame's size. */
 static int ui_pick_2d(const D3D12DrawRecord* draws, u32 n, u32* before)
 {
     int t = -1;
@@ -210,12 +212,30 @@ static int ui_pick_2d(const D3D12DrawRecord* draws, u32 n, u32* before)
     if (T->dxgi != GPU_FORMAT_R8G8B8A8_UNORM && T->dxgi != GPU_FORMAT_R16G16B16A16_FLOAT) { s_ui_why = "its format"; return -1; }
     int into = 0;
     u32 depth = 0;   /* depth-tested draws into targets of the frame's size: a 3D scene drawn elsewhere (deferred) is no 2D frame */
+    u32 sz_w[3] = {0, 0, 0}, sz_h[3] = {0, 0, 0}, sz_n[3] = {0, 0, 0};   /* (their targets' sizes, for the "no split" line) */
     for (u32 d = 0; d < n; d++) {
         const D3D12DrawRecord* dr = &draws[d];
         if (!dr->is_vp) continue;
         const int tiny = dr->rt_off && dr->rt_w && dr->rt_h &&
-                         (u64)dr->rt_w * dr->rt_h * 4u < (u64)s_d3d.width * s_d3d.height;
-        if (!dr->is_clear && !tiny && (dr->depth & 1u) && ++depth >= AA_MIN_SCENE) { s_ui_why = "a 3D scene drawn elsewhere"; return -1; }
+                         (u64)dr->rt_w * dr->rt_h * 2u < (u64)s_d3d.width * s_d3d.height;
+        if (!dr->is_clear && !tiny && (dr->depth & 1u)) {
+            ++depth;
+            for (int k = 0; k < 3; k++) {
+                if (sz_n[k] && (sz_w[k] != dr->rt_w || sz_h[k] != dr->rt_h)) continue;
+                if (!sz_n[k]) { sz_w[k] = dr->rt_w; sz_h[k] = dr->rt_h; }
+                sz_n[k]++;
+                break;
+            }
+            if (depth >= AA_MIN_SCENE) {
+                static char why[200];
+                int len = snprintf(why, sizeof why, "a 3D scene drawn elsewhere: %u depth-tested draws into", depth);
+                for (int k = 0; k < 3 && sz_n[k] && len < (int)sizeof why - 40; k++)
+                    len += snprintf(why + len, sizeof why - (size_t)len, " %u x %ux%u%s", sz_n[k], sz_w[k], sz_h[k],
+                                    sz_w[k] ? "" : " (the display buffer)");
+                s_ui_why = why;
+                return -1;
+            }
+        }
         if (d >= dc) continue;
         const int it = dr->rt_off == T->off;
         for (int m = 0; m < 3; m++) if (dr->rt_mrt[m] == T->off || (it && dr->rt_mrt[m])) { s_ui_why = "MRT draw into T"; return -1; }
