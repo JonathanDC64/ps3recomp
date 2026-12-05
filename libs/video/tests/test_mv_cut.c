@@ -63,6 +63,7 @@ int main(void)
     { static const struct { const char* name; double dt; float want; } r[] = {
           { "reach, no time known", 0.0, 5.0f }, { "reach, negative time", -1.0, 5.0f },
           { "reach, 120 fps", 1.0 / 120.0, 5.0f }, { "reach, 60 fps", 1.0 / 60.0, 5.0f },
+          { "reach, 60 fps with 1.5 ms of timer noise", 0.0182, 5.0f }, { "reach, 50 fps", 1.0 / 50.0, 6.0f },
           { "reach, 40 fps", 1.0 / 40.0, 7.5f }, { "reach, 30 fps", 1.0 / 30.0, 10.0f },
           { "reach, 20 fps", 1.0 / 20.0, 10.0f }, { "reach, a 2 s stall", 2.0, 10.0f } };
       for (unsigned i = 0; i < sizeof r / sizeof r[0]; i++) {

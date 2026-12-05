@@ -30,7 +30,7 @@
 #define MV_KEEP_BYTES (MV_KEEP_F4 * 16u)
 #define MV_KEEP_MAX   4096u                            /* banks kept a scene (34 MB at most) */
 #define MV_JUMP       RSXC_MV_JUMP   /* a match further (m) than this from where the draw stood then is another object
-                                      * (5 m, at 60 fps; RSX_MV_REACH scales it by the time between scenes: mv_reach) */
+                                      * (5 m, at 60 fps; RSX_MV_REACH, on, scales it by the time between scenes: mv_reach) */
 
 typedef struct { u32 key, first, kept; float t[3]; } MvDraw;
 typedef struct {
@@ -373,13 +373,14 @@ static void mv_cm_forget(void)   /* RSX_MV turned on or off: no scene before cou
     mv_cm_reset();
 }
 
-/* RSX_MV_REACH (live; 0 off: always MV_JUMP): the guard's reach as a speed, MV_JUMP a 60th of a second, scaled
- * by the time since the last scene up to twice that at 30 fps (rsxc_mv_reach). Worked out once a batch, at its
- * first candidate: the time of its camera, or now. */
+/* RSX_MV_REACH (live; default 1, 0 off: always MV_JUMP): the guard's reach as a speed, MV_JUMP a 60th of a
+ * second, scaled by the time since the last scene up to twice that at 30 fps (rsxc_mv_reach). At 60 fps or more it
+ * is MV_JUMP, so only a base below 60 changes. Worked out once a batch, at its first candidate: the time of its
+ * camera, or now. */
 static float mv_reach(void)
 {
     static int on = -1;
-    PS3_KNOB(on, ps3_env_int("RSX_MV_REACH", 0));
+    PS3_KNOB(on, ps3_env_int("RSX_MV_REACH", 1));
     if (!on) return MV_JUMP;
     static u32 bn = 0xFFFFFFFFu;
     static float r = MV_JUMP;

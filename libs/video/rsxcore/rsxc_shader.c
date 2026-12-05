@@ -1331,7 +1331,8 @@ int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* 
 float rsxc_mv_reach(double dt)
 {
     double r = dt * 60.0;
-    if (!(r >= 1.0)) r = 1.0;   /* (no time, NaN, or faster than 60: the plain reach) */
+    /* (no time, NaN, or a 60 fps frame with the jitter of the clock it was read from: the plain reach) */
+    if (!(r >= RSXC_MV_REACH_SLACK)) r = 1.0;
     else if (r > 2.0) r = 2.0;
     return (float)(RSXC_MV_JUMP * r);
 }

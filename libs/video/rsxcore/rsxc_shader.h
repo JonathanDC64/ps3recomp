@@ -120,8 +120,11 @@ int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended);
 int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened);
 /* RSX_MV_REACH (rsxc_mv.inc's mv_reach; tested in test_mv_cut.c): how far (m) from where a draw stood in the last
  * scene its match may be: RSXC_MV_JUMP at 60 fps or more, scaled by the time between the two scenes up to twice
- * that at 30 fps or less (dt in seconds; 0 or less: no time known, the 60 fps reach). */
+ * that at 30 fps or less (dt in seconds; 0 or less: no time known, the 60 fps reach). The knob is on by default.
+ * A gap under RSXC_MV_REACH_SLACK 60ths (up to 18.3 ms) counts as a 60 fps one: a frame's timer noise at 60 fps
+ * leaves the reach alone. */
 #define RSXC_MV_JUMP 5.0f
+#define RSXC_MV_REACH_SLACK 1.1
 float rsxc_mv_reach(double dt);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
