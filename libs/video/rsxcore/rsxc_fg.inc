@@ -91,8 +91,9 @@
  * count when they change and the Present is made through the proxy. A
  * Present without inputs, with HDR on (the swap chain is scRGB, which it does
  * not: one line, once), or with RSX_FG off makes no frame. RSX_FG (live, below)
- * picks the engine: 1 FSR 3.1, 2 DLSS. RSX_FG_REFLEX=1 (default: low latency)
- * or 2 (with boost), live; Reflex is never off, DLSS frame generation needs it.
+ * picks the engine: 1 FSR 3.1, 2 DLSS. RSX_FG_REFLEX=0 (the menu's Off), 1 (default:
+ * low latency) or 2 (with boost), live; while DLSS frame generation runs Reflex is never
+ * off (it needs it): 0 acts as 1, and the line says so.
  * RSX_SL_LOG=1: Streamline's own
  * log lines (all of them); RSX_SL_LOGDIR=<folder>: its own sl.log there too.
  * RSX_FG_LOG=1 adds DLSS-G's status, the frames it presented per rendered one,
@@ -992,13 +993,17 @@ static void fgm_why(int expected, int no_inputs)
     s_fgm.why = why;
 }
 
-/* Reflex's mode (RSX_FG_REFLEX, live: 1 low latency, 2 with boost; never off) and its frame limit (Auto with no cap:
- * the drawn rate held under the display), set when they change. The lock held. */
+/* Reflex's mode (RSX_FG_REFLEX, live: 0 the menu's Off, 1 low latency, 2 with boost; never off while DLSS frame
+ * generation runs: 0 acts as 1) and its frame limit (Auto with no cap: the drawn rate held under the display), set
+ * when they change. The lock held. */
 static void sl_reflex_apply(void)
 {
-    static int knob = -1;
+    static int knob = -1, was = -1;   /* (was: the knob last seen; -1 before the first look, which sl_begin's line covers) */
     PS3_KNOB(knob, ps3_env_int("RSX_FG_REFLEX", 1));
     const int mode = knob < 2 ? 1 : 2;
+    if (knob <= 0 && was > 0)   /* (turned Off in the menu while DLSS frame generation runs) */
+        printf("[FG] NVIDIA Reflex is Off in the settings: on while DLSS frame generation runs (it needs Reflex)\n");
+    was = knob > 0 ? knob : 0;
     const unsigned limit = fgm_held() >= 2 && !fgm_menu_up() ? s_fgm.limit_us : 0u;   /* (the menu's repaints run at the display's rate) */
     if (mode == s_sl.rf_mode && limit == s_sl.rf_limit) return;
     if (!s_sl.reflex(mode, limit)) {
@@ -1439,8 +1444,8 @@ static int sl_start(void)
  * engine is on. */
 static void sl_begin(void)
 {
-    int reflex = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex) */
-    reflex = reflex < 2 ? 1 : 2;
+    const int asked = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex; 0 acts as 1) */
+    const int reflex = asked < 2 ? 1 : 2;
     if (!s_sl.reflex(reflex, 0)) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
     s_sl.rf_mode = reflex;
     s_sl.rf_limit = 0;
@@ -1456,7 +1461,8 @@ static void sl_begin(void)
     DesSlState st;
     sl_read_state(&st);
     printf("[FG] DLSS frame generation: Streamline swap chain made (%ux%u), Reflex %s, GPU allows up to x%u\n",
-           s_fg.sw, s_fg.sh, reflex == 2 ? "boost" : "on", s_sl.max + 1u);
+           s_fg.sw, s_fg.sh, reflex == 2 ? "boost" : asked <= 0 ? "on (Off in the settings: DLSS frame generation needs it)" : "on",
+           s_sl.max + 1u);
     if (aa_mode() != 4 && aa_mode() != 5) {   /* (the mode can change while running: the swap chain stays) */
         printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating until it is\n");
         s_fg.said_aa = 1;
