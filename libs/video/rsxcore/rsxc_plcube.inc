@@ -23,6 +23,22 @@ static u32 s_plc_nd, s_plc_faces;
 static int s_plc_z = -1, s_plc_have;
 static float s_plc_light[PL_MAX_LIGHTS][8];
 static int s_plc_nlights;
+/* The last batch's cube lights, and which of them someone carried: a light
+ * is the same one when its colour and end are equal and it moved less than
+ * a metre (pl_prev_of). */
+static float s_plc_prev[PL_MAX_LIGHTS][8];
+static u8 s_plc_prev_carried[PL_MAX_LIGHTS];
+static int s_plc_nprev;
+
+static int pl_prev_of(const float* v)
+{
+    for (int i = 0; i < s_plc_nprev; i++) {
+        const float* p = s_plc_prev[i];
+        const float dx = v[0] - p[0], dy = v[1] - p[1], dz = v[2] - p[2];
+        if (!memcmp(&v[4], &p[4], 4 * sizeof(float)) && dx * dx + dy * dy + dz * dz < 1.0f) return i;
+    }
+    return -1;
+}
 
 /* A bank of the batch's own numbering (vp_record_cb's rule), or ~0u. */
 static u32 pl_bank_new(void)
@@ -66,7 +82,10 @@ static int pl_lights_max(int mode)
     return v > PL_MAX_LIGHTS ? PL_MAX_LIGHTS : v;
 }
 
-/* The batch's lights to shadow, nearest the camera first, into s_plc_light. */
+/* The batch's lights to shadow, nearest the camera first, into s_plc_light.
+ * A light the last batch shadowed counts as 20% nearer for the choice, so two
+ * lights at about the same distance do not take turns (a shadow that comes
+ * and goes); the reach tests use the true distance. */
 static int pl_lights_pick(int mode)
 {
     const int want = pl_lights_max(mode);
@@ -75,8 +94,9 @@ static int pl_lights_pick(int mode)
     float dist[PL_MAX_LIGHTS];
     for (u32 i = 0; i < s_pl_nl; i++) {
         const float* v = s_pl_l[i].v;
-        const float d = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-        if (!(v[7] > 0.0f && v[7] <= max_end && d < max_d)) continue;
+        const float dt = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (!(v[7] > 0.0f && v[7] <= max_end && dt < max_d)) continue;
+        const float d = pl_prev_of(v) >= 0 ? dt * 0.8f : dt;
         int at = n;
         while (at > 0 && dist[at - 1] > d) at--;
         if (at >= want) continue;
@@ -165,21 +185,27 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     const float cr = 2.0f, cr2 = cr * 1.41421356f;
     const u32 par = (u32)s_d3d.vp_parity;
     static float buf[RSX_MAX_VERTEX_CONSTANTS * 4 + 8];
+    u8 carried[PL_MAX_LIGHTS] = {0};
     for (int l = 0; l < nl; l++) {
         const float* L = s_plc_light[l];
         float M[6][4][4];
         const float fa = L[7] + 1.0f;
         for (int f = 0; f < 6; f++) pl_face_matrix(f, L, 0.3f, fa, M[f]);
         /* Someone carries the light when a character's first bone is within
-         * 30 cm of it across and 2 m up or down (the player's light: 9-12 cm
-         * across, about 1 m above it, in the Palace and the torch captures).
-         * Only then are the meshes within the cut left out, its bearer's; a
-         * torch or a brazier keeps everyone, so the player casts from it. */
+         * 40 cm of it across and 2 m up or down (the player's light: 9-12 cm
+         * across, about 1 m above it, in the Palace and the torch captures),
+         * and keeps carrying it while within 60 cm: walking, the player's
+         * light swings to 31 cm, and a frame that lost the bearer cut drew
+         * the player's own shadow from it. Only then are the meshes within
+         * the cut left out, its bearer's; a torch or a brazier keeps
+         * everyone, so the player casts from it. */
+        const int pv = pl_prev_of(L);
+        const float keep = pv >= 0 && s_plc_prev_carried[pv] ? 0.36f : 0.16f;
         float lcut = 0.0f;
         for (u32 i = 0; i < s_plc_n; i++) {
             const float* t = s_plc_m[i].t;
             const float ax = t[0] - L[0], ay = t[1] - L[1], az = t[2] - L[2];
-            if (ax * ax + az * az < 0.09f && ay * ay < 4.0f) { lcut = cut; break; }
+            if (ax * ax + az * az < keep && ay * ay < 4.0f) { lcut = cut; carried[l] = 1; break; }
         }
         for (u32 i = 0; i < s_plc_n && s_plc_nd < sizeof s_plc_d / sizeof s_plc_d[0]; i++) {
             const PlCubeMesh* m = &s_plc_m[i];
@@ -221,6 +247,9 @@ static void pl_cube_build(const D3D12DrawRecord* draws, u32 n, int mode)
     }
     s_plc_nlights = nl;
     s_plc_have = 1;
+    memcpy(s_plc_prev, s_plc_light, sizeof s_plc_prev);
+    memcpy(s_plc_prev_carried, carried, sizeof carried);
+    s_plc_nprev = nl;
 }
 
 /* The periodic line (every 1800 frames while the mode is on), from
