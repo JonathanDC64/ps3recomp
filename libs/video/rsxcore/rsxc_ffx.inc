@@ -107,6 +107,7 @@ typedef HMODULE ffx_lib;
 #define ffx_sprint          _snwprintf
 #define ffx_lib_open(p)     LoadLibraryW(p)
 #define ffx_lib_sym(l, n)   ((void*)GetProcAddress((l), (n)))
+#define ffx_lib_close(l)    FreeLibrary(l)
 #define ffx_there(p)        (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES)
 #else
 #include <dlfcn.h>
@@ -120,6 +121,7 @@ typedef void* ffx_lib;
 #define ffx_sprint          snprintf
 #define ffx_lib_open(p)     dlopen((p), RTLD_NOW | RTLD_LOCAL)
 #define ffx_lib_sym(l, n)   dlsym((l), (n))
+#define ffx_lib_close(l)    dlclose(l)
 #define ffx_there(p)        (access((p), F_OK) == 0)
 #endif
 
@@ -305,12 +307,14 @@ static int up_appeared(ffx_ch* path, unsigned* tick)
     return 1;
 }
 
-/* The DLLs' folder: RSX_FFX_DIR, or "ffx" beside the executable (no trailing slash; empty when there is none). */
+/* A folder of libraries: the knob's (RSX_FFX_DIR, RSX_DLSS_DIR), or sub ("ffx", "dlss") beside the executable (no
+ * trailing slash; empty when there is none). */
 #if defined(_WIN32)
-static void ffx_dir(wchar_t* dir)
+#define FFX_T(s) L##s
+static void ffx_dir_of(wchar_t* dir, const char* knob, const wchar_t* sub)
 {
     dir[0] = 0;
-    const char* e = getenv("RSX_FFX_DIR");
+    const char* e = getenv(knob);
     if (e && *e) {
         if (MultiByteToWideChar(CP_UTF8, 0, e, -1, dir, FFX_PATH_MAX) <= 0) dir[0] = 0;
     } else {
@@ -319,17 +323,18 @@ static void ffx_dir(wchar_t* dir)
         wchar_t* sl = n > 0 && n < FFX_PATH_MAX ? wcsrchr(exe, L'\\') : NULL;
         if (sl) {
             *sl = 0;
-            _snwprintf(dir, FFX_PATH_MAX, L"%ls\\ffx", exe);
+            _snwprintf(dir, FFX_PATH_MAX, L"%ls\\%ls", exe, sub);
             dir[FFX_PATH_MAX - 1] = 0;
         }
     }
     for (size_t n = wcslen(dir); n > 1 && (dir[n - 1] == L'\\' || dir[n - 1] == L'/'); n--) dir[n - 1] = 0;
 }
 #else
-static void ffx_dir(char* dir)
+#define FFX_T(s) s
+static void ffx_dir_of(char* dir, const char* knob, const char* sub)
 {
     dir[0] = 0;
-    const char* e = getenv("RSX_FFX_DIR");
+    const char* e = getenv(knob);
     if (e && *e) {
         snprintf(dir, FFX_PATH_MAX, "%s", e);
     } else {
@@ -345,12 +350,13 @@ static void ffx_dir(char* dir)
         char* sl = ok ? strrchr(exe, '/') : NULL;
         if (sl) {
             *sl = 0;
-            if (strlen(exe) + 5 < FFX_PATH_MAX) snprintf(dir, FFX_PATH_MAX, "%s/ffx", exe);
+            if (strlen(exe) + strlen(sub) + 2 < FFX_PATH_MAX) snprintf(dir, FFX_PATH_MAX, "%s/%s", exe, sub);
         }
     }
     for (size_t n = strlen(dir); n > 1 && dir[n - 1] == '/'; n--) dir[n - 1] = 0;
 }
 #endif
+static void ffx_dir(ffx_ch* dir) { ffx_dir_of(dir, "RSX_FFX_DIR", FFX_T("ffx")); }
 
 /* The frame generation DLL, when it is not loaded yet (RSX_FG). ffx_load has it loaded before the loader (the
  * loader finds a module already there); a start with RSX_FG off loads the loader without it, and a later

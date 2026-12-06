@@ -693,7 +693,12 @@ enum {
     GPU_NATIVE_LAYOUT = 7,    /* handle gpu_layout.id: ID3D12RootSignature* / VkPipelineLayout */
     GPU_NATIVE_SWAPCHAIN = 8, /* handle gpu_swapchain.id: IDXGISwapChain3* / VkSwapchainKHR */
     GPU_NATIVE_PIPELINE = 9,  /* handle gpu_pipeline.v: ID3D12PipelineState* / VkPipeline */
-    GPU_NATIVE_PROC = 10      /* NULL / PFN_vkGetDeviceProcAddr (for a library that takes the device's calls) */
+    GPU_NATIVE_PROC = 10,     /* NULL / PFN_vkGetDeviceProcAddr (for a library that takes the device's calls) */
+    GPU_NATIVE_VIEW = 11,     /* handle gpu_texture.id: NULL / the texture's plain VkImageView (its own format, the
+                               * first mip and layer, no swizzle; made the first time, kept with the texture) */
+    GPU_NATIVE_FORMAT = 12,   /* handle gpu_texture.id: NULL / its VkFormat, as a number */
+    GPU_NATIVE_EXTENSION = 13 /* handle (uintptr_t)const char* name: NULL / non-NULL when the device was made with that
+                               * device extension */
 };
 
 /* Creating a device. Each backend has its own create function (below). */
@@ -704,7 +709,10 @@ enum {
     /* The software adapter, for tests and CI: WARP on D3D12
      * (IDXGIFactory4::EnumWarpAdapter); a CPU device such as lavapipe on
      * Vulkan (VK_PHYSICAL_DEVICE_TYPE_CPU). */
-    GPU_DEVICE_WARP        = 1u << 3
+    GPU_DEVICE_WARP        = 1u << 3,
+    /* Vulkan: the extensions and features NVIDIA's DLSS asks for (rsxc_dlss.inc), on an NVIDIA device that has them
+     * all; D3D12 needs none. */
+    GPU_DEVICE_NGX         = 1u << 4
 };
 typedef struct gpu_device_desc {
     uint32_t flags;       /* GPU_DEVICE_* */

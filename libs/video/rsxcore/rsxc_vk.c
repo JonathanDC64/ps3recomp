@@ -138,7 +138,13 @@ static gpu_device* rc_be_create(const gpu_device_desc* dd)
     if (!start_step("loader", 1) || !start_step("instance", 1) || !start_step("adapter", 1) ||
         !start_step("features", 1))
         return NULL;
-    gpu_device* const d = gpu_vk_create(dd);
+    gpu_device_desc dn = *dd;
+#if defined(_WIN32) || defined(__linux__)
+    /* RSX_AA=5 (rsxc_dlss.inc): what NVIDIA's DLSS needs on an NVIDIA device, made with the device as Vulkan
+     * requires (it changes nothing else); RSX_DLSS_VK_EXT=0 leaves it out. */
+    if (ps3_env_int("RSX_DLSS_VK_EXT", 1)) dn.flags |= GPU_DEVICE_NGX;
+#endif
+    gpu_device* const d = gpu_vk_create(&dn);
     if (d) rc_vk_spv_options(d);
     return d;
 }
@@ -202,8 +208,13 @@ static const int rc_be_ffx = 1;
  * rsx_out.c asks the renderer that runs). */
 #define RC_UP_NAME(name) name##_vk
 
-/* No DLSS here: RSX_AA=5 runs TAA (rsxc_dlss.inc). */
+/* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS through the bridge's Vulkan half, on Windows and Linux (the device is made
+ * with what it needs: rc_be_create). No NVIDIA card on a Mac: TAA there. */
+#if defined(_WIN32) || defined(__linux__)
+static const int rc_be_dlss = 1;
+#else
 static const int rc_be_dlss = 0;
+#endif
 
 /* Step VC2: the pipeline library is the device's VkPipelineCache
  * (rsxc_psolib.inc, the backend's gpu_pipeline_cache_load/_save), in

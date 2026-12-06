@@ -587,6 +587,9 @@ typedef struct gpu_vk_device {
     uint32_t                   validation;      /* the validation layer is on (RSX_VK_VALIDATION=1) */
     uint32_t                   has_surface, has_host_reset, has_dual_src;
     uint32_t                   has_portability;   /* VK_KHR_portability_subset (a Mac's MoltenVK, KosmicKrisp) */
+    uint32_t                   has_ngx;   /* NVIDIA's DLSS extensions and features (GPU_DEVICE_NGX) */
+    const char*                dev_ext[48];   /* the device's extensions (GPU_NATIVE_EXTENSION) */
+    uint32_t                   n_dev_ext;
     VkCommandPool              oneshot_pool;    /* gpu_vk_oneshot_*, under qlock */
     uint32_t                   cb_range;        /* a CB slot's bytes (64 KB, or the device's limit) */
     uint64_t                   host_align;      /* minImportedHostPointerAlignment */
