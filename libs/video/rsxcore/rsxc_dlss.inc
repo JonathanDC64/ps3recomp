@@ -60,7 +60,8 @@
  * <folder> (NGX's log and cache; default the same folder); RSX_DLSS_JSIGN=-1
  * (tests: both jitter offsets flipped, 2: x only, 3: y only); RSX_DLSS_LOG=1
  * (every 600 runs, =n: every n: runs, resets, failures); RSX_DLSS_PREWARM=0
- * (dlss_prewarm off: the feature is made at the first DLSS frame); RSX_DLSS_LDR (default 1;
+ * (dlss_prewarm off: the feature is made at the first DLSS frame); RSX_DLSS_BG (default 1; 0: NVIDIA's start
+ * runs on the render thread, where it is first asked for: see dlss_bg_start); RSX_DLSS_LDR (default 1;
  * =0: the old linear colour with IsHDR off; bit 1:
  * an RGBA8 T goes to DLSS as the game wrote it, sRGB encoded, not linear, the
  * guide's LDR input; bit 2: and without AutoExposure, which LDR does not need;
@@ -165,15 +166,11 @@ static void dlss_dirs(void)
     }
 }
 
-/* The bridge, once, and NGX on the device: 1 when DLSS can run. */
-static int dlss_load(void* dev)
+/* The bridge, once, and NGX on the device (the body of dlss_load, and the work of dlss_bg_main's thread: it reads
+ * no environment, the folders are in s_dl.dir and s_dl.data already). The value s_dl.load takes: 1 ready, -1 no
+ * files, -2 the bridge or NGX said no. */
+static int dlss_load_work(void* dev)
 {
-    if (s_dl.load == -1 && s_dl.lgen != ps3_env_gen) s_dl.load = 0;   /* a setenv since: look again */
-    if (s_dl.load == -1 && up_appeared(s_dl.miss, &s_dl.mtick)) s_dl.load = 0;   /* the files came */
-    if (s_dl.load) return s_dl.load > 0;
-    s_dl.load = -1;
-    s_dl.lgen = ps3_env_gen;
-    dlss_dirs();
     char u[FFX_PATH_MAX * 3];
     ffx_utf8(s_dl.dir, u, sizeof u);
     if (!s_dl.mod) {
@@ -186,7 +183,7 @@ static int dlss_load(void* dev)
                 printf("[DLAA] the DLSS bridge in %s cannot load: it needs the Microsoft Visual C++ 2015-2022 "
                        "runtime (x64): TAA instead\n", u);
                 s_up_why_dlss = UP_WHY_RUNTIME;
-                return 0;
+                return -1;
             }
         }
         if (s_dl.mod) {
@@ -207,27 +204,182 @@ static int dlss_load(void* dev)
             s_dl.miss[FFX_PATH_MAX - 1] = 0;
             if (!s_dl.dir[0] || GetFileAttributesW(s_dl.miss) != INVALID_FILE_ATTRIBUTES) s_dl.miss[0] = 0;
             s_dl.mtick = (unsigned)GetTickCount() | 1u;
-            return 0;
+            return -1;
         }
         if (s_dl.api() != DES_DLSS_API) {
             printf("[DLAA] the DLSS bridge in %s is version %d, not %d: TAA instead\n", u, s_dl.api(), DES_DLSS_API);
             FreeLibrary(s_dl.mod);
             s_dl.mod = NULL;
-            s_dl.load = -2;
             s_up_why_dlss = UP_WHY_FILES;
-            return 0;
+            return -2;
         }
         s_dl.why_code = (DlssWhyCodeFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_why_code");   /* (optional: an older bridge has none) */
     }
     if (!s_dl.init(dev, s_dl.dir, s_dl.data)) {
         printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
         s_up_why_dlss = dlss_why_of(s_dl.why_code ? s_dl.why_code() : -1, s_dl.why());
-        s_dl.load = -2;
-        return 0;
+        return -2;
     }
-    s_dl.load = 1;
     printf("[DLAA] using NVIDIA DLSS (DLAA) through the bridge in %s\n", u);
     return 1;
+}
+
+static int dlss_bg_settle(int wait);   /* (below: DLSS's start on its own thread) */
+
+/* The bridge, once, and NGX on the device: 1 when DLSS can run. While RSX_DLSS_BG's thread is still on it: 0, and
+ * nothing is marked (the caller asks again). */
+static int dlss_load(void* dev)
+{
+    if (!dlss_bg_settle(0)) return 0;
+    if (s_dl.load == -1 && s_dl.lgen != ps3_env_gen) s_dl.load = 0;   /* a setenv since: look again */
+    if (s_dl.load == -1 && up_appeared(s_dl.miss, &s_dl.mtick)) s_dl.load = 0;   /* the files came */
+    if (s_dl.load) return s_dl.load > 0;
+    s_dl.load = -1;
+    s_dl.lgen = ps3_env_gen;
+    dlss_dirs();
+    s_dl.load = dlss_load_work(dev);
+    return s_dl.load > 0;
+}
+
+/* RSX_DLSS_BG (default 1; 0: the start runs on the render thread, where it is first asked for, as it always did).
+ * NVIDIA's start (the bridge's load and NGX's init: about 2.3 s on the test PC, and RSX_FG=2's Streamline start the
+ * same kind) is slow and needs only the device, so a thread begins it as soon as the device exists (dlss_bg_start,
+ * from init_d3d12) and it overlaps the game's own start. The render thread never calls into NGX or Streamline while
+ * the thread runs (they must not be called from two threads at once, and the thread does the two in a row):
+ * dlss_load says "not yet" (0, nothing marked) and dlss_prewarm asks again at the next batch; the first frame that
+ * really runs DLSS (dlss_run) waits for the thread, so the picture is never TAA instead. The thread reads no
+ * environment: the folders and options are read here, before it starts. Streamline's part ends in the plain swap
+ * chain standing until fg_switch makes the Streamline one (rsxc_fg.inc). */
+static struct {
+    HANDLE   th;               /* the thread (NULL: none); it ends when both jobs are done */
+    int      dl, sl;           /* the jobs not taken yet: DLSS's load, Streamline's prepare */
+    void*    dev;
+    unsigned gen;              /* ps3_env_gen when the DLSS job started */
+    int      dl_res, sl_res;   /* the results: s_dl.load's value; 1 when Streamline is up */
+    double   dl_ms, sl_ms;     /* what each took on the thread */
+#if defined(RC_FG_D3D12)
+    SlArgs   sla;
+#endif
+} s_bg;
+
+static double bg_ms(LARGE_INTEGER a, LARGE_INTEGER b)
+{
+    LARGE_INTEGER fq;
+    QueryPerformanceFrequency(&fq);
+    return fq.QuadPart > 0 ? (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0;
+}
+
+static DWORD WINAPI dlss_bg_main(LPVOID unused)
+{
+    (void)unused;
+    LARGE_INTEGER a, b;
+#if defined(RC_FG_D3D12)
+    if (s_bg.sl) {
+        QueryPerformanceCounter(&a);
+        s_bg.sl_res = sl_prepare_run(&s_bg.sla, s_bg.dev);
+        QueryPerformanceCounter(&b);
+        s_bg.sl_ms = bg_ms(a, b);
+    }
+#endif
+    if (s_bg.dl) {
+        QueryPerformanceCounter(&a);
+        s_bg.dl_res = dlss_load_work(s_bg.dev);
+        QueryPerformanceCounter(&b);
+        s_bg.dl_ms = bg_ms(a, b);
+    }
+    return 0;
+}
+
+/* Waits for the thread when wait (else: 1 when it has ended, 0 while it runs); the time the caller waited, in ms
+ * (-1: it had not run to the end yet and the caller did not wait). */
+static double bg_join(int wait)
+{
+    if (WaitForSingleObject(s_bg.th, 0) == WAIT_OBJECT_0) return 0.0;
+    if (!wait) return -1.0;
+    LARGE_INTEGER a, b;
+    QueryPerformanceCounter(&a);
+    WaitForSingleObject(s_bg.th, INFINITE);
+    QueryPerformanceCounter(&b);
+    return bg_ms(a, b);
+}
+
+static void bg_reap(void)
+{
+    if (s_bg.th && !s_bg.dl && !s_bg.sl) {
+        WaitForSingleObject(s_bg.th, INFINITE);
+        CloseHandle(s_bg.th);
+        s_bg.th = NULL;
+    }
+}
+
+/* DLSS's part of the thread is taken: s_dl.load is its result (a setenv since the start can still look again
+ * for missing files, as dlss_load has it). 1 when there is none or it is taken, 0 while the thread runs and not
+ * wait. wait: at the first frame that runs DLSS. */
+static int dlss_bg_settle(int wait)
+{
+    if (!s_bg.dl) {   /* (Streamline's job alone: NGX is not started beside it either, from this thread) */
+        if (!s_bg.th) return 1;
+        return bg_join(wait) >= 0.0;
+    }
+    const double w = bg_join(wait);
+    if (w < 0.0) return 0;
+    s_bg.dl = 0;
+    s_dl.load = s_bg.dl_res;
+    s_dl.lgen = s_bg.gen;
+    if (w >= 1.0)
+        printf("[DLAA] DLSS's start on its own thread: %.0f ms, waited %.0f ms at the first DLSS frame\n", s_bg.dl_ms, w);
+    else
+        printf("[DLAA] DLSS's start on its own thread: %.0f ms (the render thread did not wait)\n", s_bg.dl_ms);
+    bg_reap();
+    return 1;
+}
+
+#if defined(RC_FG_D3D12)
+/* Streamline's part, for sl_prepare and fg_switch: 0 none (not started on the thread, or taken), 1 up, 2 it said
+ * no (it printed why). Waits for the thread. */
+static int dlss_bg_sl_take(void)
+{
+    if (!s_bg.sl) return 0;
+    const double w = bg_join(1);
+    s_bg.sl = 0;
+    if (w >= 1.0)
+        printf("[FG] Streamline's start on its own thread: %.0f ms, waited %.0f ms at the switch\n", s_bg.sl_ms, w);
+    else
+        printf("[FG] Streamline's start on its own thread: %.0f ms (the render thread did not wait)\n", s_bg.sl_ms);
+    const int r = s_bg.sl_res ? 1 : 2;
+    bg_reap();
+    return r;
+}
+static int dlss_bg_sl_running(void) { return s_bg.th && WaitForSingleObject(s_bg.th, 0) != WAIT_OBJECT_0; }
+static void dlss_bg_sl_idle(void) { if (s_bg.th) bg_join(1); }   /* (nothing of NVIDIA's runs on another thread now) */
+static int dlss_bg_sl_pending(void) { return s_bg.sl; }
+#endif
+
+/* init_d3d12, the device stands: starts the thread for what is chosen now (RSX_AA=5: DLSS; RSX_FG=2: Streamline).
+ * Nothing else is chosen, or the knob is 0, or no thread: nothing changes. */
+static void dlss_bg_start(void)
+{
+    if (s_bg.th || s_bg.dl || s_bg.sl || !ps3_env_int("RSX_DLSS_BG", 1)) return;
+    void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    if (!dev) return;
+    int dl = rc_be_dlss && aa_mode() == 5 && !s_dl.load;
+    int sl = 0;
+#if defined(RC_FG_D3D12)
+    sl = rc_be_ffx && fg_engine() == 2 && !s_sl.mod && !s_fgsw.sl_dead;
+#endif
+    if (!dl && !sl) return;
+    s_bg.dev = dev;
+    s_bg.dl_res = s_bg.sl_res = 0;
+    s_bg.dl_ms = s_bg.sl_ms = 0.0;
+    s_bg.gen = ps3_env_gen;
+    if (dl) dlss_dirs();
+#if defined(RC_FG_D3D12)
+    if (sl) sl_args(&s_bg.sla);
+#endif
+    s_bg.dl = dl;
+    s_bg.sl = sl;
+    s_bg.th = CreateThread(NULL, 0, dlss_bg_main, NULL, 0, NULL);
+    if (!s_bg.th) s_bg.dl = s_bg.sl = 0;   /* (the old way: where it is first asked for) */
 }
 
 /* NVIDIA's letter for a model number ("default" for 0). */
@@ -374,6 +526,7 @@ static int dlss_prewarm(void)
     static int on = -1;
     PS3_KNOB(on, ps3_env_int("RSX_DLSS_PREWARM", 1));
     if (!on || !rc_be_dlss || s_dl.feat || s_dl.load == -2 || !s_d3d.width || !s_d3d.height) return 0;
+    if (!dlss_bg_settle(0)) return 0;   /* (RSX_DLSS_BG: NVIDIA's start is still on its thread: the next batch asks again) */
     u32 w = s_dl.pw, h = s_dl.ph;
     int fp16 = s_dl.pfp16;
     if (!s_dl.pknown) {
@@ -462,6 +615,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     const int pq = !fp16 && (ldrk & 1);
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
+    dlss_bg_settle(1);   /* (RSX_DLSS_BG: the first DLSS frame waits for NVIDIA's start rather than run TAA) */
     if (!dev || !cmdl || !dlss_load(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh)) return 0;
     const u32 fl = dlss_flags(fp16) | dlss_preset_bits();   /* (RSX_DLSS_PRESET: a change remakes the feature) */
     if (!dlss_feature(cmdl, w, h, uw, uh, up ? (u32)up_pct() : 100u, fl)) return 0;
@@ -601,6 +755,10 @@ static void up_forget(void) { s_ffx.lvalid = 0; s_dl.lvalid = 0; }
  * the device goes: the feature and NGX end, and a restart starts them again. */
 static void dlss_shutdown(void)
 {
+    dlss_bg_settle(1);   /* (RSX_DLSS_BG: the thread ends first, and its start is taken, so NGX is shut down below) */
+#if defined(RC_FG_D3D12)
+    if (s_bg.sl) { dlss_bg_sl_take(); }
+#endif
     if (s_dl.load == 1 && s_dl.mod) {
         s_dl.release();
         s_dl.shutdown(gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0));
@@ -640,6 +798,7 @@ const char* rsxc_up_why_text(int why)
 #else  /* !_WIN32 */
 
 static void dlss_shutdown(void) {}
+static void dlss_bg_start(void) {}
 static int dlss_prewarm(void) { return 0; }
 static int up_engine_ok(void) { return 0; }
 static int up_engine_tried(void) { return 1; }
