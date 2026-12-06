@@ -24,9 +24,12 @@ typedef int32_t HRESULT;
 #define SUCCEEDED(hr)   ((HRESULT)(hr) >= 0)
 #define FAILED(hr)      ((HRESULT)(hr) < 0)
 
-/* __declspec(thread): the core's thread-local buffers. */
-#define __declspec(a)          RSXC_DECLSPEC_##a
-#define RSXC_DECLSPEC_thread   __thread
+/* __declspec(thread): the core's thread-local buffers. __declspec(dllexport): AMD's FidelityFX header
+ * (ffx/api/include/ffx_api.h) marks its functions so; the core only takes their types and loads the library at run
+ * time (rsxc_ffx.inc), so it means nothing here. */
+#define __declspec(a)             RSXC_DECLSPEC_##a
+#define RSXC_DECLSPEC_thread      __thread
+#define RSXC_DECLSPEC_dllexport
 
 /* GetFileAttributesExA for the size only (pso_file_size asks nothing else),
  * through stdio: win32_compat.h keeps out of <sys/stat.h>. */
