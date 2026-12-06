@@ -1027,19 +1027,23 @@ if(WIN32)
 endif()
 
 # The DLSS bridge (RSX_AA=5, libs/video/rsxcore/rsxc_dlss.inc), for dev PCs:
-# des_dlss_bridge.dll, ours, built against NVIDIA's NGX SDK, which is theirs and
-# is only read from the folder given (include/ and lib/; nothing of it is
-# copied into this tree). Absent unless the folder is given, and never in CI:
+# des_dlss_bridge.dll (Windows: D3D12 and Vulkan) or des_dlss_bridge.so (Linux:
+# Vulkan), ours, built against NVIDIA's NGX SDK, which is theirs and is only
+# read from the folder given (include/ and lib/; nothing of it is copied into
+# this tree), and the Vulkan backend's Vulkan-Headers. Absent unless the folder
+# is given, and never in CI:
 #   cmake -DPS3RECOMP_DLSS_SDK=<NGX SDK folder> ...
 #   cmake --build build --target des_dlss_bridge
-# The DLL lands in <build>/dlss/; the model, nvngx_dlss.dll, goes beside it (the
-# SDK's lib/Windows_x86_64/rel/), and RSX_DLSS_DIR names that folder. The build
-# is build_bridge.cmake, the same a player's setup runs.
-if(WIN32 AND PS3RECOMP_DLSS_SDK)
+# The bridge lands in <build>/dlss/; the model (nvngx_dlss.dll, or on Linux
+# libnvidia-ngx-dlss.so.<version>, from the SDK's lib/<system>/rel/) goes beside
+# it, and RSX_DLSS_DIR names that folder. The build is build_bridge.cmake, the
+# same a player's setup runs.
+if((WIN32 OR (UNIX AND NOT APPLE)) AND PS3RECOMP_DLSS_SDK AND PS3RECOMP_RSX_HAL_VULKAN)
     add_custom_target(des_dlss_bridge
         COMMAND "${CMAKE_COMMAND}" "-DSDK=${PS3RECOMP_DLSS_SDK}" "-DOUT=${CMAKE_BINARY_DIR}/dlss"
+                "-DVULKAN=${vulkan_headers_SOURCE_DIR}/include"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsxcore/dlss_bridge/build_bridge.cmake"
-        COMMENT "Building des_dlss_bridge.dll"
+        COMMENT "Building the DLSS bridge"
         VERBATIM)
 endif()
 
