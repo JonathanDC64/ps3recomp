@@ -219,6 +219,10 @@ static int init_d3d12(u32 width, u32 height)
         sd.flags = s_d3d.tearing ? GPU_SWAP_TEARING : 0;
         s_rc_swap = gpu_swap_create(s_rc_dev, &sd);
         if (!start_step("swap chain", GPU_VALID(s_rc_swap))) return -1;
+        /* RSX_FG: AMD's frame-generation swap chain in its place (nothing
+         * without it). Before the images are taken: they come with rc_acquire
+         * and swap_buffers_get below. */
+        if (!start_step("swap chain", fg_start() == 0)) return -1;
         /* Step VC2: read again, as Vulkan knows only from the window's
          * surface whether it has the IMMEDIATE mode (the same on D3D12). */
         s_d3d.tearing = (s_rc_dev->caps.bits & GPU_CAP_TEARING) ? 1 : 0;

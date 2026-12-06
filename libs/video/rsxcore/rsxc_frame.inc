@@ -316,9 +316,10 @@ static void rf_vp_pass(RfJob* const j)
                 }
                 if (aa_t >= 0 && d >= aa_before) {
                     s_shp_go = taa && shp_plan(&taa_sc, ui_t);   /* RSX_SHARPEN: the engines leave sharpening to the pass only when it will draw */
-                    taa_ran = taa && ((aa_mode() == 4 && !up_skip && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
-                                      (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ||
-                                      taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok));
+                    taa_ran = taa && ((aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
+                                      (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
+                                      fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m,
+                                                 ui_t == taa_sc.t));
                     if (taa_ran || aa_run_rt(aa_t)) rebind = 1;
                     /* RSX_SHARPEN (rsxc_sharp.inc): with no UI split the scene is final in T, where the engine
                      * left it; with one it is final in T' after the split (below), so the pass waits for it */
@@ -370,6 +371,7 @@ static void rf_vp_pass(RfJob* const j)
                     if (split_ok || redo) {
                         if (s_up.pend) up_land(rc, ui_t);   /* RSX_UPSCALE: the upscaler's picture into T' */
                         if (split_ok && taa_ran && s_shp_go && ui_t == taa_sc.t) shp_run(&taa_sc, ui_t);   /* RSX_SHARPEN: on the finished scene, before the HUD */
+                        if (split_ok) fg_split(ui_t);   /* RSX_FG: T' (no HUD yet, sharpened) as the HUD-less picture; nothing without it */
                         vp_pass_binds(rc, vpso, j);
                         vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
                         vf_lo = 0; vf_in = s_vf_cap;
@@ -1268,6 +1270,7 @@ static void rf_tail(RfJob* const j)
     if (j->present) {
         hold_frame(fi);
         blit_to_window(fi);
+        fg_tail();   /* (RSX_FG=2: the HUD-less rectangle alone, when no picture was given at a split) */
     }
 
     /* Close and execute */

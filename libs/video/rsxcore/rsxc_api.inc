@@ -161,6 +161,7 @@ static void rc_backend_shutdown(void)
  * rc_abort_init), once the GPU has nothing of ours left to run. */
 static void rc_release_device(void)
 {
+    fg_stop();   /* (RSX_FG: its contexts and AMD's swap chain first; nothing without it) */
     /* Release D3D12 resources */
     /* The write-back's buffer over guest memory (the GPU layer's, step C5b)
      * goes here, as today, while guest memory is there; the GPU is idle. */
@@ -457,6 +458,8 @@ static void rc_overlay_tick(void)
      * a game that has stopped has none, and a window the compositor is not
      * showing never takes it) */
     if (now - s_game_frame_qpc < f.QuadPart / 4 && present_queued() == 1) return;
+    /* (frame generation making frames: the game's own Presents are all there are, see fg_repaint_held) */
+    if (!wake && now - s_game_frame_qpc < f.QuadPart / 4 && fg_repaint_held()) return;
 
     /* The held frame into the game's buffer for this index (cleared by the
      * next batch anyway), then into the window's as for any frame. */
