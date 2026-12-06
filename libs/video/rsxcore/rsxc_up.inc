@@ -34,6 +34,26 @@ static int up_parse(void)
 }
 static int knob_upscale(void) { static int v = -1; PS3_KNOB(v, up_parse()); return v; }
 
+/* RSX_SHARPEN=<0..100> (live; unset, empty or "default": -1): the sharpening pass after the upscaler or AA engine
+ * (rsxc_sharp.inc). -1 leaves every engine as it is (FSR's own RCAS at RSX_FFX_SHARP's default, TAA's one-stop pass,
+ * none for DLSS); 0..100 turns the engines' own sharpening off and sharpens once at that strength, 0 not at all. */
+static int shp_parse(void)
+{
+    const char* e = getenv("RSX_SHARPEN");
+    if (!e || !*e || !strcmp(e, "default")) return -1;
+    const int p = atoi(e);
+    return p < 0 ? 0 : p > 100 ? 100 : p;
+}
+static int shp_pct(void) { static int v = -1; PS3_KNOB(v, shp_parse()); return v; }
+/* Set by rf_vp_pass before the engine runs (shp_plan, rsxc_sharp.inc): this batch's sharpening is the pass's, so the
+ * engines (TAA's pass, FSR's RCAS) leave theirs off. 0 where the pass cannot run: they sharpen as they do by default. */
+static int s_shp_go;
+
+/* Why the upscaler RSX_AA names (4 FSR, 5 DLSS) is not running: set where it fails, cleared when it ran (ffx_run,
+ * dlss_run); rsxc_up_why (rsxc_dlss.inc) tells a menu, rsxc_up_why_text the words. TAA runs in its place. */
+enum { UP_WHY_NONE, UP_WHY_BACKEND, UP_WHY_FILES, UP_WHY_RUNTIME, UP_WHY_GPU, UP_WHY_DRIVER, UP_WHY_START };
+static volatile int s_up_why_fsr, s_up_why_dlss;
+
 /* On: the knob, with an AA mode that has a temporal pass (taa_wants: 3, 4, 5, and not at present). */
 static int up_on(void) { return knob_upscale() > 0 && taa_wants(); }
 
