@@ -141,13 +141,22 @@ static VkExtensionProperties* inst_exts(const char* layer, uint32_t* n)
 
 /* The validation layer's messages (validation and performance) are printed
  * and counted: the tests fail on any. The loader's own (general) speak of
- * the machine's layers: only its errors are printed. */
+ * the machine's layers: only its errors are printed. One is printed and not
+ * counted: a layer older than VK_KHR_compute_shader_derivatives (turned on
+ * for FSR where the GPU has it) says it does not know it, which is the
+ * layer's age, not a fault (Ubuntu 24.04's 1.3.275 layer, with Mesa 25's
+ * lavapipe, which has it). */
 volatile uint32_t gpu_vk_n_validation_all;
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
                                                VkDebugUtilsMessageTypeFlagsEXT type,
                                                const VkDebugUtilsMessengerCallbackDataEXT* data, void* user)
 {
     gpu_vk_device* const dd = (gpu_vk_device*)user;
+    if (data && data->pMessage && !(sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) &&
+        strstr(data->pMessage, "VK_KHR_compute_shader_derivatives is not supported by this layer")) {
+        fprintf(stderr, "[VK] note: this validation layer predates VK_KHR_compute_shader_derivatives\n");
+        return VK_FALSE;
+    }
     if (type & (VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)) {
         gpu_vk_add32(&dd->n_validation);
         gpu_vk_add32(&gpu_vk_n_validation_all);
@@ -472,6 +481,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR asm1;
     VkPhysicalDeviceFaultFeaturesEXT afault;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT aua;
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR ader;   /* (NV's has the same fields) */
     memset(&a2, 0, sizeof a2);
     memset(&a11, 0, sizeof a11);
     memset(&a12, 0, sizeof a12);
@@ -482,6 +492,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     memset(&asm1, 0, sizeof asm1);
     memset(&afault, 0, sizeof afault);
     memset(&aua, 0, sizeof aua);
+    memset(&ader, 0, sizeof ader);
     a2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     a11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     a12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -505,6 +516,11 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int e_host = ext_has(ep, n, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     const int e_cp = ext_has(ep, n, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     const int e_hdr = e_swap && ext_has(ep, n, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    /* (AMD's FidelityFX shaders sample in compute shaders: the KHR extension, or NVIDIA's older one) */
+    const int e_derk = ext_has(ep, n, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    const int e_der = e_derk || ext_has(ep, n, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    ader.sType = e_derk ? VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
+                        : VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV;
 #ifdef _WIN32
     const int e_fse = e_swap && dd->has_surface_caps2 && ext_has(ep, n, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
@@ -525,6 +541,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
         CHAIN(e_sm1, asm1);
         CHAIN(e_fault, afault);
         CHAIN(e_ua, aua);
+        CHAIN(e_der, ader);
         vkGetPhysicalDeviceFeatures2(dd->phys, &a2);
     }
 
@@ -539,6 +556,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR sm1;
     VkPhysicalDeviceFaultFeaturesEXT fault;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT ua;
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR der;
     memset(&f2, 0, sizeof f2);
     memset(&f11, 0, sizeof f11);
     memset(&f12, 0, sizeof f12);
@@ -549,6 +567,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     memset(&sm1, 0, sizeof sm1);
     memset(&fault, 0, sizeof fault);
     memset(&ua, 0, sizeof ua);
+    memset(&der, 0, sizeof der);
     f2.sType = a2.sType;
     f11.sType = a11.sType;
     f12.sType = a12.sType;
@@ -559,6 +578,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     sm1.sType = asm1.sType;
     fault.sType = afault.sType;
     ua.sType = aua.sType;
+    der.sType = ader.sType;
     const VkPhysicalDeviceFeatures* const af = &a2.features;
     VkPhysicalDeviceFeatures* const ff = &f2.features;
 #define OPT(x, bit) ((x) && !(mask & (bit)))
@@ -575,6 +595,16 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     ff->shaderCullDistance = af->shaderCullDistance;
     ff->fragmentStoresAndAtomics = af->fragmentStoresAndAtomics;
     f11.shaderDrawParameters = a11.shaderDrawParameters;
+    /* What AMD's FidelityFX upscaler and frame generation use (rsxc_ffx.inc), where the device has it: 16-bit
+     * maths, wave64 on AMD (subgroup size control) and sampling in compute shaders. The renderer's own drawing does
+     * not use them. */
+    ff->shaderInt16 = af->shaderInt16;
+    f11.storageBuffer16BitAccess = a11.storageBuffer16BitAccess;
+    f11.uniformAndStorageBuffer16BitAccess = a11.uniformAndStorageBuffer16BitAccess;
+    f13.subgroupSizeControl = a13.subgroupSizeControl;
+    f13.computeFullSubgroups = a13.computeFullSubgroups;
+    der.computeDerivativeGroupQuads = ader.computeDerivativeGroupQuads;
+    der.computeDerivativeGroupLinear = ader.computeDerivativeGroupLinear;
     f12.timelineSemaphore = VK_TRUE;
     f12.descriptorBindingPartiallyBound = VK_TRUE;
     f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
@@ -629,6 +659,11 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     if (ua.dynamicRenderingUnusedAttachments) {
         list_add(&ext, VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
         CHAIN(1, ua);
+    }
+    if (der.computeDerivativeGroupQuads || der.computeDerivativeGroupLinear) {
+        list_add(&ext, e_derk ? VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+                              : VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+        CHAIN(1, der);
     }
 #undef CHAIN
     if (use_host) list_add(&ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
@@ -2132,7 +2167,14 @@ static void* vkb_native(gpu_device* d, uint32_t kind, uint64_t handle)
     case GPU_NATIVE_QUEUE:    return (void*)dd->queue;
     case GPU_NATIVE_ADAPTER:  return (void*)dd->phys;
     case GPU_NATIVE_INSTANCE: return (void*)dd->instance;
-    case GPU_NATIVE_CMD:      return handle ? (void*)((gpu_cmd*)(uintptr_t)handle)->cb : NULL;
+    case GPU_NATIVE_PROC:     return (void*)vkGetDeviceProcAddr;
+    case GPU_NATIVE_CMD: {   /* (borrowed to record into: the pass ended and the held barriers sent first) */
+        gpu_cmd* const c = (gpu_cmd*)(uintptr_t)handle;
+        if (!c) return NULL;
+        gpu_vk__close(c);
+        gpu_vk__sync(c);
+        return (void*)c->cb;
+    }
     case GPU_NATIVE_BUFFER:
         return gpu_vk_slot_valid(&dd->buf_slots, id) ? (void*)(uintptr_t)dd->buf_vk[i] : NULL;
     case GPU_NATIVE_TEXTURE:

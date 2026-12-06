@@ -101,8 +101,9 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { return gpu_native(d, GP
  * pipeline library). */
 static const int rc_be_cache_files = 1;
 
-/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler runs on D3D12 only. */
+/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler through its D3D12 backend (Vulkan's: rsxc_vk.c). */
 static const int rc_be_ffx = 1;
+#define RC_FFX_DX12 1
 
 /* RSX_FG (rsxc_fg.inc): AMD's frame generation swap chain replaces the swap
  * chain through the bridge (gpu_d3d12_swap_replace), so only this instance
@@ -112,9 +113,11 @@ static const int rc_be_ffx = 1;
 /* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS, through its bridge DLL, runs on D3D12 only. */
 static const int rc_be_dlss = 1;
 
-/* rsxc_up_why and rsxc_up_why_text (rsxc_dlss.inc): the menu's reasons an upscaler is not running, from this instance
- * only (the other renderers link beside it). */
+/* The menu's upscaler reason and what drew the last scene (rsxc_up_why_d3d12 in rsxc_dlss.inc, rsxc_up_drawing_d3d12
+ * in rsxc_up.inc), from this instance only (the other renderers link beside it; rsx_out.c asks the one that runs), and
+ * the words for a reason (rsxc_up_why_text, one copy: this one). */
 #define RC_UP_D3D12 1
+#define RC_UP_NAME(name) name##_d3d12
 
 /* The pipeline library's folder in the shader cache: <cache>/gpu/d3d12/
  * (pipelines.lib, pipelines.n, index.built: rsxc_psolib.inc). */
@@ -283,10 +286,6 @@ static int rc_be_pso_unrecord(const rc_be_pso_desc* rec, u32 nel, gpu_pipeline_d
  * recording plus 22 ms of GPU work missed the 33.3 ms frame in heavy views,
  * 28-29 fps. RSX_FRAMES_IN_FLIGHT=0 drains at each batch as before. */
 static int rc_be_frames_in_flight(void) { return 1; }
-
-/* rsxc_up_drawing (rsxc_up.inc): what the last scene was drawn with, for a menu, from this instance only (the other
- * renderers link beside it). */
-#define RC_UPD_D3D12 1
 
 #include "rsxc_core.inc"
 

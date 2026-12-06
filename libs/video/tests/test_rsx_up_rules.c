@@ -42,7 +42,7 @@ static void expect(const UprIn* in, UprOut* e)
     memset(e, 0, sizeof *e);
     const int aa = in->aa >= 1 && in->aa <= 5 ? in->aa : 0;
     const int named_up = aa == 4 || aa == 5;
-    e->up_why = !named_up ? 0 : !in->d3d12 ? UP_WHY_BACKEND : in->up_fail;
+    e->up_why = !named_up ? 0 : aa == 5 && !in->d3d12 ? UP_WHY_BACKEND : in->up_fail;
     e->aa_run = named_up && e->up_why ? 3 : aa;
     e->upscale = in->scale_pct > 0 && in->scale_pct < 100 && (e->aa_run == 3 || e->aa_run == 4 || e->aa_run == 5);
     /* (DLSS's floor goes with the choice on D3D12, running or not: the renderer keeps the scale for TAA in its place) */
@@ -145,13 +145,14 @@ int main(void)
 {
     const int aas[] = {UPR_AA_OFF, UPR_AA_FXAA, UPR_AA_SMAA, UPR_AA_TAA, UPR_AA_FSR, UPR_AA_DLSS};
 
-    /* the AA engine: FSR and DLSS where they can run, TAA in their place where they cannot, and the reason */
+    /* the AA engine: FSR and DLSS where they can run, TAA in their place where they cannot, and the reason (FSR runs
+     * on Vulkan too, DLSS on D3D12 only) */
     for (int i = 0; i < 6; i++) {
         UprIn in = base(aas[i], 0);
         assert(run(&in).aa_run == aas[i] && run(&in).up_why == UP_WHY_NONE);
         in.d3d12 = 0;
-        assert(run(&in).aa_run == (aas[i] >= UPR_AA_FSR ? UPR_AA_TAA : aas[i]));
-        assert(run(&in).up_why == (aas[i] >= UPR_AA_FSR ? UP_WHY_BACKEND : UP_WHY_NONE));
+        assert(run(&in).aa_run == (aas[i] == UPR_AA_DLSS ? UPR_AA_TAA : aas[i]));
+        assert(run(&in).up_why == (aas[i] == UPR_AA_DLSS ? UP_WHY_BACKEND : UP_WHY_NONE));
     }
     {
         UprIn in = base(UPR_AA_DLSS, 0);

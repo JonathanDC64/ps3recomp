@@ -260,8 +260,8 @@ static inline void gpu_vk_state_sync(gpu_state s, int src, VkPipelineStageFlags2
             ac |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
             if (s & GPU_STATE_DEPTH_WRITE) ac |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         }
-        if (s & GPU_STATE_NON_PIXEL_SHADER_RESOURCE) {
-            st |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        if (s & GPU_STATE_NON_PIXEL_SHADER_RESOURCE) {   /* (every shader but the pixel shader, compute too, as on D3D12) */
+            st |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             ac |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
         }
         if (s & GPU_STATE_PIXEL_SHADER_RESOURCE) {

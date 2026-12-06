@@ -182,6 +182,36 @@ int rsx_out_crash_note(char* line, size_t cap)
 #endif
 }
 
+#if defined(_WIN32)
+/* The Upscaler row's reason and its footer (the port declares them under _WIN32): each renderer keeps its own
+ * (rsxc_up_why_<backend> in rsxc_dlss.inc, rsxc_up_drawing_<backend> in rsxc_up.inc), and the menu hears from the one
+ * that runs (D3D12's before a route is picked, and on the routes without one: nothing drew there). */
+int rsxc_up_why_d3d12(void);
+int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+int rsxc_up_why_vk(void);
+int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+#endif
+int rsxc_up_why(void);
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+
+int rsxc_up_why(void)
+{
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+    if (s_route == ROUTE_VULKAN) return rsxc_up_why_vk();
+#endif
+    return rsxc_up_why_d3d12();
+}
+
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+    if (s_route == ROUTE_VULKAN) return rsxc_up_drawing_vk(rw, rh, ow, oh, pct);
+#endif
+    return rsxc_up_drawing_d3d12(rw, rh, ow, oh, pct);
+}
+#endif
+
 /* The new path's table on d3d12, null and vulkan, NULL on legacy. One load
  * and up to three compares once the route is picked. */
 static const rsx_route* route_table(void)

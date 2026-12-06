@@ -222,6 +222,30 @@ static void test_vk_pso_index_game(const char* game)
 }
 const char* rsxc_vk_start_failed(void) { return g_vk_failed; }
 
+#ifdef _WIN32
+/* Each renderer's Upscaler reason and footer (rsxc_dlss.inc, rsxc_up.inc), told apart by their answers: rsx_out.c's
+ * rsxc_up_why and rsxc_up_drawing ask the one that runs. */
+enum { UP_D3D12 = 11, UP_VK = 22 };
+int rsxc_up_why_d3d12(void);
+int rsxc_up_why_vk(void);
+int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+int rsxc_up_why(void);
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+int rsxc_up_why_d3d12(void) { return UP_D3D12; }
+int rsxc_up_why_vk(void) { return UP_VK; }
+int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+    (void)rw, (void)rh, (void)ow, (void)oh, (void)pct;
+    return UP_D3D12;
+}
+int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+    (void)rw, (void)rh, (void)ow, (void)oh, (void)pct;
+    return UP_VK;
+}
+#endif
+
 #define FIELD_V_(name, legacy, params, args)      .name = TAB_PREFIX(name),
 #define FIELD_R_(ret, name, legacy, params, args) .name = TAB_PREFIX(name),
 #ifdef _WIN32
@@ -469,6 +493,12 @@ static int run_case(const char* name)
                              : "legacy:backend_present";
     snprintf(msg, sizeof msg, "the present went to %s (%s)", pres, g_log);
     check(has(g_log, pres), msg);
+#ifdef _WIN32
+    /* The Upscaler row hears from the renderer that runs (D3D12's on the routes without one). */
+    const int up = !strcmp(c->route, "vulkan") ? UP_VK : UP_D3D12;
+    check(rsxc_up_why() == up, "the upscaler's reason came from the renderer that runs");
+    check(rsxc_up_drawing(NULL, NULL, NULL, NULL, NULL) == up, "what drew came from the renderer that runs");
+#endif
     /* The renderer that runs has the overlay and the tag, whether it was
      * handed them at the start or after a failed one; the overlay v2 too,
      * but on legacy, which has none. */
