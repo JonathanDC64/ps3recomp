@@ -84,6 +84,8 @@ typedef struct DesDlssgVkEval {
     int        depth_inverted, hdr, reset;
     DesVkImage hudless;                /* the same picture before the HUD was drawn, output size; read. image 0:
                                         * none (the frame is made from the whole picture, HUD included) */
+    unsigned   rect_x, rect_y, rect_w, rect_h;   /* the picture's rectangle in backbuffer, hudless and out (black bars
+                                                  * around it are left alone); rect_w or rect_h 0: the whole image */
 } DesDlssgVkEval;
 
 /* The calls' version (DES_DLSS_VK_API). */
