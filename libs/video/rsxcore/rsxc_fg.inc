@@ -99,8 +99,9 @@
  * the swap chain HDR10 instead, and the HUD-less picture is encoded so too;
  * when the display refuses HDR10, or RSX_HDR_PQ=2 or RSX_FG_HDR=0: one line,
  * once), or with RSX_FG off makes no frame. RSX_FG (live, below)
- * picks the engine: 1 FSR 3.1, 2 DLSS. RSX_FG_REFLEX=1 (default: low latency)
- * or 2 (with boost), live; Reflex is never off, DLSS frame generation needs it.
+ * picks the engine: 1 FSR 3.1, 2 DLSS. RSX_FG_REFLEX=0 (the menu's Off), 1 (default:
+ * low latency) or 2 (with boost), live; while DLSS frame generation runs Reflex is never
+ * off (it needs it): 0 acts as 1, and the line says so.
  * RSX_SL_LOG=1: Streamline's own
  * log lines (all of them); RSX_SL_LOGDIR=<folder>: its own sl.log there too.
  * RSX_FG_LOG=1 adds DLSS-G's status, the frames it presented per rendered one,
@@ -1059,13 +1060,18 @@ static void fgm_why(int expected, int no_inputs)
     s_fgm.why = why;
 }
 
-/* Reflex's mode (RSX_FG_REFLEX, live: 1 low latency, 2 with boost; never off) and its frame limit (Auto with no cap:
- * the drawn rate held under the display), set when they change. The lock held. */
+/* Reflex's mode (RSX_FG_REFLEX, live: 0 the menu's Off, 1 low latency, 2 with boost; never off while DLSS frame
+ * generation runs: 0 acts as 1) and its frame limit (Auto with no cap: the drawn rate held under the display), set
+ * when they change. The lock held. */
+static int s_rf_was = -1;   /* RSX_FG_REFLEX as last seen (0 for Off); sl_begin sets it, its line covers the start */
 static void sl_reflex_apply(void)
 {
     static int knob = -1;
     PS3_KNOB(knob, ps3_env_int("RSX_FG_REFLEX", 1));
     const int mode = knob < 2 ? 1 : 2;
+    if (knob <= 0 && s_rf_was > 0)   /* (turned Off in the menu while DLSS frame generation runs) */
+        printf("[FG] NVIDIA Reflex is Off in the settings: on while DLSS frame generation runs (it needs Reflex)\n");
+    s_rf_was = knob > 0 ? knob : 0;
     const unsigned limit = fgm_held() >= 2 && !fgm_menu_up() ? s_fgm.limit_us : 0u;   /* (the menu's repaints run at the display's rate) */
     if (mode == s_sl.rf_mode && limit == s_sl.rf_limit) return;
     if (!s_sl.reflex(mode, limit)) {
@@ -1202,7 +1208,16 @@ static int fg_repaint_held(void)
  * warnings are many and harmless: plugins found twice, a note per state read). */
 static void sl_log(int level, const char* msg)
 {
-    if (!msg || !*msg || (level < 2 && !s_sl.verbose)) return;
+    if (!msg || !*msg) return;
+    if (level < 2 && !s_sl.verbose) {
+        /* RSX_FG_LOG=1: the warnings about what is tagged where (extents, the back buffer's rectangle, the HUD-less
+         * picture) pass too: the line that tells a mismatch of the picture's rectangle from another cause. */
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        if (lg <= 0 || !(strstr(msg, "xtent") || strstr(msg, "ubrect") || strstr(msg, "udless") || strstr(msg, "HUD") ||
+                         strstr(msg, "ackbuffer") || strstr(msg, "back buffer") || strstr(msg, "resolution")))
+            return;
+    }
     const size_t n = strlen(msg);
     printf("[SL] %s%s", msg, msg[n - 1] == '\n' ? "" : "\n");
 }
@@ -1506,8 +1521,9 @@ static int sl_start(void)
  * engine is on. */
 static void sl_begin(void)
 {
-    int reflex = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex) */
-    reflex = reflex < 2 ? 1 : 2;
+    const int asked = ps3_env_int("RSX_FG_REFLEX", 1);   /* (never off: DLSS frame generation needs Reflex; 0 acts as 1) */
+    const int reflex = asked < 2 ? 1 : 2;
+    s_rf_was = asked > 0 ? asked : 0;
     if (!s_sl.reflex(reflex, 0)) printf("[FG] Reflex could not be set (%s)\n", s_sl.why());
     s_sl.rf_mode = reflex;
     s_sl.rf_limit = 0;
@@ -1523,7 +1539,8 @@ static void sl_begin(void)
     DesSlState st;
     sl_read_state(&st);
     printf("[FG] DLSS frame generation: Streamline swap chain made (%ux%u), Reflex %s, GPU allows up to x%u\n",
-           s_fg.sw, s_fg.sh, reflex == 2 ? "boost" : "on", s_sl.max + 1u);
+           s_fg.sw, s_fg.sh, reflex == 2 ? "boost" : asked <= 0 ? "on (Off in the settings: DLSS frame generation needs it)" : "on",
+           s_sl.max + 1u);
     if (aa_mode() != 4 && aa_mode() != 5) {   /* (the mode can change while running: the swap chain stays) */
         printf("[FG] DLSS frame generation needs RSX_AA=4 or 5 (a temporal upscaler); not generating until it is\n");
         s_fg.said_aa = 1;
@@ -1586,6 +1603,25 @@ static void sl_inputs(const SceneCam* sc, const float* jo, int reset, int split)
     double inv[16];
     if (!mv_inv4(v2c, inv)) return;
     for (int i = 0; i < 16; i++) c2v[i] = (float)inv[i];
+
+    {   /* RSX_FG_LOG=1: what the inputs are, once per change: the textures' own sizes against the extents given, the lens, the
+         * jitter and the vectors' scale (a size or a lens that differs from the window's picture is where a mismatch shows) */
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_FG_LOG", 0));
+        static u32 said_zw, said_zh, said_mw, said_mh, said_rw, said_rh, said_ww;
+        static float said_fx, said_fy, said_cx, said_cy;
+        const u32 zw = s_zeta[sc->z].hw, zh = s_zeta[sc->z].hh;
+        if (lg > 0 && (zw != said_zw || zh != said_zh || s_taa.w != said_mw || s_taa.h != said_mh || w != said_rw || h != said_rh ||
+                       s_d3d.win_w != said_ww || fabsf(sc->fx - said_fx) > 1e-3f || fabsf(sc->fy - said_fy) > 1e-3f ||
+                       fabsf(sc->cx - said_cx) > 1e-3f || fabsf(sc->cy - said_cy) > 1e-3f)) {
+            said_zw = zw; said_zh = zh; said_mw = s_taa.w; said_mh = s_taa.h; said_rw = w; said_rh = h; said_ww = s_d3d.win_w;
+            said_fx = sc->fx; said_fy = sc->fy; said_cx = sc->cx; said_cy = sc->cy;
+            printf("[FG] DLSS inputs: extent %ux%u at 0,0, depth texture %ux%u, motion texture %ux%u, lens fx %.4f fy %.4f (aspect %.4f, "
+                   "the picture's %.4f) cx %.4f cy %.4f, jitter %.3f,%.3f px, vectors' scale %.1f,%.1f, near %.3f far %.1f%c",
+                   w, h, zw, zh, s_taa.w, s_taa.h, sc->fx, sc->fy, sc->fy / sc->fx, (double)s_d3d.width / (double)s_d3d.height,
+                   sc->cx, sc->cy, jo[0], jo[1], 1.0f, 1.0f, sc->znear, sc->zfar, 10);
+        }
+    }
 
     fg_lock();
     LARGE_INTEGER qn;

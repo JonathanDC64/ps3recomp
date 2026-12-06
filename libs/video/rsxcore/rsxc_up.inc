@@ -22,6 +22,8 @@
  * RSX_UPSCALE_BIAS=<float> (live, default 0, tests): an extra mipmap bias, in
  * stops, added to the scene's; RSX_UPSCALE_LOG=0 stops the [UPSCALE] lines. */
 
+#include "rsxc_up_rules.h"
+
 #define UP_PCT_MIN 25
 #define UP_PHASES_MAX 128   /* (25% gives 128) */
 
@@ -120,7 +122,7 @@ static u32 up_lod_pct(const D3D12DrawRecord* dr)
 /* An upscaler (FSR, DLSS) that has run this batch and not yet landed: its
  * picture is in s_ffx.tex[1], ow x oh, fp16 T's format (up_land). */
 static struct {
-    int pend, fp16;
+    int pend, fp16, pq;
     u32 ow, oh;
 } s_up;
 
@@ -135,14 +137,15 @@ static const char* up_name(void)
  * sizes that are in use. */
 static void up_batch(void)
 {
-    static int shown = 0, mode, pct, clamped;
-    static u32 lw, lh, lu, lv, lines;
+    static int clamped;
+    static UpLine line;
+    static u32 lines;
     int now = up_on() && s_up_ui_h && rsx_scale_pct() == up_scale_wanted();
     if (now && !ps3_env_int("RSX_UPSCALE_LOG", 1)) return;
     const u32 rw = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.width), rh = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.height);
     if (!now) {
-        if (shown) {
-            shown = 0;
+        if (line.shown) {
+            line.shown = 0;
             if (up_on()) return;   /* (waiting for the targets: not off) */
             if (lines++ < 40) printf("[UPSCALE] off\n");
         }
@@ -154,8 +157,20 @@ static void up_batch(void)
     }
     if (((aa_mode() == 4 && rc_be_ffx) || (aa_mode() == 5 && rc_be_dlss)) && !up_engine_tried())
         return;   /* the name once its DLL's load has been tried (the first upscaler run) */
-    if (shown && mode == aa_mode() && pct == up_pct() && lw == rw && lh == rh && lu == s_up_ui_w && lv == s_up_ui_h) return;
-    shown = 1; mode = aa_mode(); pct = up_pct(); lw = rw; lh = rh; lu = s_up_ui_w; lv = s_up_ui_h;
+    /* said again when the upscaler could not run and now can: a failed feature or context is made again whenever
+     * the sizes change, and the line stayed "cannot run" until the sizes changed once more */
+    int again;
+    if (!up_rule_line(&line, aa_mode(), up_pct(), rw, rh, s_up_ui_w, s_up_ui_h, up_engine_ok(), &again)) return;
     if (lines++ < 40)
-        printf("[UPSCALE] %s %ux%u -> %ux%u (%d%%)\n", up_name(), rw, rh, s_up_ui_w, s_up_ui_h, pct);
+        printf("[UPSCALE] %s %ux%u -> %ux%u (%d%%)%s\n", up_name(), rw, rh, s_up_ui_w, s_up_ui_h, up_pct(),
+               again ? " (it runs again)" : "");
+}
+
+/* The render targets are at the scale the UI's size asks for. After a window resize the display buffers take the
+ * new UI size first and the targets follow one batch later: in that batch the render size is the old one, and an
+ * upscaler made for it against the new output size fails (a render size past the output). It is not asked then
+ * (up_skip: TAA at the render size, no failure remembered). */
+static int up_settled(void)
+{
+    return up_rule_settled(up_on(), rsx_scale_pct(), up_scale_wanted());
 }
