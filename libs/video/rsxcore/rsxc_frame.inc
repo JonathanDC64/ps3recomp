@@ -201,7 +201,7 @@ static void rf_vp_pass(RfJob* const j)
                 int why = SC_RUN;
                 taa = scene_pick(draws, j->n, j->par, &taa_sc, &why) && taa_sc.t == aa_t;
             }
-            int taa_hok = 0;
+            int taa_hok = 0, taa_ran = 0;   /* (taa_ran: an engine of the scene (TAA, FSR, DLSS) drew this batch) */
             if (taa) taa_hok = taa_take();
             else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
             /* RSX_MBLUR: the draw its blur replaces (rsxc_mblur.inc), or ~0u. */
@@ -316,6 +316,7 @@ static void rf_vp_pass(RfJob* const j)
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
+                    s_shp_go = taa && shp_plan(&taa_sc, ui_t);   /* RSX_SHARPEN: the engines leave sharpening to the pass only when it will draw */
                     int ran = 0;   /* the engine that ran (up_drew: 3 TAA, 4 FSR, 5 DLSS, or aa_mode's 1 or 2) */
                     if (taa) {
                         if (aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 4;
@@ -324,7 +325,12 @@ static void rf_vp_pass(RfJob* const j)
                     }
                     if (!ran && aa_run_rt(aa_t)) ran = aa_mode() == 2 ? 2 : 1;   /* (FXAA where TAA has no camera; SMAA may fall to it) */
                     if (ran) rebind = 1;
+                    taa_ran = ran >= 3;   /* (TAA, FSR or DLSS: the sharpen pass follows them only) */
                     up_drew(ran, ran >= 4 ? up_w : 0, ran >= 4 ? up_h : 0, aa_t);
+                    /* RSX_SHARPEN (rsxc_sharp.inc): with no UI split the scene is final in T, where the engine
+                     * left it; with one it is final in T' after the split (below), so the pass waits for it */
+                    if (taa_ran && ui_t < 0 && s_up.pend == 0 && s_shp_go && shp_run(&taa_sc, taa_sc.t)) rebind = 1;
+                    if (ui_t < 0) s_shp_go = 0;
                     aa_t = -1;
                 }
                 /* RSX_MBLUR: its passes in place of the title's blur (when they
@@ -365,11 +371,13 @@ static void rf_vp_pass(RfJob* const j)
                          * the raw render: TAA on it now, and the upscaler's history starts again */
                         s_up.pend = 0;
                         up_forget();
+                        s_shp_go = 0;   /* no pass on this frame: TAA sharpens as it does by default */
                         redo = taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok);
                     }
                     if (split_ok || redo) {
                         if (s_up.pend) up_land(rc, ui_t);   /* RSX_UPSCALE: the upscaler's picture into T' */
-                        if (split_ok) fg_split(ui_t);   /* RSX_FG: T' (no HUD yet) as the HUD-less picture; nothing without it */
+                        if (split_ok && taa_ran && s_shp_go && ui_t == taa_sc.t) shp_run(&taa_sc, ui_t);   /* RSX_SHARPEN: on the finished scene, before the HUD */
+                        if (split_ok) fg_split(ui_t);   /* RSX_FG: T' (no HUD yet, sharpened) as the HUD-less picture; nothing without it */
                         vp_pass_binds(rc, vpso, j);
                         vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
                         vf_lo = 0; vf_in = s_vf_cap;
@@ -378,6 +386,7 @@ static void rf_vp_pass(RfJob* const j)
                     } else if (s_d3d.off_rt[ui_t].ui_in)
                         ui_done = ui_t;   /* already at T': a 2D frame after another */
                     s_up.pend = 0;
+                    s_shp_go = 0;
                     ui_t = -1;
                 }
                 if (mb_done) {   /* the blur drew T in place of the title's draw */
