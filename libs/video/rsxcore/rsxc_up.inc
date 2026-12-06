@@ -22,6 +22,8 @@
  * RSX_UPSCALE_BIAS=<float> (live, default 0, tests): an extra mipmap bias, in
  * stops, added to the scene's; RSX_UPSCALE_LOG=0 stops the [UPSCALE] lines. */
 
+#include "rsxc_up_rules.h"
+
 #define UP_PCT_MIN 25
 #define UP_PHASES_MAX 128   /* (25% gives 128) */
 
@@ -50,7 +52,6 @@ static int s_shp_go;
 /* Why the upscaler RSX_AA names (4 FSR, 5 DLSS) is not running (UP_WHY_*, rsxc_up_rules.h): set where it fails,
  * cleared when it ran (ffx_run, dlss_run); rsxc_up_why (rsxc_dlss.inc) tells a menu, rsxc_up_why_text the words. TAA
  * runs in its place. */
-#include "rsxc_up_rules.h"
 static volatile int s_up_why_fsr, s_up_why_dlss;
 
 /* On: the knob, with an AA mode that has a temporal pass (taa_wants: 3, 4, 5, and not at present). */
@@ -133,10 +134,51 @@ static u32 up_lod_pct(const D3D12DrawRecord* dr)
     return v < 1u ? 1u : v > 127u ? 127u : v;
 }
 
+/* What the last presented scene was drawn with, for a menu's footer (rsxc_up_drawing): up_drew writes it when a
+ * batch's AA pass ran, up_presented counts presented batches (its clock). Written on the batch's thread, read on the
+ * menu's: one read may mix two batches' sizes, which a line redrawn next frame does not mind. */
+static volatile u32 s_upd_eng, s_upd_rw, s_upd_rh, s_upd_ow, s_upd_oh, s_upd_pct, s_upd_at, s_upd_n;
+#define UPD_STALE 120u   /* presents (about 2 s at 30 fps, every other one a copy) after which no scene is drawing */
+static void up_presented(void) { s_upd_n++; }
+/* eng: 0 none ran, 1 FXAA, 2 SMAA, 3 TAA, 4 FSR 3.1, 5 DLSS; ow x oh the upscaler's output (0: not upscaled by it);
+ * t the scene target. */
+static void up_drew(int eng, u32 ow, u32 oh, int t)
+{
+    if (!eng || t < 0) return;
+    const u32 rw = s_d3d.off_rt[t].hw, rh = s_d3d.off_rt[t].hh;
+    if (!ow || !oh) {   /* TAA or a filter: at the render size, then the split's plain scale when RSX_UPSCALE is on */
+        const int sc = up_on() && s_up_ui_h;
+        ow = sc ? s_up_ui_w : rw;
+        oh = sc ? s_up_ui_h : rh;
+    }
+    s_upd_eng = (u32)eng;
+    s_upd_rw = rw; s_upd_rh = rh; s_upd_ow = ow; s_upd_oh = oh;
+    s_upd_pct = eng >= 4 && up_on() ? (u32)up_pct() : oh ? (u32)((100u * rh + oh / 2u) / oh) : 100u;
+    s_upd_at = s_upd_n;
+}
+
+#if defined(RC_UPD_D3D12)
+/* For a menu (the port declares it under _WIN32; the D3D12 renderer's): what the last presented scene was anti-aliased
+ * or upscaled with, as up_drew's engine (0: no scene in the last UPD_STALE presents, or no AA), the render size rw x rh,
+ * the output size ow x oh (the same: native) and pct, the render size as a percent of the output's (the quality
+ * row's for FSR and DLSS). Any pointer may be NULL. */
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+    const u32 eng = s_upd_eng, at = s_upd_at, n = s_upd_n;
+    const int on = eng && n - at <= UPD_STALE;
+    if (rw) *rw = on ? s_upd_rw : 0u;
+    if (rh) *rh = on ? s_upd_rh : 0u;
+    if (ow) *ow = on ? s_upd_ow : 0u;
+    if (oh) *oh = on ? s_upd_oh : 0u;
+    if (pct) *pct = on ? s_upd_pct : 0u;
+    return on ? (int)eng : 0;
+}
+#endif
+
 /* An upscaler (FSR, DLSS) that has run this batch and not yet landed: its
  * picture is in s_ffx.tex[1], ow x oh, fp16 T's format (up_land). */
 static struct {
-    int pend, fp16;
+    int pend, fp16, pq;
     u32 ow, oh;
 } s_up;
 
@@ -151,14 +193,15 @@ static const char* up_name(void)
  * sizes that are in use. */
 static void up_batch(void)
 {
-    static int shown = 0, mode, pct, clamped;
-    static u32 lw, lh, lu, lv, lines;
+    static int clamped;
+    static UpLine line;
+    static u32 lines;
     int now = up_on() && s_up_ui_h && rsx_scale_pct() == up_scale_wanted();
     if (now && !ps3_env_int("RSX_UPSCALE_LOG", 1)) return;
     const u32 rw = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.width), rh = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.height);
     if (!now) {
-        if (shown) {
-            shown = 0;
+        if (line.shown) {
+            line.shown = 0;
             if (up_on()) return;   /* (waiting for the targets: not off) */
             if (lines++ < 40) printf("[UPSCALE] off\n");
         }
@@ -170,8 +213,20 @@ static void up_batch(void)
     }
     if (((aa_mode() == 4 && rc_be_ffx) || (aa_mode() == 5 && rc_be_dlss)) && !up_engine_tried())
         return;   /* the name once its DLL's load has been tried (the first upscaler run) */
-    if (shown && mode == aa_mode() && pct == up_pct() && lw == rw && lh == rh && lu == s_up_ui_w && lv == s_up_ui_h) return;
-    shown = 1; mode = aa_mode(); pct = up_pct(); lw = rw; lh = rh; lu = s_up_ui_w; lv = s_up_ui_h;
+    /* said again when the upscaler could not run and now can: a failed feature or context is made again whenever
+     * the sizes change, and the line stayed "cannot run" until the sizes changed once more */
+    int again;
+    if (!up_rule_line(&line, aa_mode(), up_pct(), rw, rh, s_up_ui_w, s_up_ui_h, up_engine_ok(), &again)) return;
     if (lines++ < 40)
-        printf("[UPSCALE] %s %ux%u -> %ux%u (%d%%)\n", up_name(), rw, rh, s_up_ui_w, s_up_ui_h, pct);
+        printf("[UPSCALE] %s %ux%u -> %ux%u (%d%%)%s\n", up_name(), rw, rh, s_up_ui_w, s_up_ui_h, up_pct(),
+               again ? " (it runs again)" : "");
+}
+
+/* The render targets are at the scale the UI's size asks for. After a window resize the display buffers take the
+ * new UI size first and the targets follow one batch later: in that batch the render size is the old one, and an
+ * upscaler made for it against the new output size fails (a render size past the output). It is not asked then
+ * (up_skip: TAA at the render size, no failure remembered). */
+static int up_settled(void)
+{
+    return up_rule_settled(up_on(), rsx_scale_pct(), up_scale_wanted());
 }

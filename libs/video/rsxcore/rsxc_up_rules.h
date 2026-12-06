@@ -1,20 +1,66 @@
 /*
- * ps3recomp rsxcore - the upscaler and frame generation rules: from plain inputs (the AA choice, the Upscaler's
- * scale, the frame generation engine, HDR, what the renderer and GPU can run, the files, the display and the frame
- * rate cap) which AA engine really runs, which frame generation engine makes frames, and why not. Nothing of the
- * renderer is in here, so a test runs every pairing (tests/test_rsx_up_rules.c, ctest rsx_up_rules).
+ * ps3recomp rsxcore - the rules that need no renderer, so a test can run them (tests/test_rsx_up_rules.c, ctest
+ * rsx_up_rules). Header only, C99 (and C++). Two sets:
  *
- * The renderer takes its answers from here (rsxc_fg.inc: fg_aa_ok, fgm_why; rsxc_dlss.inc: rsxc_up_why_text), so the
- * menu's rows, the counter's FG line (rsxc_fg_counter_line) and the [FG] log say the same thing. upr_decide puts them
- * together for one set of choices; the renderer's own state (the 2 s hold on Auto, the window in front, a frame with
- * no depth and motion, the F1 menu) is the per-frame part that fg_why_pick also takes.
+ * RSX_UPSCALE's window-resize rules (rsxc_up.inc and rsxc_dlss.inc have the state around them). A window resize
+ * reaches the renderer in two steps: the display buffers (ui_res_apply) take the new UI size first, and the render
+ * targets follow one batch later (rsx_scale_apply, the scale the new size derives). For that one batch the render
+ * size is the old one against the new output size, and an upscaler made for that pair fails (DLSS: NGX 0xBAD00005
+ * when the render size is the larger). up_rule_*.
  *
- * RSX_AA: 0 Off, 1 FXAA, 2 SMAA, 3 TAA, 4 FSR 3.1, 5 DLSS (DLAA at native). Header only, C99 (and C++).
+ * The upscaler and frame generation rules: from plain inputs (the AA choice, the Upscaler's scale, the frame
+ * generation engine, whether HDR output blocks it, what the renderer and GPU can run, the files, the display and the
+ * frame rate cap) which AA engine really runs, which frame generation engine makes frames, and why not. Nothing of
+ * the renderer is in here, so a test runs every pairing. The renderer takes its answers from here (rsxc_fg.inc:
+ * fg_aa_ok, fgm_why; rsxc_dlss.inc: rsxc_up_why_text), so the menu's rows, the counter's FG line
+ * (rsxc_fg_counter_line) and the [FG] log say the same thing. upr_decide puts them together for one set of choices;
+ * the renderer's own state (the 2 s hold on Auto, the window in front, a frame with no depth and motion, the F1 menu)
+ * is the per-frame part that fg_why_pick also takes. upr_*, fg_why_*, UP_WHY_*.
+ *
+ * RSX_AA: 0 Off, 1 FXAA, 2 SMAA, 3 TAA, 4 FSR 3.1, 5 DLSS (DLAA at native).
  */
 #ifndef RSXC_UP_RULES_H
 #define RSXC_UP_RULES_H
 
+#include <stdint.h>
+#include <string.h>
+
 #include "rsxc_fg_auto.h"
+
+/* The render targets are at the scale the UI's size asks for (or RSX_UPSCALE is off, or the UI's size is not
+ * known yet: nothing to wait for). A batch that is not settled runs TAA at the render size and tries no upscaler,
+ * and no failure is remembered for it. */
+static inline int up_rule_settled(int on, uint32_t scale_pct, uint32_t scale_wanted)
+{
+    return !on || !scale_wanted || scale_pct == scale_wanted;
+}
+
+/* An upscaler's pair of sizes can be made: the render size is not past the output on either axis (equal sizes are
+ * DLAA). */
+static inline int up_rule_sizes_ok(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh)
+{
+    return w && h && ow && oh && w <= ow && h <= oh;
+}
+
+/* The [UPSCALE] line: said again when the engine, the percent, the sizes or whether the upscaler can run changed.
+ * `again` is set when only the last one did, from "cannot run" to "can" (the line then says the upscaler is back). */
+typedef struct {
+    int      shown, mode, pct, ok;
+    uint32_t rw, rh, uw, uh;
+} UpLine;
+
+static inline int up_rule_line(UpLine* s, int mode, int pct, uint32_t rw, uint32_t rh, uint32_t uw, uint32_t uh, int ok,
+                               int* again)
+{
+    *again = 0;
+    if (s->shown && s->mode == mode && s->pct == pct && s->rw == rw && s->rh == rh && s->uw == uw && s->uh == uh &&
+        s->ok == ok)
+        return 0;
+    *again = s->shown && !s->ok && ok && s->mode == mode && s->pct == pct && s->rw == rw && s->rh == rh &&
+             s->uw == uw && s->uh == uh;
+    s->shown = 1; s->mode = mode; s->pct = pct; s->rw = rw; s->rh = rh; s->uw = uw; s->uh = uh; s->ok = ok;
+    return 1;
+}
 
 /* RSX_AA's values. */
 enum { UPR_AA_OFF = 0, UPR_AA_FXAA, UPR_AA_SMAA, UPR_AA_TAA, UPR_AA_FSR, UPR_AA_DLSS };
@@ -37,12 +83,14 @@ static inline int upr_fg_takes(int maker, int aa)
 }
 
 /* Why no frames are made (FG_WHY_*, rsxc_fg_auto.h), in the order a game frame is judged by the renderer (fgm_why):
- * HDR output, then no amount (held < 2: a fixed amount the engine cannot make is the engine's, else 2x does not fit
- * the display), the F1 menu, an AA the engine takes nothing from, the window not in front, a frame with no depth and
- * motion. held: the multiplier in force; fixed: RSX_FG_MULT (0 Auto). */
-static inline int fg_why_pick(int hdr, int held, int fixed, int menu, int aa_ok, int front, int no_inputs)
+ * HDR output that blocks the engine, then no amount (held < 2: a fixed amount the engine cannot make is the engine's,
+ * else 2x does not fit the display), the F1 menu, an AA the engine takes nothing from, the window not in front, a frame
+ * with no depth and motion. hdr_blocks: fg_hdr_blocks (rsxc_fg.inc): HDR output is on and this engine does not take it
+ * (DLSS's with a scRGB swap chain, as HDR10 was refused or RSX_HDR_PQ=2; either one with RSX_FG_HDR=0); FSR 3.1 takes
+ * scRGB and HDR10, so HDR output alone does not block it. held: the multiplier in force; fixed: RSX_FG_MULT (0 Auto). */
+static inline int fg_why_pick(int hdr_blocks, int held, int fixed, int menu, int aa_ok, int front, int no_inputs)
 {
-    if (hdr) return FG_WHY_HDR;
+    if (hdr_blocks) return FG_WHY_HDR;
     if (held < 2) return fixed >= 2 ? FG_WHY_ENGINE : FG_WHY_PAST_DISPLAY;
     if (menu) return FG_WHY_MENU;
     if (!aa_ok) return FG_WHY_NO_AA;
@@ -56,7 +104,7 @@ static inline const char* fg_why_text(int why)
 {
     switch (why) {
     case FG_WHY_PAST_DISPLAY: return "the frame rate times two is past the display's refresh";
-    case FG_WHY_HDR:          return "HDR output is on";
+    case FG_WHY_HDR:          return "HDR output is on, in a form this engine cannot make frames from";
     case FG_WHY_NOT_FRONT:    return "the game window is not in front";
     case FG_WHY_NO_INPUTS:    return "no game picture to make frames from (menu, movie or loading)";
     case FG_WHY_ENGINE:       return "frame generation could not start here";
@@ -96,7 +144,7 @@ typedef struct UprIn {
     int scale_pct;    /* RSX_UPSCALE as the renderer takes it: 0 native, 25..99 below it */
     int fg;           /* FG_MAKER_*: RSX_FG's engine (0 Off) */
     int fg_mult;      /* RSX_FG_MULT: 0 Auto, else the fixed amount */
-    int hdr;          /* HDR output is on */
+    int hdr_blocks;   /* HDR output keeps this engine from making frames (fg_hdr_blocks), not just on */
     int d3d12;        /* the renderer is D3D12 (the vendor engines run on it only) */
     int up_fail;      /* UP_WHY_* the named upscaler's load or start left (files, runtime, GPU, driver, start); 0 none */
     int fg_gpu;       /* the GPU can run the frame generation engine (DLSS's: an RTX 40 or newer; FSR's: any) */
@@ -150,7 +198,7 @@ static inline UprOut upr_decide(const UprIn* in)
     /* DLSS's frame generation takes the upscalers' inputs only: with the named one not running (TAA in its place)
      * the frames come with none, as the renderer finds frame by frame */
     const int no_inputs = maker == FG_MAKER_DLSS && o.aa_run == UPR_AA_TAA;
-    o.fg_why = fg_why_pick(in->hdr, held, in->fg_mult, 0, upr_fg_takes(maker, aa), 1, no_inputs);
+    o.fg_why = fg_why_pick(in->hdr_blocks, held, in->fg_mult, 0, upr_fg_takes(maker, aa), 1, no_inputs);
     if (o.fg_why == FG_WHY_NONE) {
         o.fg_run = maker;
         o.fg_mult = held;
@@ -159,15 +207,16 @@ static inline UprOut upr_decide(const UprIn* in)
 }
 
 /* For a menu's notes, before the game runs (rsxc_up_rule_fg_why): the rules for these choices alone, with the engine taken
- * as ready, the renderer D3D12 and a fixed 2x (so the display does not matter): FG_WHY_NONE, FG_WHY_HDR or FG_WHY_NO_AA. */
-static inline int upr_fg_rule(int maker, int aa, int hdr)
+ * as ready, the renderer D3D12 and a fixed 2x (so the display does not matter): FG_WHY_NONE, FG_WHY_HDR or FG_WHY_NO_AA.
+ * hdr_blocks as in fg_why_pick (the caller says whether HDR output would block this engine). */
+static inline int upr_fg_rule(int maker, int aa, int hdr_blocks)
 {
     UprIn in;
     memset(&in, 0, sizeof in);
     in.aa = aa;
     in.fg = maker;
     in.fg_mult = 2;
-    in.hdr = hdr;
+    in.hdr_blocks = hdr_blocks;
     in.d3d12 = in.fg_gpu = in.fg_files = 1;
     return upr_decide(&in).fg_why;
 }

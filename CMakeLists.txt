@@ -702,6 +702,18 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_pad_sdl3_slots PRIVATE -UNDEBUG)
     endif()
     add_test(NAME pad_sdl3_slots COMMAND test_pad_sdl3_slots)
+    if(WIN32)
+        # SDL's gamepads start on a thread of their own and nobody waits (pad_bg_start.h), with a slow stand-in.
+        add_executable(test_pad_bg_start libs/input/tests/test_pad_bg_start.c)
+        target_include_directories(test_pad_bg_start PRIVATE libs/input)
+        target_link_libraries(test_pad_bg_start PRIVATE user32)
+        if(MSVC)
+            target_compile_options(test_pad_bg_start PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_pad_bg_start PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME pad_bg_start COMMAND test_pad_bg_start)
+    endif()
     # PAD_CONTROLLER's names and the port it finds.
     add_executable(test_pad_controller libs/input/tests/test_pad_controller.c)
     target_include_directories(test_pad_controller PRIVATE libs/input)
@@ -747,6 +759,16 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_pad_map PRIVATE -UNDEBUG)
     endif()
     add_test(NAME pad_map COMMAND test_pad_map)
+    # RSX_UPSCALE's rules: waiting for the render targets after a window resize, the sizes an upscaler is asked for, the line (rsxc_up_rules.h).
+    # And the upscaler and frame generation rules: which engine runs and why not, every AA x Upscaler x FG x HDR pairing. No GPU.
+    add_executable(test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c)
+    target_include_directories(test_rsx_up_rules PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_up_rules PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_up_rules PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_up_rules COMMAND test_rsx_up_rules)
     # A port's own image in place of a title's texture: the table of hooks (rsx_texture_override.c).
     add_executable(test_rsx_texture_override libs/video/tests/test_rsx_texture_override.c
                    libs/video/rsx_texture_override.c)
@@ -766,16 +788,16 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_rsx_fg_auto PRIVATE -UNDEBUG)
     endif()
     add_test(NAME rsx_fg_auto COMMAND test_rsx_fg_auto)
-    # The upscaler and frame generation rules: which engine runs and why not, every AA x Upscaler x FG x HDR
-    # pairing (rsxc_up_rules.h). No GPU.
-    add_executable(test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c)
-    target_include_directories(test_rsx_up_rules PRIVATE libs/video/rsxcore)
+    # HDR10's encode (rsxc_hdr_pq.h): the PQ curve, HDR10 against scRGB, what AMD's frame generation decodes.
+    add_executable(test_rsx_hdr_pq libs/video/tests/test_rsx_hdr_pq.c)
+    target_include_directories(test_rsx_hdr_pq PRIVATE libs/video/rsxcore)
     if(MSVC)
-        target_compile_options(test_rsx_up_rules PRIVATE /UNDEBUG)
+        target_compile_options(test_rsx_hdr_pq PRIVATE /UNDEBUG)
     else()
-        target_compile_options(test_rsx_up_rules PRIVATE -UNDEBUG)
+        target_compile_options(test_rsx_hdr_pq PRIVATE -UNDEBUG)
+        target_link_libraries(test_rsx_hdr_pq PRIVATE m)
     endif()
-    add_test(NAME rsx_up_rules COMMAND test_rsx_up_rules)
+    add_test(NAME rsx_hdr_pq COMMAND test_rsx_hdr_pq)
     # RSX local memory's size and base (vm_local.c): PS3_LOCAL_MB, read once, so one run per value.
     add_executable(test_vm_local runtime/memory/tests/test_vm_local.c runtime/memory/vm_local.c)
     target_include_directories(test_vm_local PRIVATE runtime/memory)
@@ -1105,6 +1127,19 @@ if(PS3RECOMP_RSX_HAL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     # stream differs from the fetch path's, so no goldens (--lag); every other check.
     add_test(NAME rsx_synth_cpu_lists COMMAND test_rsx_synth --lag 1 --env VF_TRI_LIST=0
              --out test_rsx_synth_cpu_lists.out)
+
+    # The motion vectors' camera cut test (rsxc_mv_cut), on its own: libs/video/tests/test_mv_cut.c. No GPU.
+    add_executable(test_mv_cut EXCLUDE_FROM_ALL
+        libs/video/tests/test_mv_cut.c
+        runtime/host/host_stubs.c
+    )
+    target_compile_definitions(test_mv_cut PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(test_mv_cut PRIVATE ps3recomp_runtime)
+    if(WIN32)
+        target_link_libraries(test_mv_cut PRIVATE dxguid)
+    endif()
+    set_target_properties(test_mv_cut PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME mv_cut COMMAND test_mv_cut)
 
     # The route switch's choice (libs/video/rsx_out.c: RSX_BACKEND, the starts that fall back, Vulkan's to the
     # default and the new path's D3D12 to the legacy renderer, and Vulkan's start mark), built here against

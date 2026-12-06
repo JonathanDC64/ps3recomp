@@ -1,7 +1,9 @@
-/* The upscaler and frame generation rules (rsxc_up_rules.h): which AA engine runs, which frame generation engine makes
- * frames and why not, for every pairing of the AA choice, the Upscaler's scale, the frame generation engine and HDR
- * (and the renderer, a failed upscaler, the display and the cap). The rows, the counter's FG line and the [FG] log all
- * read these answers, so a pairing that breaks fails here. No renderer or GPU.
+/* RSX_UPSCALE's rules and the upscaler and frame generation rules (rsxc_up_rules.h). The window-resize rules: when a
+ * batch waits for the render targets, which pairs of sizes an upscaler is asked for, and the [UPSCALE] line that says
+ * DLSS is back. The upscaler and frame generation rules: which AA engine runs, which frame generation engine makes
+ * frames and why not, for every pairing of the AA choice, the Upscaler's scale, the frame generation engine and
+ * whether HDR output blocks it (and the renderer, a failed upscaler, the display and the cap). The rows, the counter's
+ * FG line and the [FG] log all read these answers, so a pairing that breaks fails here. No renderer or GPU.
  *   cmake --build build --target test_rsx_up_rules && ctest --test-dir build -R rsx_up_rules
  */
 #include <assert.h>
@@ -48,7 +50,7 @@ static void expect(const UprIn* in, UprOut* e)
     e->dlaa = e->aa_run == 5 && !e->upscale;
     if (in->fg != 1 && in->fg != 2) return;
     if (!in->d3d12 || !in->fg_gpu || !in->fg_files || in->fg_fail) { e->fg_why = FG_WHY_ENGINE; return; }
-    if (in->hdr) { e->fg_why = FG_WHY_HDR; return; }
+    if (in->hdr_blocks) { e->fg_why = FG_WHY_HDR; return; }
     int mult;
     if (in->fg_mult >= 2) {
         const int most = in->fg == 1 ? 2 : in->fg_most < 2 ? 2 : in->fg_most;
@@ -76,7 +78,7 @@ static int same(const UprOut* a, const UprOut* b)
            a->fg_mult == b->fg_mult;
 }
 
-/* Every AA x scale x FG engine x HDR pairing, with and without D3D12, a failed upscaler, two displays and caps. */
+/* Every AA x scale x FG engine x HDR-blocks pairing, with and without D3D12, a failed upscaler, two displays and caps. */
 static int sweep(void)
 {
     static const int scales[] = {0, 20, 30, 67, 100};
@@ -99,7 +101,7 @@ static int sweep(void)
     for (int ready = 0; ready <= 7; ready++) {   /* (bits: files, GPU, started) */
         UprIn in = base(aa, fg);
         in.scale_pct = scales[si];
-        in.hdr = hdr;
+        in.hdr_blocks = hdr;
         in.d3d12 = d3d12;
         in.up_fail = fails[fi];
         in.refresh_mhz = hz[hi];
@@ -212,11 +214,12 @@ int main(void)
         assert(run(&in).fg_run == FG_MAKER_FSR);
     }
 
-    /* HDR: no frames from either engine, whatever the AA */
+    /* HDR output that blocks the engine (fg_hdr_blocks): no frames from it, whatever the AA. HDR output that does not
+     * (FSR 3.1 in scRGB or HDR10, DLSS in HDR10) is hdr_blocks 0: every other test and the sweep's half without it */
     for (int i = 0; i < 6; i++)
         for (int fg = 1; fg <= 2; fg++) {
             UprIn in = base(aas[i], fg);
-            in.hdr = 1;
+            in.hdr_blocks = 1;
             const UprOut o = run(&in);
             assert(o.fg_run == 0 && o.fg_why == FG_WHY_HDR);
             assert(!strcmp(counter(&in, &o, 60), fg == 1 ? "FSR FG off (HDR)" : "DLSS FG off (HDR)"));
@@ -277,19 +280,46 @@ int main(void)
     /* frame generation Off: nothing to say, whatever else */
     {
         UprIn in = base(UPR_AA_OFF, 0);
-        in.hdr = 1;
+        in.hdr_blocks = 1;
         in.refresh_mhz = 60000;
         const UprOut o = run(&in);
         assert(o.fg_run == 0 && o.fg_why == FG_WHY_NONE && !counter(&in, &o, 60)[0]);
     }
 
-    /* the menu's question (upr_fg_rule): HDR first, then the AA; FSR takes TAA, DLSS does not */
+    /* the menu's question (upr_fg_rule): HDR blocking first, then the AA; FSR takes TAA, DLSS does not */
     for (int aa = 0; aa <= 5; aa++)
         for (int fg = 0; fg <= 2; fg++) {
             assert(upr_fg_rule(fg, aa, 1) == (fg ? FG_WHY_HDR : FG_WHY_NONE));
             assert(upr_fg_rule(fg, aa, 0) == (fg && !upr_fg_takes(fg, aa) ? FG_WHY_NO_AA : FG_WHY_NONE));
         }
     assert(upr_fg_rule(FG_MAKER_FSR, UPR_AA_TAA, 0) == FG_WHY_NONE && upr_fg_rule(FG_MAKER_DLSS, UPR_AA_TAA, 0) == FG_WHY_NO_AA);
+
+    {   /* RSX_UPSCALE after a window resize */
+        /* the window goes from 2434x1369 to 1280x720 at 67%: the display buffers first, the targets a batch later */
+        assert(!up_rule_settled(1, 127, 67));   /* that batch: targets at the old scale, no upscaler */
+        assert(up_rule_settled(1, 67, 67));     /* the next */
+        assert(up_rule_settled(0, 127, 0));     /* off */
+        assert(up_rule_settled(1, 100, 0));     /* the UI's size not known yet */
+
+        /* the stale pair of that batch (1626x914 into 1280x720) is never made; the settled one is */
+        assert(!up_rule_sizes_ok(1626, 914, 1280, 720));
+        assert(!up_rule_sizes_ok(1280, 800, 1280, 720));
+        assert(up_rule_sizes_ok(858, 482, 1280, 720));
+        assert(up_rule_sizes_ok(1280, 720, 1280, 720));   /* DLAA */
+        assert(!up_rule_sizes_ok(0, 0, 1280, 720));
+
+        /* the line: said once per state, and "again" when only "cannot run" -> "can" */
+        UpLine l = {0};
+        int again;
+        assert(up_rule_line(&l, 5, 67, 1626, 914, 2434, 1369, 1, &again) && !again);
+        assert(!up_rule_line(&l, 5, 67, 1626, 914, 2434, 1369, 1, &again));
+        assert(up_rule_line(&l, 5, 67, 858, 482, 1280, 720, 0, &again) && !again);   /* a failed feature: TAA */
+        assert(!up_rule_line(&l, 5, 67, 858, 482, 1280, 720, 0, &again));            /* (still, not said again) */
+        assert(up_rule_line(&l, 5, 67, 858, 482, 1280, 720, 1, &again) && again);    /* DLSS is back at the same sizes */
+        assert(!up_rule_line(&l, 5, 67, 858, 482, 1280, 720, 1, &again));
+        assert(up_rule_line(&l, 5, 67, 1715, 965, 2560, 1440, 1, &again) && !again); /* a new size is a new line */
+        assert(up_rule_line(&l, 4, 67, 1715, 965, 2560, 1440, 1, &again) && !again); /* so is another engine */
+    }
 
     if (sweep()) return 1;
     printf("rsx_up_rules: ok\n");
