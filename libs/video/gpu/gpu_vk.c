@@ -141,13 +141,22 @@ static VkExtensionProperties* inst_exts(const char* layer, uint32_t* n)
 
 /* The validation layer's messages (validation and performance) are printed
  * and counted: the tests fail on any. The loader's own (general) speak of
- * the machine's layers: only its errors are printed. */
+ * the machine's layers: only its errors are printed. One is printed and not
+ * counted: a layer older than VK_KHR_compute_shader_derivatives (turned on
+ * for FSR where the GPU has it) says it does not know it, which is the
+ * layer's age, not a fault (Ubuntu 24.04's 1.3.275 layer, with Mesa 25's
+ * lavapipe, which has it). */
 volatile uint32_t gpu_vk_n_validation_all;
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
                                                VkDebugUtilsMessageTypeFlagsEXT type,
                                                const VkDebugUtilsMessengerCallbackDataEXT* data, void* user)
 {
     gpu_vk_device* const dd = (gpu_vk_device*)user;
+    if (data && data->pMessage && !(sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) &&
+        strstr(data->pMessage, "VK_KHR_compute_shader_derivatives is not supported by this layer")) {
+        fprintf(stderr, "[VK] note: this validation layer predates VK_KHR_compute_shader_derivatives\n");
+        return VK_FALSE;
+    }
     if (type & (VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)) {
         gpu_vk_add32(&dd->n_validation);
         gpu_vk_add32(&gpu_vk_n_validation_all);
