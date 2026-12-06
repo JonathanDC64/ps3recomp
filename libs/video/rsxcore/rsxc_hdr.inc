@@ -12,6 +12,21 @@
  * gamescope as on Windows; on a Wayland window (RSX_WAYLAND) with 1.0 at the
  * desktop's own white (hdr_display_check).
  *
+ * HDR10 instead of scRGB (RSX_HDR_PQ; D3D12): DLSS frame generation takes no
+ * FP16 scRGB swap chain, only a 10-bit one in HDR10 (ST 2084 "PQ", BT.2020).
+ * So while RSX_FG runs DLSS (fg_hdr_pq_wanted), the swap chain is
+ * R10G10B10A2 in that colour space instead, with HDR10 metadata (the peak as
+ * the mastering peak and MaxCLL, paper white as MaxFALL, BT.709 primaries: the
+ * game has no colour outside them), and the blit ends with the encode (hw_out):
+ * the same scRGB value as before, as nits, BT.709 to BT.2020 (BT.2087), the
+ * PQ curve, and a dither of half a 10-bit step against banding. The port's
+ * menus see the format (rc_back_buffer_format) and encode the same way. If the
+ * display refuses HDR10 the swap chain stays scRGB (one line) and DLSS frame
+ * generation stays off while HDR is on, as before. RSX_HDR_PQ=0 (default)
+ * that way, 1 always HDR10 (any engine, or none), 2 never. FSR 3.1's frame
+ * generation takes scRGB as it is (rsxc_fg.inc: told the transfer function and
+ * the peak), so it keeps the FP16 swap chain.
+ *
  * The game's own highlights: RSX_HDR_SCENE_FP=<fp>[:<limit>][,...] names the
  * program that clamps the finished scene to white (Demon's Souls: its
  * composite, which doubles the half-brightness scene and clamps it before
@@ -31,14 +46,17 @@
  * applies from the next, as formats are chosen at a batch's start.
  *
  * RSX_HDR_SNAP=<file> (live, once per value): the swap chain buffer after the
- * blit, raw (an "HDRP w h" line, then RGBA halves), with a summary line.
+ * blit, raw (an "HDRP w h" line, then RGBA halves; HDR10: an "HDRQ w h"
+ * line, then R10G10B10A2 words), with a summary line.
  * -------------------------------------------------------------------------*/
 static struct {
     int   disp_hdr;              /* the window's display has HDR on */
     float disp_peak, disp_white; /* its peak, Windows' SDR white level there; nits, 0 = not known */
     float unit;                  /* the nits scRGB 1.0 shows at (hdr_unit_nits) */
-    int   active;                /* the swap chain is FP16 scRGB */
+    int   active;                /* the swap chain is HDR: FP16 scRGB, or HDR10 with pq */
+    int   pq;                    /* active, and the swap chain is HDR10 (R10G10B10A2, PQ, BT.2020) */
     int   failed;                /* refused there: RGBA8 until the display is asked again */
+    int   pq_failed;             /* HDR10 refused there: scRGB until the display's answer changes */
     int   stage_b;               /* active, and a scene program is named */
     u32   t_off, x_off[4];       /* the targets promoted in this batch */
     u32   next_t, next_x[4];     /* what hdr_mark_scan found, for the next batch */
@@ -51,6 +69,7 @@ static int knob_hdr(void)       { static int v = -1; PS3_KNOB(v, ps3_env_int("RS
 static int knob_hdr_white(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_WHITE", 0)); return v; }
 static int knob_hdr_peak(void)  { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_PEAK", 0)); return v; }
 static int knob_hdr_gamma(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_GAMMA", 0)); return v; }
+static int knob_hdr_pq(void)    { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_PQ", 0)); return v; }
 
 /* Paper white and the peak, in nits, as the blit uses them. */
 static float hdr_white_nits(void)
@@ -80,6 +99,10 @@ static int hdr_display_query(void)
 {
     rsxc_display_hdr dh;
     if (!rsxc_display_hdr_query(s_d3d.hwnd, &dh)) return 0;   /* (no answer: what the last one said stays) */
+    /* HDR10 is tried again on another display or setting only: not at every
+     * activation, which asks again too (a refusal costs two resizes and a
+     * frame without frame generation). */
+    if (dh.hdr != s_hdr.disp_hdr || dh.peak != s_hdr.disp_peak || dh.white != s_hdr.disp_white) s_hdr.pq_failed = 0;
     s_hdr.disp_hdr = dh.hdr;
     s_hdr.disp_peak = dh.peak;
     s_hdr.disp_white = dh.white;
@@ -121,7 +144,9 @@ static void hdr_display_check(void)
 static void hdr_display_check(void)
 {
     if (!InterlockedExchange(&s_hdr_requery, 0)) return;
-    s_hdr.disp_hdr = gpu_swap_hdr_offered(s_rc_dev, s_rc_swap, GPU_COLOR_SCRGB);
+    const int offered = gpu_swap_hdr_offered(s_rc_dev, s_rc_swap, GPU_COLOR_SCRGB);
+    if (offered != s_hdr.disp_hdr) s_hdr.pq_failed = 0;   /* (as hdr_display_query: on a change only) */
+    s_hdr.disp_hdr = offered;
     s_hdr.unit = s_win_wayland ? 203.0f : 80.0f;
     s_hdr.disp_white = s_win_wayland ? 203.0f : 0.0f;
     s_hdr.disp_peak = 0.0f;
@@ -131,11 +156,41 @@ static void hdr_display_check(void)
 }
 #endif
 
-/* The swap chain's colour space: scRGB for FP16 buffers (hdr), sRGB for RGBA8
- * ones. 0 if it was refused. */
-static int swap_color_space(int hdr)
+
+/* HDR10's metadata (see HDR10 instead of scRGB): BT.709's primaries and D65 (the
+ * game's colours are all inside them), the peak as the mastering display's
+ * peak and the brightest pixel, paper white as the brightest frame average. */
+static void hdr10_metadata(gpu_hdr_metadata* m)
 {
+    memset(m, 0, sizeof *m);
+    m->red[0] = 0.640f;   m->red[1] = 0.330f;
+    m->green[0] = 0.300f; m->green[1] = 0.600f;
+    m->blue[0] = 0.150f;  m->blue[1] = 0.060f;
+    m->white[0] = 0.3127f; m->white[1] = 0.3290f;
+    m->max_nits = hdr_peak_nits();
+    m->min_nits = 0.0f;
+    m->max_cll = hdr_peak_nits();
+    m->max_fall = hdr_white_nits();
+}
+
+/* The swap chain's colour space: scRGB for FP16 buffers (hdr), HDR10 with its
+ * metadata for R10G10B10A2 ones (hdr and pq), sRGB for RGBA8 ones. 0 if it was
+ * refused. */
+static int swap_color_space(int hdr, int pq)
+{
+    if (hdr && pq) {
+        gpu_hdr_metadata m;
+        hdr10_metadata(&m);
+        return gpu_swap_hdr(s_rc_dev, s_rc_swap, GPU_COLOR_HDR10, &m);
+    }
     return gpu_swap_hdr(s_rc_dev, s_rc_swap, hdr ? GPU_COLOR_SCRGB : GPU_COLOR_SRGB, NULL);
+}
+
+/* The swap chain's buffer format for an HDR state (and the HUD-less copies of
+ * RSX_FG, which are encoded as the frame is). */
+static gpu_format hdr_swap_format(int hdr, int pq)
+{
+    return !hdr ? GPU_FORMAT_R8G8B8A8_UNORM : pq ? GPU_FORMAT_R10G10B10A2_UNORM : GPU_FORMAT_R16G16B16A16_FLOAT;
 }
 
 static int hdr_blit_ready(void);
@@ -148,6 +203,8 @@ static int hdr_want(void)
     hdr_display_check();
     return s_hdr.disp_hdr && !s_hdr.failed && hdr_blit_ready();
 }
+
+static int hdr_pq_want(void);   /* (below the blit) */
 
 /* The swap chain's buffers and their RTVs (init and after a resize). The
  * buffers are the swap chain's images (step C8a: by their handles only). The
@@ -303,12 +360,16 @@ static int blit_init(void)
 
 /* The blit into an FP16 scRGB swap chain (see HDR output): the bilinear one,
  * and the Sharp filter (RSX_OUTFILTER=1) with the same mapping after it. Made
- * on first use; if that fails, HDR stays off (hdr_want). t0 is the game's
- * frame and t1 T (or nothing), in one table; b0 is the Sharp filter's
- * constants and b1 the mapping's (blit_to_window). */
+ * on first use; if that fails, HDR stays off (hdr_want). The same two again
+ * into an HDR10 swap chain (pso[2] and [3], see HDR10 instead of scRGB): the
+ * mapping, then the encode (hw_out, rsxc_hdr_pq.h); if those fail, HDR10 is
+ * not used (hdr_pq_want). t0 is the game's frame and t1 T (or nothing), in
+ * one table; b0 is the Sharp filter's constants and b1 the mapping's
+ * (blit_to_window). */
+#include "rsxc_hdr_pq.h"
 #define HDR_MAP_HLSL \
     "cbuffer HDR : register(b1) { float hw_white; float hw_ratio; float hw_knee; float hw_srgb;\n" \
-    "                             float hw_use_t; float3 hw_pad; };\n" \
+    "                             float hw_use_t; float hw_pq; float hw_unit; float hw_pad; };\n" \
     "Texture2D<float4> hw_t : register(t1);\n" \
     "SamplerState hw_s : register(s0);\n" \
     "// The frame's colour (with what T holds above 1) to scRGB: decoded, white at\n" \
@@ -324,8 +385,10 @@ static int blit_init(void)
     "        l *= m2 / m;\n" \
     "    }\n" \
     "    return l * hw_white;\n" \
-    "}\n"
-static struct { gpu_layout layout; gpu_pipeline pso[2]; int failed; } s_hdr_blit;
+    "}\n" HDR_PQ_HLSL \
+    "// What the swap chain takes: scRGB as it is, or HDR10's codes.\n" \
+    "float3 hw_out(float3 l, float2 pos) { return hw_pq > 0.5 ? hw_pq_encode(l, hw_unit, pos) : l; }\n"
+static struct { gpu_layout layout; gpu_pipeline pso[4]; int failed, pq_ok; } s_hdr_blit;
 
 static int hdr_blit_ready(void)
 {
@@ -339,11 +402,11 @@ static int hdr_blit_ready(void)
     static const char ps[] =
         "Texture2D t : register(t0);\n" HDR_MAP_HLSL
         "float4 main(float4 p : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {\n"
-        "  return float4(hw_map(t.Sample(hw_s, uv).rgb, uv), 1); }\n";
+        "  return float4(hw_out(hw_map(t.Sample(hw_s, uv).rgb, uv), p.xy), 1); }\n";
     static const char sharp_tail[] =
         "#undef main\n" HDR_MAP_HLSL
         "float4 main(float4 pos : SV_Position) : SV_Target {\n"
-        "  return float4(hw_map(of_main(pos).rgb, (pos.xy - vp_org) * scale / src_size), 1); }\n";
+        "  return float4(hw_out(hw_map(of_main(pos).rgb, (pos.xy - vp_org) * scale / src_size), pos.xy), 1); }\n";
     static char sharp[sizeof rsx_outfilter_ps + sizeof sharp_tail + 64];
     snprintf(sharp, sizeof sharp, "#define main of_main\n%s\n%s", rsx_outfilter_ps, sharp_tail);
     /* The GPU layer's layout (step C3b): the t0-t1 table, b0 and b1 = 8
@@ -375,7 +438,10 @@ static int hdr_blit_ready(void)
         pass_desc(&pd, s_hdr_blit.layout, vb[i], pb[i], GPU_FORMAT_R16G16B16A16_FLOAT, GPU_WRITE_ALL, 1);
         s_hdr_blit.pso[i] = rc_pipeline(&pd, NULL);
         if (!s_hdr_blit.pso[i].v) break;
+        pass_desc(&pd, s_hdr_blit.layout, vb[i], pb[i], GPU_FORMAT_R10G10B10A2_UNORM, GPU_WRITE_ALL, 1);
+        s_hdr_blit.pso[2 + i] = rc_pipeline(&pd, NULL);   /* (HDR10's: none, and HDR10 is not used) */
     }
+    s_hdr_blit.pq_ok = s_hdr_blit.pso[2].v && s_hdr_blit.pso[3].v;
     for (int i = 0; i < 2; i++) {
         sc_shader_drop(&vb[i]);
         sc_shader_drop(&pb[i]);
@@ -385,7 +451,21 @@ static int hdr_blit_ready(void)
         return 0;
     }
     s_hdr_blit.failed = 0;
+    if (!s_hdr_blit.pq_ok) printf("[D3D12] HDR10 blit pipelines failed: HDR output stays scRGB\n");
     return 1;
+}
+
+static int fg_hdr_pq_wanted(void);   /* (rsxc_fg.inc: DLSS frame generation is the engine running) */
+
+/* With HDR on (hdr_want), whether the swap chain is HDR10 instead of scRGB
+ * (see HDR10 instead of scRGB): RSX_HDR_PQ=1, or 0 and DLSS frame generation
+ * runs; not after the display refused it, nor without the HDR10 blit. */
+static int hdr_pq_want(void)
+{
+    const int k = knob_hdr_pq();
+    if (k == 2 || s_hdr.pq_failed || !s_hdr_blit.pq_ok) return 0;
+    if (hdr_unit_nits() != 80.0f) return 0;   /* (the port's menus on HDR10 take scRGB's 80-nit 1.0; Wayland's is 203) */
+    return k == 1 || fg_hdr_pq_wanted();
 }
 
 /* The blit's descriptors: for each frame fi, the game's frame at 2 fi and T
@@ -432,7 +512,21 @@ static gpu_viewport blit_viewport(void)
 /* The scale itself, into rtv (a window-sized target), from the table at
  * `table` of `pool` (the frame at its first entry, T or nothing at the next:
  * blit_to_window's, or RSX_FG's HUD-less pass's). On c, in a pass of its own. */
-static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table)
+/* T's slot for the HDR blit (this batch's FP16 T), -1: none. */
+static int blit_t_slot(void)
+{
+    const int t = s_hdr.frame_t;
+    return t >= 0 && GPU_VALID(s_d3d.off_rt[t].tex) && s_d3d.off_rt[t].dxgi == GPU_FORMAT_R16G16B16A16_FLOAT ? t : -1;
+}
+
+/* write_t: with HDR on, write T (or nothing) at the table's second entry. 0
+ * when the caller knows the entry already holds this T, or T is not used (the
+ * shader does not sample it then): rsxc_fg.inc's single table, which frames
+ * in flight may be reading. write_t < 0: the picture at the first entry is the
+ * whole scene already (RSX_FG's HUD-less pass reads the split target, which holds
+ * the highlights above 1 itself), so T is left out and its highlights are not
+ * added twice. */
+static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table, int write_t)
 {
     gpu_pass pass;
     memset(&pass, 0, sizeof pass);
@@ -454,23 +548,23 @@ static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table)
     const int sharp = knob_outfilter() == 1 && vw >= 1.0f && vh >= 1.0f && (hdr || of_ready());
     if (hdr) {
         gpu_cmd_set_layout(c, s_hdr_blit.layout);
-        gpu_cmd_set_pipeline(c, s_hdr_blit.pso[sharp]);
+        gpu_cmd_set_pipeline(c, s_hdr_blit.pso[sharp + (s_hdr.pq ? 2 : 0)]);   /* (rtv is the swap chain's format) */
     } else {
         gpu_cmd_set_layout(c, sharp ? s_of.layout : s_d3d.blit_layout);
         gpu_cmd_set_pipeline(c, sharp ? s_of.pso : s_d3d.blit_pso);
     }
     int use_t = 0;
-    if (hdr) {   /* T's highlights at the table's second entry, for this frame only */
-        const int t = s_hdr.frame_t;
+    if (hdr && write_t >= 0) {   /* T's highlights at the table's second entry, for this frame only */
+        const int t = blit_t_slot();
         gpu_view_desc v;
         blit_srv_none(&v);
-        if (t >= 0 && GPU_VALID(s_d3d.off_rt[t].tex) && s_d3d.off_rt[t].dxgi == GPU_FORMAT_R16G16B16A16_FLOAT) {
+        if (t >= 0) {
             off_rt_transition(t, GPU_STATE_PIXEL_SHADER_RESOURCE);
             memset(&v, 0, sizeof v);   /* the default view */
             v.texture = s_d3d.off_rt[t].tex;
             use_t = 1;
         }
-        gpu_table_write_tex(s_rc_dev, pool, table + 1, &v);
+        if (write_t) gpu_table_write_tex(s_rc_dev, pool, table + 1, &v);
     }
     const gpu_table_pool no_pool = {0};
     gpu_cmd_set_table_pools(c, pool, no_pool);
@@ -480,11 +574,11 @@ static void blit_draw(gpu_cmd* c, gpu_view rtv, gpu_table_pool pool, u32 table)
                              (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 0.0f};
         gpu_cmd_push_const(c, 1, 8, of, 0);
     }
-    if (hdr) {   /* paper white in scRGB units, peak / paper white, the knee, the curve, T */
+    if (hdr) {   /* paper white in scRGB units, peak / paper white, the knee, the curve, T, HDR10, scRGB 1.0's nits */
         const float white = hdr_white_nits(), ratio = hdr_peak_nits() / white;
         const float knee = ratio <= 1.25f ? 0.8f * ratio : (0.6f * ratio > 1.0f ? 0.6f * ratio : 1.0f);
         const float hc[8] = {white / hdr_unit_nits(), ratio, knee, knob_hdr_gamma() ? 1.0f : 0.0f,
-                             (float)use_t, 0.0f, 0.0f, 0.0f};
+                             (float)use_t, s_hdr.pq ? 1.0f : 0.0f, hdr_unit_nits(), 0.0f};
         gpu_cmd_push_const(c, 2, 8, hc, 0);
     }
     gpu_cmd_set_viewport(c, &vp);
@@ -515,7 +609,7 @@ static void blit_to_window(u32 fi)
     b[1].after   = GPU_STATE_RENDER_TARGET;
     gpu_cmd_barrier_n(c, 2, b);
 
-    blit_draw(c, s_rc_swap_rtv[s_rc_image], s_rc_blit_pool, 2 * fi);   /* its view (step C5a) */
+    blit_draw(c, s_rc_swap_rtv[s_rc_image], s_rc_blit_pool, 2 * fi, 1);   /* its view (step C5a) */
 
     b[0].before = GPU_STATE_PIXEL_SHADER_RESOURCE;
     b[0].after  = GPU_STATE_PRESENT;
@@ -820,27 +914,41 @@ static void swap_resize(void)
     u32 w = (u32)req >> 16, h = (u32)req & 0xFFFF;
     if (!w || !h) { w = s_d3d.win_w; h = s_d3d.win_h; }
     const int hdr = hdr_want();   /* and its format follows RSX_HDR (see HDR output) */
-    if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active && !force) return;
+    int pq = hdr && hdr_pq_want();   /* (HDR10 instead of scRGB) */
+    if (w == s_d3d.win_w && h == s_d3d.win_h && hdr == s_hdr.active && pq == s_hdr.pq && !force) return;
     fg_resizing();   /* (DLSS frame generation off before ResizeBuffers) */
     wait_for_gpu();
     if (s_overlay_on && s_overlay.release) s_overlay.release(s_overlay.user);
     /* The buffers are the swap chain's (borrowed): the resize drops them and
      * gets them again, with the buffer count and flags it was made with. */
     for (u32 i = 0; i < RC_SWAP_MAX; i++) s_rc_swap_image[i].id = 0;
-    HRESULT hr = (HRESULT)gpu_swap_resize(s_rc_dev, s_rc_swap, w, h,
-                                          hdr ? GPU_FORMAT_R16G16B16A16_FLOAT : GPU_FORMAT_R8G8B8A8_UNORM);
-    if (SUCCEEDED(hr) && hdr != s_hdr.active) {
+    HRESULT hr = (HRESULT)gpu_swap_resize(s_rc_dev, s_rc_swap, w, h, hdr_swap_format(hdr, pq));
+    if (SUCCEEDED(hr) && (hdr != s_hdr.active || pq != s_hdr.pq)) {
+        int ok = swap_color_space(hdr, pq);
+        if (!ok && pq) {   /* A display that refuses HDR10 keeps scRGB (and DLSS frame generation stays off with HDR). */
+            printf("[D3D12] HDR: the swap chain's HDR10 colour space was refused; scRGB instead "
+                   "(DLSS frame generation stays off while HDR is on)\n");
+            s_hdr.pq_failed = 1;
+            pq = 0;
+            hr = (HRESULT)gpu_swap_resize(s_rc_dev, s_rc_swap, w, h, hdr_swap_format(1, 0));
+            ok = SUCCEEDED(hr) && swap_color_space(1, 0);
+        }
         /* A display that refuses scRGB keeps RGBA8. */
-        if (!swap_color_space(hdr)) {
+        if (!ok) {
             if (hdr) {
                 printf("[D3D12] HDR: the swap chain's scRGB colour space was refused; staying SDR\n");
                 s_hdr.failed = 1;
+                s_hdr.active = s_hdr.pq = 0;
                 hr = (HRESULT)gpu_swap_resize(s_rc_dev, s_rc_swap, w, h, GPU_FORMAT_R8G8B8A8_UNORM);
+                if (SUCCEEDED(hr)) swap_color_space(0, 0);
             }
         } else {
+            const int was = s_hdr.active;
             s_hdr.active = hdr;
-            if (hdr) printf("[D3D12] HDR: on (paper white %.0f nits, peak %.0f nits, %s)\n", hdr_white_nits(),
-                            hdr_peak_nits(), knob_hdr_gamma() ? "sRGB curve" : "gamma 2.2");
+            s_hdr.pq = pq;
+            if (hdr) printf("[D3D12] HDR: %s (paper white %.0f nits, peak %.0f nits, %s, %s)\n", was ? "now" : "on",
+                            hdr_white_nits(), hdr_peak_nits(), knob_hdr_gamma() ? "sRGB curve" : "gamma 2.2",
+                            pq ? "HDR10: 10-bit PQ, BT.2020" : "scRGB");
             else     printf("[D3D12] HDR: off\n");
         }
     }

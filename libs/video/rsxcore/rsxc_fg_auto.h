@@ -22,7 +22,7 @@
 enum {
     FG_WHY_NONE = 0,
     FG_WHY_PAST_DISPLAY,   /* 2x does not fit the display (the cap x 2 is past the refresh) */
-    FG_WHY_HDR,            /* HDR output is scRGB, which DLSS frame generation does not take */
+    FG_WHY_HDR,            /* HDR output the engine does not take (DLSS: scRGB when HDR10 was refused), or RSX_FG_HDR=0 */
     FG_WHY_NOT_FRONT,      /* the window is not the one in front (DLSS frame generation makes no frame then) */
     FG_WHY_NO_INPUTS,      /* menus, movies, loading: no depth and motion this frame (or no temporal upscaler) */
     FG_WHY_ENGINE,         /* the engine did not start, or cannot run here */
@@ -142,6 +142,26 @@ static inline unsigned fg_auto_hold_us(int refresh_mhz, const char* vsync_env)
 static inline int fg_gap(int64_t prev_us, int64_t now_us)
 {
     return prev_us > 0 && now_us - prev_us > FG_GAP_US;
+}
+
+/* Which split target gives a HUD-less picture: RGBA8 always, FP16 only with HDR output on (the scene target is promoted to
+ * FP16 then, rsxc_hdr.inc: the target at the split holds what the title's highlights add above 1). */
+static inline int fg_hl_source_ok(int is_rgba8, int is_fp16, int hdr_on)
+{
+    return is_rgba8 || (is_fp16 && hdr_on);
+}
+
+/* The HUD-less picture is drawn by the frame's own HDR blit from the split target alone. The frame is the display copy
+ * (the split target, clamped to 1 by its RGBA8 buffer) plus what the target holds above 1 (the blit's T); from the
+ * target alone that is the same number: min(x, 1) + max(x - 1, 0) = x (x >= 0). This is the frame's value for a pixel
+ * outside the HUD; reading the target as the frame and as T both would count its highlights twice. */
+static inline float fg_hl_frame_value(float display_copy, float t)
+{
+    return (display_copy > 1.0f ? 1.0f : display_copy) + (t > 1.0f ? t - 1.0f : 0.0f);
+}
+static inline float fg_hl_picture_value(float split_target)
+{
+    return split_target < 0.0f ? 0.0f : split_target;
 }
 
 /* DLSS frame generation is not switched off for a game frame that has no inputs (each off and on costs seconds

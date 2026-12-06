@@ -96,6 +96,7 @@ static void rf_vp_pass(RfJob* const j)
     const gpu_pass disp_pass = j->disp_pass;
     D3D12DrawRecord* const draws = j->draws;
     RF_CP(5);
+    if (j->present) up_presented();   /* (up_drew's clock: every presented batch, a 2D one too) */
     /* VP pass: real decompiled vertex program + atlas alpha-test PS. Feeds raw
      * float4 attrib0 from vp_vb and the vp_c[] constant bank. */
     if (s_d3d.vp_ready && j->n > 0) {
@@ -316,11 +317,16 @@ static void rf_vp_pass(RfJob* const j)
                 }
                 if (aa_t >= 0 && d >= aa_before) {
                     s_shp_go = taa && shp_plan(&taa_sc, ui_t);   /* RSX_SHARPEN: the engines leave sharpening to the pass only when it will draw */
-                    taa_ran = taa && ((aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
-                                      (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ||
-                                      fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m,
-                                                 ui_t == taa_sc.t));
-                    if (taa_ran || aa_run_rt(aa_t)) rebind = 1;
+                    int ran = 0;   /* the engine that ran (up_drew: 3 TAA, 4 FSR, 5 DLSS, or aa_mode's 1 or 2) */
+                    if (taa) {
+                        if (aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 4;
+                        else if (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 5;
+                        else if (fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m, ui_t == taa_sc.t)) ran = 3;
+                    }
+                    if (!ran && aa_run_rt(aa_t)) ran = aa_mode() == 2 ? 2 : 1;   /* (FXAA where TAA has no camera; SMAA may fall to it) */
+                    if (ran) rebind = 1;
+                    taa_ran = ran >= 3;   /* (TAA, FSR or DLSS: the sharpen pass follows them only) */
+                    up_drew(ran, ran >= 4 ? up_w : 0, ran >= 4 ? up_h : 0, aa_t);
                     /* RSX_SHARPEN (rsxc_sharp.inc): with no UI split the scene is final in T, where the engine
                      * left it; with one it is final in T' after the split (below), so the pass waits for it */
                     if (taa_ran && ui_t < 0 && s_up.pend == 0 && s_shp_go && shp_run(&taa_sc, taa_sc.t)) rebind = 1;
@@ -1426,7 +1432,7 @@ static void rf_tail(RfJob* const j)
       if (e && *e && strcmp(e, last) && j->present && s_hdr.active) {
           snprintf(last, sizeof last, "%s", e);
           s_cap_raw = 1;
-          cap_readback_write(s_rc_swap_image[s_rc_image], s_d3d.win_w, s_d3d.win_h, GPU_FORMAT_R16G16B16A16_FLOAT,
+          cap_readback_write(s_rc_swap_image[s_rc_image], s_d3d.win_w, s_d3d.win_h, hdr_swap_format(1, s_hdr.pq),
                              GPU_STATE_PRESENT, fi, e);
           s_cap_raw = 0;
       } }

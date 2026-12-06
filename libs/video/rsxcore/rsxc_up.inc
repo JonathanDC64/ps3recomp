@@ -139,6 +139,47 @@ static u32 up_lod_pct(const D3D12DrawRecord* dr)
     return v < 1u ? 1u : v > 127u ? 127u : v;
 }
 
+/* What the last presented scene was drawn with, for a menu's footer (rsxc_up_drawing): up_drew writes it when a
+ * batch's AA pass ran, up_presented counts presented batches (its clock). Written on the batch's thread, read on the
+ * menu's: one read may mix two batches' sizes, which a line redrawn next frame does not mind. */
+static volatile u32 s_upd_eng, s_upd_rw, s_upd_rh, s_upd_ow, s_upd_oh, s_upd_pct, s_upd_at, s_upd_n;
+#define UPD_STALE 120u   /* presents (about 2 s at 30 fps, every other one a copy) after which no scene is drawing */
+static void up_presented(void) { s_upd_n++; }
+/* eng: 0 none ran, 1 FXAA, 2 SMAA, 3 TAA, 4 FSR 3.1, 5 DLSS; ow x oh the upscaler's output (0: not upscaled by it);
+ * t the scene target. */
+static void up_drew(int eng, u32 ow, u32 oh, int t)
+{
+    if (!eng || t < 0) return;
+    const u32 rw = s_d3d.off_rt[t].hw, rh = s_d3d.off_rt[t].hh;
+    if (!ow || !oh) {   /* TAA or a filter: at the render size, then the split's plain scale when RSX_UPSCALE is on */
+        const int sc = up_on() && s_up_ui_h;
+        ow = sc ? s_up_ui_w : rw;
+        oh = sc ? s_up_ui_h : rh;
+    }
+    s_upd_eng = (u32)eng;
+    s_upd_rw = rw; s_upd_rh = rh; s_upd_ow = ow; s_upd_oh = oh;
+    s_upd_pct = eng >= 4 && up_on() ? (u32)up_pct() : oh ? (u32)((100u * rh + oh / 2u) / oh) : 100u;
+    s_upd_at = s_upd_n;
+}
+
+#if defined(RC_UPD_D3D12)
+/* For a menu (the port declares it under _WIN32; the D3D12 renderer's): what the last presented scene was anti-aliased
+ * or upscaled with, as up_drew's engine (0: no scene in the last UPD_STALE presents, or no AA), the render size rw x rh,
+ * the output size ow x oh (the same: native) and pct, the render size as a percent of the output's (the quality
+ * row's for FSR and DLSS). Any pointer may be NULL. */
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+    const u32 eng = s_upd_eng, at = s_upd_at, n = s_upd_n;
+    const int on = eng && n - at <= UPD_STALE;
+    if (rw) *rw = on ? s_upd_rw : 0u;
+    if (rh) *rh = on ? s_upd_rh : 0u;
+    if (ow) *ow = on ? s_upd_ow : 0u;
+    if (oh) *oh = on ? s_upd_oh : 0u;
+    if (pct) *pct = on ? s_upd_pct : 0u;
+    return on ? (int)eng : 0;
+}
+#endif
+
 /* An upscaler (FSR, DLSS) that has run this batch and not yet landed: its
  * picture is in s_ffx.tex[1], ow x oh, fp16 T's format (up_land). */
 static struct {

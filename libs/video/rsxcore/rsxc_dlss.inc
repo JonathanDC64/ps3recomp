@@ -43,6 +43,19 @@
  * finished them (a feature made or run in this frame goes in a later one, the
  * batch runs TAA meanwhile; a wait that times out keeps it).
  *
+ * The DLSS model (NVIDIA's "render preset") is asked for, the same on every
+ * quality mode, so it does not change with NVIDIA's runtime or the mode:
+ * RSX_DLSS_PRESET (live) unset or "auto": K, the transformer model, or E, the
+ * older CNN model, on a GPU with less than 7 GB of its own memory (K's cost
+ * and memory are for the bigger cards); "default" (or 0): none asked for,
+ * NVIDIA's own per mode; a letter E, F, J, K, L or M (or NVIDIA's number for
+ * it): that one. A change is taken once it has held for 30 DLSS frames
+ * (DLSS_PRESET_SETTLE), so stepping through the letters makes one feature,
+ * not one per step (each costs tens of ms and memory NGX keeps for a while);
+ * the picture of the first frames of a new feature has no history, so it is
+ * judged after about 30 frames. The feature's line in the log names the model.
+ * A bridge built before the model bits (no des_dlss_preset) is not asked.
+ *
  * RSX_DLSS_DIR=<folder> (the bridge's and the model's place); RSX_DLSS_DATA=
  * <folder> (NGX's log and cache; default the same folder); RSX_DLSS_JSIGN=-1
  * (tests: both jitter offsets flipped, 2: x only, 3: y only); RSX_DLSS_LOG=1
@@ -70,6 +83,12 @@ typedef void        (*DlssReleaseFn)(void);
 typedef void        (*DlssShutdownFn)(void*);
 typedef const char* (*DlssWhyFn)(void);
 typedef int         (*DlssWhyCodeFn)(void);
+typedef int         (*DlssPresetFn)(void);
+
+#define DLSS_PRESET_SETTLE 30u          /* DLSS frames a new RSX_DLSS_PRESET must hold before the feature is remade */
+#define DLSS_PRESET_K      11u          /* (NVIDIA's numbers for its letters, des_dlss_bridge.h) */
+#define DLSS_PRESET_E      5u
+#define DLSS_CNN_BELOW     (7ull << 30) /* a GPU with less of its own memory than this gets E for "auto" */
 
 static struct {
     int           load;                /* 0 not tried, 1 ready (bridge loaded, NGX started), -1 no files (looked for
@@ -87,7 +106,10 @@ static struct {
     DlssShutdownFn shutdown;
     DlssWhyFn     why;
     DlssWhyCodeFn why_code;            /* none in a bridge built before it */
-    int           feat;                /* a feature is there, made for fw x fh -> fow x foh (fpct: the quality) and ffl */
+    DlssPresetFn  preset;              /* optional: the bridge takes the model bits (DES_DLSS_PRESET) */
+    u32           pre, pre_want, pre_held;   /* the model in use (asked for), the one the knob says, its frames held */
+    int           pre_set;             /* pre is set (the first one is taken at once) */
+    int           feat;               /* a feature is there, made for fw x fh -> fow x foh (fpct: the quality) and ffl */
     u32           fw, fh, fow, foh, fpct, ffl;
     int           used;                /* the feature was made or run on a command list ... */
     gpu_fence     ufence;              /* ... and this was the last frame submitted then (that list is still open
@@ -175,6 +197,7 @@ static int dlss_load(void* dev)
             s_dl.release = (DlssReleaseFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_release");
             s_dl.shutdown = (DlssShutdownFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_shutdown");
             s_dl.why     = (DlssWhyFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_why");
+            s_dl.preset  = (DlssPresetFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_preset");   /* (optional) */
         }
         if (!s_dl.mod || !s_dl.api || !s_dl.init || !s_dl.create || !s_dl.eval || !s_dl.release || !s_dl.shutdown || !s_dl.why) {
             if (s_dl.mod) { FreeLibrary(s_dl.mod); s_dl.mod = NULL; }
@@ -205,6 +228,68 @@ static int dlss_load(void* dev)
     s_dl.load = 1;
     printf("[DLAA] using NVIDIA DLSS (DLAA) through the bridge in %s\n", u);
     return 1;
+}
+
+/* NVIDIA's letter for a model number ("default" for 0). */
+static const char* dlss_preset_name(u32 p)
+{
+    static const char* const n[16] = { "default", "A", "B", "C", "D", "E (CNN)", "F (CNN)", "G", "H", "I",
+                                       "J (transformer)", "K (transformer)", "L (transformer)", "M (transformer)", "N", "O" };
+    return p < 16 ? n[p] : "?";
+}
+
+/* RSX_DLSS_PRESET's model: K, or E on a GPU with under 7 GB of its own memory, for "auto" (unset); 0 for "default". */
+static u32 dlss_preset_knob(void)
+{
+    static unsigned gen;
+    static int known;
+    static u32 v;
+    if (known && gen == ps3_env_gen) return v;
+    known = 1;
+    gen = ps3_env_gen;
+    const char* e = getenv("RSX_DLSS_PRESET");
+    v = ~0u;   /* auto */
+    if (e && *e) {
+        const char c = (char)(e[0] & ~0x20);
+        if (e[0] >= '0' && e[0] <= '9') v = (u32)atoi(e) & 0xFFu;
+        else if (!_stricmp(e, "default")) v = 0;
+        else if (!e[1] && (c == 'E' || c == 'F' || c == 'J' || c == 'K' || c == 'L' || c == 'M')) v = (u32)(c - 'A' + 1);
+    }
+    if (v == ~0u) {
+        static u64 vram = ~0ull;
+        if (vram == ~0ull) {
+            gpu_adapter_info ai;
+            memset(&ai, 0, sizeof ai);
+            if (s_rc_dev) gpu_adapter(s_rc_dev, &ai);
+            vram = ai.vram;
+        }
+        v = vram && vram < DLSS_CNN_BELOW ? DLSS_PRESET_E : DLSS_PRESET_K;
+    }
+    return v;
+}
+
+/* The model to ask for now: the knob's once it has held DLSS_PRESET_SETTLE DLSS frames (at once the first time). */
+static u32 dlss_preset_now(void)
+{
+    const u32 want = dlss_preset_knob();
+    if (!s_dl.pre_set) {
+        s_dl.pre_set = 1;
+        s_dl.pre = s_dl.pre_want = want;
+        s_dl.pre_held = 0;
+    } else if (want != s_dl.pre) {
+        if (want != s_dl.pre_want) { s_dl.pre_want = want; s_dl.pre_held = 0; }
+        if (++s_dl.pre_held >= DLSS_PRESET_SETTLE) { s_dl.pre = want; s_dl.pre_held = 0; }
+    } else {
+        s_dl.pre_want = want;
+        s_dl.pre_held = 0;
+    }
+    return s_dl.pre;
+}
+
+/* The model bits of the feature's flags (none when the bridge cannot ask for one): dlss_run's and dlss_prewarm's. */
+static u32 dlss_preset_bits(void)
+{
+    return s_dl.preset ? DES_DLSS_PRESET(dlss_preset_now()) : 0u;
 }
 
 /* The feature for the render size w x h, the output size ow x oh (the same
@@ -244,6 +329,14 @@ static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 f
             printf("[DLAA] the DLSS feature could not be made at %ux%u -> %ux%u: %s: TAA instead\n", w, h, ow, oh, s_dl.why());
         s_up_why_dlss = UP_WHY_START;
         return 0;
+    }
+    {
+        static u32 said;
+        if (said++ < 20) {
+            const u32 p = (fl & DES_DLSS_PRESET_MASK) >> DES_DLSS_PRESET_SHIFT;
+            printf("[DLAA] DLSS feature %ux%u -> %ux%u (%u%%), model %s asked for%s%c", w, h, ow, oh, pct, dlss_preset_name(p),
+                   s_dl.preset ? "" : " (this bridge cannot ask for one: NVIDIA's default)", 10);
+        }
     }
     s_dl.feat = 1;
     s_dl.fw = w; s_dl.fh = h; s_dl.fow = ow; s_dl.foh = oh; s_dl.fpct = pct; s_dl.ffl = fl;
@@ -306,7 +399,7 @@ static int dlss_prewarm(void)
     const int was = s_dl.load;
     if (!dlss_load(dev)) return 0;
     QueryPerformanceCounter(&t1);
-    const int ok = dlss_feature(cmdl, w, h, ow, oh, pct, fl);
+    const int ok = dlss_feature(cmdl, w, h, ow, oh, pct, fl | dlss_preset_bits());   /* (after the load: the bridge says if it takes a model) */
     QueryPerformanceCounter(&t2);
     static u32 lines;
     if (lines < 10 && fq.QuadPart > 0) {
@@ -370,7 +463,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
     if (!dev || !cmdl || !dlss_load(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh)) return 0;
-    const u32 fl = dlss_flags(fp16);
+    const u32 fl = dlss_flags(fp16) | dlss_preset_bits();   /* (RSX_DLSS_PRESET: a change remakes the feature) */
     if (!dlss_feature(cmdl, w, h, uw, uh, up ? (u32)up_pct() : 100u, fl)) return 0;
     if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
     void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
@@ -512,7 +605,7 @@ static void dlss_shutdown(void)
         s_dl.release();
         s_dl.shutdown(gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0));
     }
-    s_dl.feat = s_dl.used = s_dl.xfail = s_dl.dfail = s_dl.lvalid = s_dl.t_valid = 0;
+    s_dl.feat = s_dl.used = s_dl.xfail = s_dl.dfail = s_dl.lvalid = s_dl.t_valid = s_dl.pre_set = 0;
     s_dl.wtried = 0;
     if (s_dl.load == 1) s_dl.load = 0;
 }

@@ -5,6 +5,7 @@
  *   cmake --build build --target test_rsx_fg_auto && ctest --test-dir build -R rsx_fg_auto
  */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -230,6 +231,20 @@ int main(void)
         assert(strlen(tiny) == 7);
         assert(!fg_counter_text(NULL, 0, FG_MAKER_DLSS, FG_WHY_MENU, 0, 0, 0));
     }
+
+    /* The HUD-less picture (HDR): the split target is RGBA8, or FP16 with HDR output on, never FP16 without it */
+    assert(fg_hl_source_ok(1, 0, 0) && fg_hl_source_ok(1, 0, 1));
+    assert(fg_hl_source_ok(0, 1, 1) && !fg_hl_source_ok(0, 1, 0));
+    assert(!fg_hl_source_ok(0, 0, 1) && !fg_hl_source_ok(0, 0, 0));
+    /* its value outside the HUD is the frame's: the display copy (the target clamped to 1) plus what the target holds
+     * above 1 (the blit's T) is the target itself */
+    for (int i = 0; i <= 80; i++) {
+        const float x = (float)i * 0.05f;   /* 0 .. 4, past the title's 1.0 white */
+        assert(fabsf(fg_hl_frame_value(x, x) - fg_hl_picture_value(x)) < 1e-6f);
+    }
+    assert(fg_hl_picture_value(-0.5f) == 0.0f);
+    /* the target read as the frame and as T both would count its highlights twice */
+    assert(fg_hl_frame_value(3.0f, 3.0f) + 2.0f > fg_hl_picture_value(3.0f));
 
     printf("test_rsx_fg_auto: ok\n");
     return 0;
