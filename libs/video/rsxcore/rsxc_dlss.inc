@@ -344,6 +344,9 @@ static void dlss_bg_start(void)
  * did; until then (0) the batch runs TAA. */
 static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 fl)
 {
+    static int ae = 1;
+    PS3_KNOB(ae, ps3_env_int("RSX_DLSS_AUTOEXP", 1));
+    if (!ae) fl &= ~DES_DLSS_AUTO_EXPOSURE;   /* (a diagnostic: DLSS with no exposure of its own) */
     if (s_dl.feat) {
         if (s_dl.fw == w && s_dl.fh == h && s_dl.fow == ow && s_dl.foh == oh && s_dl.fpct == pct && s_dl.ffl == fl) return 1;
         const gpu_fence last = rc_last_frame_fence();

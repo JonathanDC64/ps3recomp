@@ -111,7 +111,21 @@ int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch);
  * single-target fragment text that writes the motion between them to
  * target 1. 0 leaves the text as it was. */
 int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4);
-int rsxc_fp_inject_mv(char* hlsl, size_t cap);
+int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended);
+/* RSX_MV's camera cut test (rsxc_mv.inc's mv_cm_pick; the unit test is libs/video/tests/test_mv_cut.c): the limits
+ * at 60 fps are 25 degrees and 2 m a batch. rsxc_mv_cut (rsxc_shader.c) says what a rate of 2 (a base of 30 fps) does
+ * to them. 1 for a cut; *widened is set if the plain limits would have cut where it did not. */
+#define RSXC_MV_CUT_COS  0.9063f
+#define RSXC_MV_CUT_STEP 2.0f
+int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened);
+/* RSX_MV_REACH (rsxc_mv.inc's mv_reach; tested in test_mv_cut.c): how far (m) from where a draw stood in the last
+ * scene its match may be: RSXC_MV_JUMP at 60 fps or more, scaled by the time between the two scenes up to twice
+ * that at 30 fps or less (dt in seconds; 0 or less: no time known, the 60 fps reach). The knob is on by default.
+ * A gap under RSXC_MV_REACH_SLACK 60ths (up to 18.3 ms) counts as a 60 fps one: a frame's timer noise at 60 fps
+ * leaves the reach alone. */
+#define RSXC_MV_JUMP 5.0f
+#define RSXC_MV_REACH_SLACK 1.1
+float rsxc_mv_reach(double dt);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);
