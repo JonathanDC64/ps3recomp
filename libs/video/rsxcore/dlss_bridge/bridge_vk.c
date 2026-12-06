@@ -383,13 +383,14 @@ EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
     if (!g_fg || !g_fg_params) { why_only("no frame generation feature"); return 0; }
     if (e->size < sizeof(DesDlssgVkEval)) { why_only("DesDlssgVkEval is the wrong size"); return 0; }
     NVSDK_NGX_Resource_VK bb = res(&e->backbuffer, false), depth = res(&e->depth, false), mv = res(&e->motion, false),
-                          out = res(&e->out, true);
+                          out = res(&e->out, true), hl = res(&e->hudless, false);
+    const int has_hl = e->hudless.image != 0;
     NVSDK_NGX_Parameter* p = g_fg_params;
     /* the resources (the helper's required and optional ones; ours are the first four) */
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_Backbuffer, &bb);
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_MVecs, &mv);
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_Depth, &depth);
-    NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_HUDLess, 0);
+    NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_HUDLess, has_hl ? &hl : 0);
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_UI, 0);
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_UIAlpha, 0);
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_BidirectionalDistortionField, 0);
@@ -451,7 +452,8 @@ EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
            NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth, NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight, 0, 0,
            e->depth.w, e->depth.h);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY,
-           NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight, 0, 0, 0, 0);
+           NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight, 0, 0,
+           has_hl ? e->hudless.w : 0, has_hl ? e->hudless.h : 0);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX, NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY,
            NVSDK_NGX_DLSSG_Parameter_UISubrectWidth, NVSDK_NGX_DLSSG_Parameter_UISubrectHeight, 0, 0, 0, 0);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY,

@@ -82,6 +82,8 @@ typedef struct DesDlssgVkEval {
     float      view_to_clip[16], clip_to_view[16], clip_to_prev_clip[16], prev_clip_to_clip[16];  /* row major */
     float      near_z, far_z, fov_y, aspect;
     int        depth_inverted, hdr, reset;
+    DesVkImage hudless;                /* the same picture before the HUD was drawn, output size; read. image 0:
+                                        * none (the frame is made from the whole picture, HUD included) */
 } DesDlssgVkEval;
 
 /* The calls' version (DES_DLSS_VK_API). */
