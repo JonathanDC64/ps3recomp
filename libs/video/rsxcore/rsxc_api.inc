@@ -635,7 +635,7 @@ static void rc_post_message(unsigned msg, unsigned long long wp, long long lp)
 static unsigned rc_back_buffer_count(void)  { return s_d3d.initialized ? s_rc_swap_n : 0; }   /* (step VC1) */
 static unsigned rc_back_buffer_format(void)
 {
-    return (unsigned)(s_hdr.active ? GPU_FORMAT_R16G16B16A16_FLOAT : GPU_FORMAT_R8G8B8A8_UNORM);
+    return (unsigned)hdr_swap_format(s_hdr.active, s_hdr.pq);   /* (RGBA8, FP16 scRGB or HDR10) */
 }
 static int rc_hdr(float* ui_scale, int* srgb)
 {

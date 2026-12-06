@@ -37,6 +37,14 @@ extern "C" {
 #define DES_DLSS_DEPTH_INVERTED 4u   /* near is 1.0 (the game's is not) */
 #define DES_DLSS_MV_JITTERED    8u   /* the motion vectors carry the jitter (ours do not) */
 
+/* des_dlss_create's flags, bits 8-15: the DLSS model (NVIDIA's render preset) asked for on every quality mode, as
+ * NVIDIA numbers its letters: 5 E and 6 F (the older CNN models), 10 J, 11 K (transformer), 12 L, 13 M; 0 asks for
+ * none (NVIDIA's default for the mode). A bridge built before these bits ignores them, so NVIDIA's default runs;
+ * des_dlss_preset (an optional export) tells the renderer that this one takes them. Not a version change. */
+#define DES_DLSS_PRESET_SHIFT   8u
+#define DES_DLSS_PRESET_MASK    0xFF00u
+#define DES_DLSS_PRESET(n)      (((unsigned)(n) & 0xFFu) << DES_DLSS_PRESET_SHIFT)
+
 /* des_dlss_eval's arguments. size is sizeof(DesDlssEval) as the caller knows it. */
 typedef struct DesDlssEval {
     unsigned size;
@@ -82,6 +90,10 @@ void des_dlss_shutdown(void* d3d12_device);
 
 /* The last failure, short, for the log. */
 const char* des_dlss_why(void);
+
+/* The model the last des_dlss_create asked NGX for (DES_DLSS_PRESET's number; 0: none, NVIDIA's default). An
+ * optional export: a bridge without it never asks for one. */
+int des_dlss_preset(void);
 
 #ifdef __cplusplus
 }
