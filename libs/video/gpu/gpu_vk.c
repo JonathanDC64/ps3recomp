@@ -217,7 +217,7 @@ static int volk_ready(void)
     return done;
 }
 
-static int instance_make(gpu_vk_device* dd, int validation)
+static int instance_make(gpu_vk_device* dd, int validation, uint32_t flags)
 {
     if (!volk_ready()) {
         printf("[VK] no Vulkan library\n");
@@ -253,6 +253,9 @@ static int instance_make(gpu_vk_device* dd, int validation)
     const int portability = ext_has(ep, n, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     if (portability) list_add(&ext, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 #endif
+    /* NVIDIA's DLSS asks for this one (core since Vulkan 1.1, but NGX looks up the KHR names of its calls). */
+    if ((flags & GPU_DEVICE_NGX) && ext_has(ep, n, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+        list_add(&ext, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     if (dd->has_surface && ext_has(ep, n, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
         list_add(&ext, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
         dd->has_colorspace = 1;
@@ -521,6 +524,15 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int e_der = e_derk || ext_has(ep, n, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     ader.sType = e_derk ? VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
                         : VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV;
+    /* What NVIDIA's DLSS asks for on Vulkan (NGX's device extension list, measured on its 310.x runtime), on an
+     * NVIDIA device that lists them all; the renderer's own drawing uses none of them. */
+    static const char* const ngx_ext[] = {
+        "VK_NVX_binary_import", "VK_NVX_image_view_handle", VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
+    };
+    int e_ngx = (desc->flags & GPU_DEVICE_NGX) && dd->props.vendorID == 0x10DEu;
+    for (uint32_t i = 0; e_ngx && i < sizeof ngx_ext / sizeof ngx_ext[0]; i++)
+        e_ngx = ext_has(ep, n, ngx_ext[i]);
 #ifdef _WIN32
     const int e_fse = e_swap && dd->has_surface_caps2 && ext_has(ep, n, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
@@ -613,6 +625,8 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     f12.scalarBlockLayout = a12.scalarBlockLayout;
     f12.uniformBufferStandardLayout = a12.uniformBufferStandardLayout;
     f12.shaderFloat16 = a12.shaderFloat16;
+    if (e_ngx && !a12.bufferDeviceAddress) e_ngx = 0;
+    f12.bufferDeviceAddress = e_ngx ? VK_TRUE : VK_FALSE;   /* (NGX's, with VK_KHR_buffer_device_address) */
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     f13.maintenance4 = a13.maintenance4;
@@ -669,6 +683,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     if (use_host) list_add(&ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (use_cp) list_add(&ext, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (use_hdr) list_add(&ext, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    for (uint32_t i = 0; e_ngx && i < sizeof ngx_ext / sizeof ngx_ext[0]; i++) list_add(&ext, ngx_ext[i]);
 #ifdef _WIN32
     if (e_fse) list_add(&ext, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
@@ -701,6 +716,11 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     volkLoadDeviceTable(&dd->vk, dd->device);
     dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 0, &dd->queue);
 
+    dd->has_ngx = e_ngx ? 1u : 0u;
+    memcpy(dd->dev_ext, ext.name, ext.n * sizeof ext.name[0]);
+    dd->n_dev_ext = ext.n;
+    if ((desc->flags & GPU_DEVICE_NGX) && dd->props.vendorID == 0x10DEu && !e_ngx)
+        printf("[VK] the device lacks what NVIDIA's DLSS needs on Vulkan (its extensions or bufferDeviceAddress)\n");
     dd->has_gs = ff->geometryShader;
     dd->has_depth_clamp = ff->depthClamp;
     dd->has_aniso = ff->samplerAnisotropy;
@@ -925,7 +945,7 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
 {
     uint32_t mask = desc->cap_mask | env_u32("RSX_VK_MASK", 0);
     if (!tables_init(dd)) return 0;
-    if (!instance_make(dd, env_u32("RSX_VK_VALIDATION", 0) == 1)) return 0;
+    if (!instance_make(dd, env_u32("RSX_VK_VALIDATION", 0) == 1, desc->flags)) return 0;
     if (!phys_pick(dd, desc)) return 0;
     vkGetPhysicalDeviceProperties(dd->phys, &dd->props);
     vkGetPhysicalDeviceMemoryProperties(dd->phys, &dd->mem);
@@ -2189,6 +2209,30 @@ static void* vkb_native(gpu_device* d, uint32_t kind, uint64_t handle)
         if (handle && handle <= dd->npso) p = dd->pso[handle - 1u].p;
         gpu_vk_unlock(&dd->pso_lock);
         return (void*)(uintptr_t)p;
+    }
+    case GPU_NATIVE_VIEW: {   /* (a table's kind of view, at the first mip and layer: a color image's is plain) */
+        VkImageView iv = VK_NULL_HANDLE;
+        gpu_view_desc vd;
+        memset(&vd, 0, sizeof vd);
+        vd.texture.id = id;
+        vd.kind = GPU_VIEW_SRV;
+        vd.dim = GPU_DIM_2D;
+        vd.mips = 1;
+        gpu_vk_lock(&dd->lock);
+        if (gpu_vk_slot_valid(&dd->tex_slots, id)) {
+            const uint32_t v = gpu_vk_view_find(dd, &vd, GPU_VIEW_SRV);
+            if (v) iv = dd->view[v - 1].iv;
+        }
+        gpu_vk_unlock(&dd->lock);
+        return (void*)(uintptr_t)iv;
+    }
+    case GPU_NATIVE_FORMAT:
+        return gpu_vk_slot_valid(&dd->tex_slots, id) ? (void*)(uintptr_t)dd->tex[i].vkfmt : NULL;
+    case GPU_NATIVE_EXTENSION: {
+        const char* const name = (const char*)(uintptr_t)handle;
+        for (uint32_t k = 0; name && k < dd->n_dev_ext; k++)
+            if (!strcmp(dd->dev_ext[k], name)) return (void*)dd->dev_ext[k];
+        return NULL;
     }
     default:                  return NULL;
     }

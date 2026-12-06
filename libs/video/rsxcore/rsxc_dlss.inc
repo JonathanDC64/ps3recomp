@@ -13,15 +13,21 @@
  * search, DLSS dilates them itself; previous UV minus current UV, so the scale
  * to pixels is T's size) and the same reset rule. Three differences:
  *  - DLSS reads its inputs in NON_PIXEL_SHADER_RESOURCE (a compute read) and
- *    writes out in UNORDERED_ACCESS: the barriers are ours, around the call;
- *  - its depth is T's depth buffer as it is (R24G8 or R32G8X24, typeless, as
+ *    writes out in UNORDERED_ACCESS: the barriers are ours, around the call
+ *    (Vulkan: every image in GENERAL, as NGX's Vulkan side takes them);
+ *  - its depth on D3D12 is T's depth buffer as it is (R24G8 or R32G8X24, typeless, as
  *    ffx_run gives it to FSR): NGX takes it (measured), so no copy pass is needed;
- *  - NVIDIA's code is not here: the DLL "des_dlss_bridge" (dlss_bridge/, ours)
- *    holds all of it, and this file knows only dlss_bridge/des_dlss_bridge.h.
- *    The DLL is loaded when RSX_AA=5 first runs, from RSX_DLSS_DIR if that is
- *    set, else the folder "dlss" beside the running executable, and
- *    nvngx_dlss.dll (the model) sits beside it. A bridge of another version, no
- *    files, a GPU or driver without DLSS (it needs an RTX card), Vulkan, Linux,
+ *    on Vulkan it is FSR's R32F copy of it (s_ffx.tex[2], ffx_run's pass 2b);
+ *  - NVIDIA's code is not here: the library "des_dlss_bridge" (dlss_bridge/, ours)
+ *    holds all of it, and this file knows only its headers (des_dlss_bridge.h, and
+ *    des_dlss_vk.h for the Vulkan renderer: DLSS_VK). Windows: des_dlss_bridge.dll,
+ *    with both halves; Linux: des_dlss_bridge.so, the Vulkan half (both built by
+ *    setup on the player's PC). It is loaded when RSX_AA=5 first runs, from RSX_DLSS_DIR if that is
+ *    set, else the folder "dlss" beside the running executable, and the model
+ *    (nvngx_dlss.dll, libnvidia-ngx-dlss.so.<version>) sits beside it. On Vulkan the
+ *    device is made with the extensions NGX needs (rc_be_create: GPU_DEVICE_NGX), and the
+ *    load checks NGX's own list against them. A bridge of another version, no
+ *    files, a GPU or driver without DLSS (it needs an RTX card), a Mac,
  *    or a failing create or call: RSX_AA=5 runs TAA instead (mode 3), one line
  *    saying why, once per reason. Files that were not there are looked for
  *    again after the next setenv (ps3_env_gen), as FSR's are; a bridge that loaded
@@ -69,22 +75,53 @@
  * On rf_vp_pass's thread.
  */
 
-#if defined(_WIN32) && defined(RC_FFX_ON)   /* (its passes and targets are FSR's: rsxc_ffx.inc) */
+/* Where it runs: the D3D12 renderer (Windows), and the Vulkan renderer on Windows and on Linux (DLSS_VK: the bridge's
+ * Vulkan half, des_dlss_vk.h). Not on a Mac: no NVIDIA card there. */
+#if defined(RC_FFX_DX12) || (defined(RC_FFX_VK) && (defined(_WIN32) || defined(__linux__)))
+#define DLSS_ON 1
+#endif
 
-#include "dlss_bridge/des_dlss_bridge.h"
+#if defined(DLSS_ON)   /* (its passes and targets are FSR's: rsxc_ffx.inc) */
 
-#define DLSS_DLL_BRIDGE L"des_dlss_bridge.dll"
+#include "dlss_bridge/des_dlss_bridge.h"   /* (the flags, the model bits and the reasons: the Vulkan half's are the same) */
+#if defined(RC_FFX_VK)
+#define DLSS_VK 1
+#include "dlss_bridge/des_dlss_vk.h"
+#define DLSS_SYM(n) "des_dlss_vk_" n
+#else
+#define DLSS_SYM(n) "des_dlss_" n
+#endif
+
+#if defined(_WIN32)
+#define DLSS_DLL_BRIDGE L"des_dlss_bridge.dll"   /* (one DLL: the D3D12 half and the Vulkan half) */
+#define DLSS_BRIDGE_U8  "des_dlss_bridge.dll"
+#define DLSS_IEQ        _stricmp
+#else
+#include <strings.h>
+#define DLSS_DLL_BRIDGE "des_dlss_bridge.so"
+#define DLSS_BRIDGE_U8  DLSS_DLL_BRIDGE
+#define DLSS_IEQ        strcasecmp
+#endif
 #define DLSS_ST_RUNS    600u
 
 typedef int         (*DlssApiFn)(void);
-typedef int         (*DlssInitFn)(void*, const wchar_t*, const wchar_t*);
 typedef int         (*DlssCreateFn)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
-typedef int         (*DlssEvalFn)(const DesDlssEval*);
 typedef void        (*DlssReleaseFn)(void);
 typedef void        (*DlssShutdownFn)(void*);
 typedef const char* (*DlssWhyFn)(void);
-typedef int         (*DlssWhyCodeFn)(void);
 typedef int         (*DlssPresetFn)(void);
+#if defined(DLSS_VK)
+typedef unsigned    (*DlssInitFn)(void*, void*, void*, void*, void*, const wchar_t*, const wchar_t*);
+typedef int         (*DlssEvalFn)(const DesDlssVkEval*);
+typedef int         (*DlssWhyCodeFn)(unsigned);
+typedef int         (*DlssExtFn)(void*, void*, unsigned, const char**, int);
+#define DLSS_API_NOW DES_DLSS_VK_API
+#else
+typedef int         (*DlssInitFn)(void*, const wchar_t*, const wchar_t*);
+typedef int         (*DlssEvalFn)(const DesDlssEval*);
+typedef int         (*DlssWhyCodeFn)(void);
+#define DLSS_API_NOW DES_DLSS_API
+#endif
 
 #define DLSS_PRESET_SETTLE 30u          /* DLSS frames a new RSX_DLSS_PRESET must hold before the feature is remade */
 #define DLSS_PRESET_K      11u          /* (NVIDIA's numbers for its letters, des_dlss_bridge.h) */
@@ -95,10 +132,15 @@ static struct {
     int           load;                /* 0 not tried, 1 ready (bridge loaded, NGX started), -1 no files (looked for
                                         * again after a setenv), -2 the bridge or NGX said no (not again) */
     unsigned      lgen;                /* ps3_env_gen when it was -1 */
-    wchar_t       miss[FFX_PATH_MAX];  /* the bridge the load found missing (up_appeared: looked at again) */
+    ffx_ch        miss[FFX_PATH_MAX];  /* the bridge the load found missing (up_appeared: looked at again) */
     unsigned      mtick;
-    HMODULE       mod;
-    wchar_t       dir[FFX_PATH_MAX], data[FFX_PATH_MAX];   /* NGX keeps pointers to them */
+    ffx_lib       mod;
+    ffx_ch        dir[FFX_PATH_MAX];   /* the bridge's folder, as the system takes paths */
+    wchar_t       wdir[FFX_PATH_MAX], wdata[FFX_PATH_MAX];   /* the folders as NGX takes them (it keeps pointers to them) */
+    int           up;                  /* NGX was started (the Vulkan half can start for frame generation alone) */
+#if defined(DLSS_VK)
+    DlssExtFn     dext;
+#endif
     DlssApiFn     api;
     DlssInitFn    init;
     DlssCreateFn  create;
@@ -139,31 +181,41 @@ static int dlss_why_of(int code, const char* text)
     return UP_WHY_START;
 }
 
-/* The folder the bridge and the model are in, in s_dl.dir (and the data folder). */
+/* A UTF-8 path as NGX takes it: wide characters (UTF-16 on Windows, UTF-32 elsewhere); "" when it does not fit. */
+static void dlss_wide(const char* s, wchar_t* w, size_t cap)
+{
+    w[0] = 0;
+#if defined(_WIN32)
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, (int)cap) <= 0) w[0] = 0;
+#else
+    size_t o = 0;
+    const unsigned char* p = (const unsigned char*)s;
+    while (*p) {
+        unsigned long c = *p++;
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (more) c &= 0x3Ful >> more;
+        while (more-- > 0 && (*p & 0xC0) == 0x80) c = (c << 6) | (*p++ & 0x3Fu);
+        if (o + 1 >= cap) { w[0] = 0; return; }
+        w[o++] = (wchar_t)c;
+    }
+    w[o] = 0;
+#endif
+}
+
+/* The folder the bridge and the model are in, in s_dl.dir (and s_dl.wdir), and the data folder (s_dl.wdata). */
 static void dlss_dirs(void)
 {
-    s_dl.dir[0] = 0;
-    const char* e = getenv("RSX_DLSS_DIR");
-    if (e && *e) {
-        if (MultiByteToWideChar(CP_UTF8, 0, e, -1, s_dl.dir, FFX_PATH_MAX) <= 0) s_dl.dir[0] = 0;
-    } else {
-        wchar_t exe[FFX_PATH_MAX];
-        const DWORD n = GetModuleFileNameW(NULL, exe, FFX_PATH_MAX);
-        wchar_t* sl = n > 0 && n < FFX_PATH_MAX ? wcsrchr(exe, L'\\') : NULL;
-        if (sl) {
-            *sl = 0;
-            _snwprintf(s_dl.dir, FFX_PATH_MAX, L"%ls\\dlss", exe);
-            s_dl.dir[FFX_PATH_MAX - 1] = 0;
-        }
-    }
-    for (size_t n = wcslen(s_dl.dir); n > 1 && (s_dl.dir[n - 1] == L'\\' || s_dl.dir[n - 1] == L'/'); n--) s_dl.dir[n - 1] = 0;
-    s_dl.data[0] = 0;
-    e = getenv("RSX_DLSS_DATA");
-    if (e && *e && MultiByteToWideChar(CP_UTF8, 0, e, -1, s_dl.data, FFX_PATH_MAX) <= 0) s_dl.data[0] = 0;
-    if (!s_dl.data[0]) {
-        _snwprintf(s_dl.data, FFX_PATH_MAX, L"%ls", s_dl.dir);
-        s_dl.data[FFX_PATH_MAX - 1] = 0;
-    }
+    ffx_dir_of(s_dl.dir, "RSX_DLSS_DIR", FFX_T("dlss"));
+#if defined(_WIN32)
+    _snwprintf(s_dl.wdir, FFX_PATH_MAX, L"%ls", s_dl.dir);
+    s_dl.wdir[FFX_PATH_MAX - 1] = 0;
+#else
+    dlss_wide(s_dl.dir, s_dl.wdir, FFX_PATH_MAX);
+#endif
+    s_dl.wdata[0] = 0;
+    const char* e = getenv("RSX_DLSS_DATA");
+    if (e && *e) dlss_wide(e, s_dl.wdata, FFX_PATH_MAX);
+    if (!s_dl.wdata[0]) memcpy(s_dl.wdata, s_dl.wdir, sizeof s_dl.wdata);
 }
 
 /* The bridge, once, and NGX on the device (the body of dlss_load, and the work of dlss_bg_main's thread: it reads
@@ -172,55 +224,110 @@ static void dlss_dirs(void)
 static int dlss_load_work(void* dev)
 {
     char u[FFX_PATH_MAX * 3];
-    ffx_utf8(s_dl.dir, u, sizeof u);
+    ffx_path_u8(s_dl.dir, u, sizeof u);
     if (!s_dl.mod) {
+        ffx_ch path[FFX_PATH_MAX];
+        path[0] = 0;
         if (s_dl.dir[0]) {
-            wchar_t path[FFX_PATH_MAX];
-            _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", s_dl.dir, DLSS_DLL_BRIDGE);
+            ffx_sprint(path, FFX_PATH_MAX, FFX_JOIN, s_dl.dir, DLSS_DLL_BRIDGE);
             path[FFX_PATH_MAX - 1] = 0;
-            s_dl.mod = LoadLibraryW(path);
-            if (!s_dl.mod && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_MOD_NOT_FOUND) {
+            s_dl.mod = ffx_lib_open(path);
+#if defined(_WIN32)
+            if (!s_dl.mod && ffx_there(path) && GetLastError() == ERROR_MOD_NOT_FOUND) {
                 printf("[DLAA] the DLSS bridge in %s cannot load: it needs the Microsoft Visual C++ 2015-2022 "
                        "runtime (x64): TAA instead\n", u);
                 s_up_why_dlss = UP_WHY_RUNTIME;
                 return -1;
             }
+#else
+            if (!s_dl.mod && ffx_there(path)) {   /* (a library it needs is not on this system: the loader says which) */
+                const char* why = dlerror();
+                printf("[DLAA] the DLSS bridge in %s does not load: %s: TAA instead\n", u, why ? why : "?");
+                s_up_why_dlss = UP_WHY_FILES;
+                return -2;
+            }
+#endif
         }
         if (s_dl.mod) {
-            s_dl.api     = (DlssApiFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_api");
-            s_dl.init    = (DlssInitFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_init");
-            s_dl.create  = (DlssCreateFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_create");
-            s_dl.eval    = (DlssEvalFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_eval");
-            s_dl.release = (DlssReleaseFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_release");
-            s_dl.shutdown = (DlssShutdownFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_shutdown");
-            s_dl.why     = (DlssWhyFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_why");
-            s_dl.preset  = (DlssPresetFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_preset");   /* (optional) */
+            s_dl.api     = (DlssApiFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("api"));
+            s_dl.init    = (DlssInitFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("init"));
+            s_dl.create  = (DlssCreateFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("create"));
+            s_dl.eval    = (DlssEvalFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("eval"));
+            s_dl.release = (DlssReleaseFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("release"));
+            s_dl.shutdown = (DlssShutdownFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("shutdown"));
+            s_dl.why     = (DlssWhyFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("why"));
+            s_dl.preset  = (DlssPresetFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("preset"));   /* (optional on D3D12) */
+#if defined(DLSS_VK)
+            s_dl.dext    = (DlssExtFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("device_extensions"));
+            s_dl.why_code = (DlssWhyCodeFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("why_code"));
+#endif
         }
-        if (!s_dl.mod || !s_dl.api || !s_dl.init || !s_dl.create || !s_dl.eval || !s_dl.release || !s_dl.shutdown || !s_dl.why) {
-            if (s_dl.mod) { FreeLibrary(s_dl.mod); s_dl.mod = NULL; }
-            printf("[DLAA] no DLSS bridge (%ls) in %s: TAA instead\n", DLSS_DLL_BRIDGE, u);
+        if (!s_dl.mod || !s_dl.api || !s_dl.init || !s_dl.create || !s_dl.eval || !s_dl.release || !s_dl.shutdown || !s_dl.why
+#if defined(DLSS_VK)
+            || !s_dl.dext || !s_dl.why_code   /* (a bridge built before its Vulkan half has none of them) */
+#endif
+        ) {
+            const int had = s_dl.mod != NULL;
+            if (s_dl.mod) { ffx_lib_close(s_dl.mod); s_dl.mod = NULL; }
+            printf("[DLAA] no DLSS bridge (%s) in %s%s: TAA instead\n", DLSS_BRIDGE_U8, u,
+                   had ? " (this one was built before DLSS on Vulkan)" : "");
             s_up_why_dlss = UP_WHY_FILES;
-            _snwprintf(s_dl.miss, FFX_PATH_MAX, L"%ls\\%ls", s_dl.dir, DLSS_DLL_BRIDGE);
-            s_dl.miss[FFX_PATH_MAX - 1] = 0;
-            if (!s_dl.dir[0] || GetFileAttributesW(s_dl.miss) != INVALID_FILE_ATTRIBUTES) s_dl.miss[0] = 0;
+            memcpy(s_dl.miss, path, sizeof s_dl.miss);
+            if (!s_dl.dir[0] || ffx_there(s_dl.miss)) s_dl.miss[0] = 0;
             s_dl.mtick = (unsigned)GetTickCount() | 1u;
             return -1;
         }
-        if (s_dl.api() != DES_DLSS_API) {
-            printf("[DLAA] the DLSS bridge in %s is version %d, not %d: TAA instead\n", u, s_dl.api(), DES_DLSS_API);
-            FreeLibrary(s_dl.mod);
+        if (s_dl.api() != DLSS_API_NOW) {
+            printf("[DLAA] the DLSS bridge in %s is version %d, not %d: TAA instead\n", u, s_dl.api(), DLSS_API_NOW);
+            ffx_lib_close(s_dl.mod);
             s_dl.mod = NULL;
             s_up_why_dlss = UP_WHY_FILES;
             return -2;
         }
-        s_dl.why_code = (DlssWhyCodeFn)(void*)GetProcAddress(s_dl.mod, "des_dlss_why_code");   /* (optional: an older bridge has none) */
+#if !defined(DLSS_VK)
+        s_dl.why_code = (DlssWhyCodeFn)ffx_lib_sym(s_dl.mod, DLSS_SYM("why_code"));   /* (optional: an older bridge has none) */
+#endif
     }
-    if (!s_dl.init(dev, s_dl.dir, s_dl.data)) {
+#if defined(DLSS_VK)
+    /* NGX on the renderer's device: made with what NGX asks for (gpu_vk's GPU_DEVICE_NGX), or it cannot run. */
+    (void)dev;
+    void* const inst = gpu_native(s_rc_dev, GPU_NATIVE_INSTANCE, 0);
+    void* const pd = gpu_native(s_rc_dev, GPU_NATIVE_ADAPTER, 0);
+    void* const vdev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    void* const gdpa = gpu_native(s_rc_dev, GPU_NATIVE_PROC, 0);
+    if (!inst || !pd || !vdev || !gdpa) return -2;
+    {
+        const char* need[32];
+        const int nn = s_dl.dext(inst, pd, DES_DLSS_VK_SR, need, 32);
+        if (nn < 0) {
+            printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
+            s_up_why_dlss = UP_WHY_START;
+            return -2;
+        }
+        for (int i = 0; i < nn; i++)
+            if (!gpu_native(s_rc_dev, GPU_NATIVE_EXTENSION, (uintptr_t)need[i])) {
+                printf("[DLAA] the Vulkan device was made without %s, which DLSS needs: TAA instead\n", need[i]);
+                s_up_why_dlss = UP_WHY_GPU;
+                return -2;
+            }
+    }
+    const unsigned av = s_dl.init(inst, pd, vdev, (void*)(uintptr_t)vkGetInstanceProcAddr, gdpa, s_dl.wdir, s_dl.wdata);
+    if (av) s_dl.up = 1;
+    if (!(av & DES_DLSS_VK_SR)) {
+        printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
+        s_up_why_dlss = dlss_why_of(s_dl.why_code(DES_DLSS_VK_SR), s_dl.why());
+        return -2;
+    }
+    printf("[DLAA] using NVIDIA DLSS (DLAA) on Vulkan through the bridge in %s\n", u);
+#else
+    if (!s_dl.init(dev, s_dl.wdir, s_dl.wdata)) {
         printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
         s_up_why_dlss = dlss_why_of(s_dl.why_code ? s_dl.why_code() : -1, s_dl.why());
         return -2;
     }
+    s_dl.up = 1;
     printf("[DLAA] using NVIDIA DLSS (DLAA) through the bridge in %s\n", u);
+#endif
     return 1;
 }
 
@@ -404,7 +511,7 @@ static u32 dlss_preset_knob(void)
     if (e && *e) {
         const char c = (char)(e[0] & ~0x20);
         if (e[0] >= '0' && e[0] <= '9') v = (u32)atoi(e) & 0xFFu;
-        else if (!_stricmp(e, "default")) v = 0;
+        else if (!DLSS_IEQ(e, "default")) v = 0;
         else if (!e[1] && (c == 'E' || c == 'F' || c == 'J' || c == 'K' || c == 'L' || c == 'M')) v = (u32)(c - 'A' + 1);
     }
     if (v == ~0u) {
@@ -472,6 +579,9 @@ static int dlss_feature(void* cmdl, u32 w, u32 h, u32 ow, u32 oh, u32 pct, u32 f
         return 0;
     s_dl.xfail = 1;   /* until it is made */
     s_dl.xw = w; s_dl.xh = h; s_dl.xow = ow; s_dl.xoh = oh; s_dl.xpct = pct; s_dl.xfl = fl;
+#if defined(DLSS_VK)
+    cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);   /* (asked again right before: no pass open) */
+#endif
     const int ok = s_dl.create(cmdl, w, h, ow, oh, pct, fl);
     /* NGX set its own descriptor heaps on the list: ours again at once, for whatever follows */
     gpu_cmd_set_table_pools(s_rc_cmd, s_rc_srv_pool, s_rc_samp_pool);
@@ -580,6 +690,19 @@ static void dlss_count(int reset, int failed)
     s_dl.runs = s_dl.resets = s_dl.fails = 0;
 }
 
+#if defined(DLSS_VK)
+/* A texture as NGX's Vulkan side takes it (w x h: the part it reads or writes). 0 when the renderer cannot say. */
+static int dlss_vk_image(DesVkImage* o, gpu_texture t, u32 w, u32 h)
+{
+    o->image = (unsigned long long)(uintptr_t)gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, t.id);
+    o->view = (unsigned long long)(uintptr_t)gpu_native(s_rc_dev, GPU_NATIVE_VIEW, t.id);
+    o->format = (unsigned)(uintptr_t)gpu_native(s_rc_dev, GPU_NATIVE_FORMAT, t.id);
+    o->w = w;
+    o->h = h;
+    return o->image && o->view && o->format;
+}
+#endif
+
 /* DLAA on T (sc->t, aa_pick's target), at the split: the arguments are ffx_run's,
  * and jit this batch's jitter in T's pixels (RfJob's jit: positive x right,
  * positive y down). Leaves T in RENDER_TARGET, its depth and the velocity target
@@ -620,11 +743,20 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     const u32 fl = dlss_flags(fp16) | dlss_preset_bits();   /* (RSX_DLSS_PRESET: a change remakes the feature) */
     if (!dlss_feature(cmdl, w, h, uw, uh, up ? (u32)up_pct() : 100u, fl)) return 0;
     if (!GPU_VALID(off_rt_snapshot(sc->t))) return 0;
+#if defined(DLSS_VK)
+    /* The images as NGX's Vulkan side takes them: image, view and format (the depth is FSR's R32F copy of it). */
+    DesDlssVkEval e;
+    memset(&e, 0, sizeof e);
+    if (!dlss_vk_image(&e.color, s_ffx.tex[0], w, h) || !dlss_vk_image(&e.out, s_ffx.tex[1], uw, uh) ||
+        !dlss_vk_image(&e.motion, s_taa.tex[0], w, h) || !dlss_vk_image(&e.depth, s_ffx.tex[2], w, h))
+        return 0;
+#else
     void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
     void* const res_out = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[1].id);
     void* const res_mot = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_taa.tex[0].id);
     void* const res_dep = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_zeta[sc->z].tex.id);
     if (!res_lin || !res_out || !res_mot || !res_dep) return 0;
+#endif
 
     gpu_cmd* const c = s_rc_cmd;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h;
@@ -656,12 +788,23 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     memset(km, 0, sizeof km);
     taa_motion_pass(sc, r, !reset, vel, 4u, mv_m, at3, km);
     mvs_note(w, h, reset, vel);
+#if defined(DLSS_VK)
+    /* 2b. the depth's copy (FSR's pass: pass 1's table, t0 the depth). 3. DLSS: every image in GENERAL (COMMON is
+     * GENERAL for a target; out, a storage image, is GENERAL in every state), as NGX's Vulkan side takes them. */
+    ffx_state(c, 2, GPU_STATE_RENDER_TARGET);
+    taa_draw(c, s_ffx.dep_rtv, w, h, s_taa.lay3, s_ffx.dep, at3, k);
+    ffx_state(c, 0, GPU_STATE_COMMON);
+    ffx_state(c, 2, GPU_STATE_COMMON);
+    taa_state(c, 0, GPU_STATE_COMMON);
+    ffx_state(c, 1, GPU_STATE_UNORDERED_ACCESS);
+#else
     zeta_transition(sc->z, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     /* 3. DLSS: its inputs are compute reads, its output a storage image. */
     ffx_state(c, 0, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
     taa_state(c, 0, GPU_STATE_NON_PIXEL_SHADER_RESOURCE);
     ffx_state(c, 1, GPU_STATE_UNORDERED_ACCESS);
+#endif
     static const float zero2[2] = {0.0f, 0.0f};
     const float* const jo = jit ? jit : zero2;
     LARGE_INTEGER now, fq;
@@ -672,6 +815,11 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     dt = dt < 1.0f ? 1.0f : dt > 100.0f ? 100.0f : dt;
     s_dl.t_last = now;
     s_dl.t_valid = 1;
+#if defined(DLSS_VK)
+    e.size = sizeof e;
+    e.cmd = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)c);   /* (last: the pass ends, the held barriers go) */
+    e.w = w; e.h = h;
+#else
     DesDlssEval e;
     memset(&e, 0, sizeof e);
     e.size = sizeof e;
@@ -682,6 +830,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     e.out = res_out;
     e.w = w; e.h = h;
     e.out_w = uw; e.out_h = uh;
+#endif
     e.jit_x = jo[0] * (jsign == -1 || jsign == 2 ? -1.0f : 1.0f);
     e.jit_y = jo[1] * (jsign == -1 || jsign == 3 ? -1.0f : 1.0f);
     e.mv_x = (float)w; e.mv_y = (float)h;
@@ -757,10 +906,11 @@ static void dlss_shutdown(void)
 #if defined(RC_FG_D3D12)
     if (s_bg.sl) { dlss_bg_sl_take(); }
 #endif
-    if (s_dl.load == 1 && s_dl.mod) {
+    if (s_dl.up && s_dl.mod) {
         s_dl.release();
         s_dl.shutdown(gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0));
     }
+    s_dl.up = 0;
     s_dl.feat = s_dl.used = s_dl.xfail = s_dl.dfail = s_dl.lvalid = s_dl.t_valid = s_dl.pre_set = 0;
     s_dl.wtried = 0;
     if (s_dl.load == 1) s_dl.load = 0;
@@ -786,7 +936,7 @@ int RC_UP_NAME(rsxc_up_why)(void)
 const char* rsxc_up_why_text(int why) { return upr_why_text(why); }   /* (rsxc_up_rules.h) */
 #endif
 
-#else  /* not Windows, or no FSR backend */
+#else  /* a Mac, or no FSR backend */
 
 static void dlss_shutdown(void) {}
 static void dlss_bg_start(void) {}
@@ -799,7 +949,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
                     u32 ow, u32 oh)
 {
     (void)sc; (void)par; (void)jit; (void)mv_m; (void)mv_far; (void)vel; (void)hok; (void)ow; (void)oh;
-    return rc_be_dlss && 0;   /* (NVIDIA's DLSS through D3D12: Windows only) */
+    return rc_be_dlss && 0;   /* (NVIDIA's DLSS: D3D12, and Vulkan on Windows and Linux) */
 }
 
 #endif
