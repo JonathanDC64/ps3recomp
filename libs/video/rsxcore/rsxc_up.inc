@@ -157,12 +157,14 @@ static void up_drew(int eng, u32 ow, u32 oh, int t)
     s_upd_at = s_upd_n;
 }
 
-#if defined(RC_UPD_D3D12)
-/* For a menu (the port declares it under _WIN32; the D3D12 renderer's): what the last presented scene was anti-aliased
- * or upscaled with, as up_drew's engine (0: no scene in the last UPD_STALE presents, or no AA), the render size rw x rh,
- * the output size ow x oh (the same: native) and pct, the render size as a percent of the output's (the quality
- * row's for FSR and DLSS). Any pointer may be NULL. */
-int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+#if defined(RC_UP_NAME)
+/* For a menu, through rsxc_up_drawing (rsx_out.c), which asks the renderer that runs (each one's copy is
+ * rsxc_up_drawing_<backend>): what the last presented scene was anti-aliased or upscaled with, as up_drew's engine (0:
+ * no scene in the last UPD_STALE presents, or no AA), the render size rw x rh, the output size ow x oh (the same:
+ * native) and pct, the render size as a percent of the output's (the quality row's for FSR and DLSS). Any pointer may
+ * be NULL. */
+int RC_UP_NAME(rsxc_up_drawing)(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+int RC_UP_NAME(rsxc_up_drawing)(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
 {
     const u32 eng = s_upd_eng, at = s_upd_at, n = s_upd_n;
     const int on = eng && n - at <= UPD_STALE;

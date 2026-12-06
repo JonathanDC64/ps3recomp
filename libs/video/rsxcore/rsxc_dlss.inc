@@ -766,19 +766,23 @@ static void dlss_shutdown(void)
     if (s_dl.load == 1) s_dl.load = 0;
 }
 
-#if defined(RC_UP_D3D12)
-/* For a menu (the port declares them under _WIN32; the D3D12 renderer's, as rsxc_fg_why is):
- * why the upscaler RSX_AA names (4 FSR 3.1, 5 DLSS) is not running, as UP_WHY_* (rsxc_up.inc): 0 when it is, when none
- * is named, or before it was first asked for (TAA runs in its place while it is not). */
-int rsxc_up_why(void)
+#if defined(RC_UP_NAME)
+/* For a menu, through rsxc_up_why (rsx_out.c), which asks the renderer that runs (each one's copy is
+ * rsxc_up_why_<backend>): why the upscaler RSX_AA names (4 FSR 3.1, 5 DLSS) is not running, as UP_WHY_* (rsxc_up.inc):
+ * 0 when it is, when none is named, or before it was first asked for (TAA runs in its place while it is not). */
+int RC_UP_NAME(rsxc_up_why)(void);
+int RC_UP_NAME(rsxc_up_why)(void)
 {
     const int m = aa_mode();
     if (m != 4 && m != 5) return UP_WHY_NONE;
     if (m == 4 ? !rc_be_ffx : !rc_be_dlss) return UP_WHY_BACKEND;
     return m == 4 ? s_up_why_fsr : s_up_why_dlss;
 }
+#endif
 
-/* The words for a code, plain, to read after "<engine> is not running: " ("" for none). */
+#if defined(RC_UP_D3D12)
+/* The words for a code, plain, to read after "<engine> is not running: " ("" for none). (The port declares it under
+ * _WIN32; one copy, the D3D12 renderer's: the words are the same for every renderer.) */
 const char* rsxc_up_why_text(int why) { return upr_why_text(why); }   /* (rsxc_up_rules.h) */
 #endif
 

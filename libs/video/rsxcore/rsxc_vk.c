@@ -198,6 +198,10 @@ static const int rc_be_cache_files = 0;
 static const int rc_be_ffx = 1;
 #define RC_FFX_VK 1
 
+/* The menu's upscaler reason and what drew the last scene, from this instance (rsxc_up_why_vk, rsxc_up_drawing_vk;
+ * rsx_out.c asks the renderer that runs). */
+#define RC_UP_NAME(name) name##_vk
+
 /* No DLSS here: RSX_AA=5 runs TAA (rsxc_dlss.inc). */
 static const int rc_be_dlss = 0;
 

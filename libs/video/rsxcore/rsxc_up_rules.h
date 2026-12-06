@@ -145,7 +145,7 @@ typedef struct UprIn {
     int fg;           /* FG_MAKER_*: RSX_FG's engine (0 Off) */
     int fg_mult;      /* RSX_FG_MULT: 0 Auto, else the fixed amount */
     int hdr_blocks;   /* HDR output keeps this engine from making frames (fg_hdr_blocks), not just on */
-    int d3d12;        /* the renderer is D3D12 (the vendor engines run on it only) */
+    int d3d12;        /* the renderer is D3D12 (DLSS and frame generation run on it only; FSR 3.1 on Vulkan too) */
     int up_fail;      /* UP_WHY_* the named upscaler's load or start left (files, runtime, GPU, driver, start); 0 none */
     int fg_gpu;       /* the GPU can run the frame generation engine (DLSS's: an RTX 40 or newer; FSR's: any) */
     int fg_files;     /* its files are there */
@@ -175,7 +175,7 @@ static inline UprOut upr_decide(const UprIn* in)
     const int aa = upr_aa(in->aa);
     o.aa_run = aa;
     if (aa == UPR_AA_FSR || aa == UPR_AA_DLSS) {
-        if (!in->d3d12) o.up_why = UP_WHY_BACKEND;
+        if (aa == UPR_AA_DLSS && !in->d3d12) o.up_why = UP_WHY_BACKEND;
         else if (in->up_fail > UP_WHY_NONE && in->up_fail <= UP_WHY_START) o.up_why = in->up_fail;
         if (o.up_why) o.aa_run = UPR_AA_TAA;
     }
