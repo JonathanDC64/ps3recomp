@@ -760,6 +760,7 @@ if(PS3RECOMP_BUILD_TESTS)
     endif()
     add_test(NAME pad_map COMMAND test_pad_map)
     # RSX_UPSCALE's rules: waiting for the render targets after a window resize, the sizes an upscaler is asked for, the line (rsxc_up_rules.h).
+    # And the upscaler and frame generation rules: which engine runs and why not, every AA x Upscaler x FG x HDR pairing. No GPU.
     add_executable(test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c)
     target_include_directories(test_rsx_up_rules PRIVATE libs/video/rsxcore)
     if(MSVC)

@@ -49,22 +49,17 @@ static int shp_pct(void) { static int v = -1; PS3_KNOB(v, shp_parse()); return v
  * engines (TAA's pass, FSR's RCAS) leave theirs off. 0 where the pass cannot run: they sharpen as they do by default. */
 static int s_shp_go;
 
-/* Why the upscaler RSX_AA names (4 FSR, 5 DLSS) is not running: set where it fails, cleared when it ran (ffx_run,
- * dlss_run); rsxc_up_why (rsxc_dlss.inc) tells a menu, rsxc_up_why_text the words. TAA runs in its place. */
-enum { UP_WHY_NONE, UP_WHY_BACKEND, UP_WHY_FILES, UP_WHY_RUNTIME, UP_WHY_GPU, UP_WHY_DRIVER, UP_WHY_START };
+/* Why the upscaler RSX_AA names (4 FSR, 5 DLSS) is not running (UP_WHY_*, rsxc_up_rules.h): set where it fails,
+ * cleared when it ran (ffx_run, dlss_run); rsxc_up_why (rsxc_dlss.inc) tells a menu, rsxc_up_why_text the words. TAA
+ * runs in its place. */
 static volatile int s_up_why_fsr, s_up_why_dlss;
 
 /* On: the knob, with an AA mode that has a temporal pass (taa_wants: 3, 4, 5, and not at present). */
 static int up_on(void) { return knob_upscale() > 0 && taa_wants(); }
 
 /* The percent in use: the knob's, but DLSS goes down to Ultra Performance
- * (3x) and no further, so 25..32 is 33 with it (said once by up_batch). */
-#define UP_PCT_DLSS_MIN 33
-static int up_pct(void)
-{
-    const int p = knob_upscale();
-    return p > 0 && p < UP_PCT_DLSS_MIN && aa_mode() == 5 && rc_be_dlss ? UP_PCT_DLSS_MIN : p;
-}
+ * (3x) and no further, so 25..32 is 33 with it (said once by up_batch; upr_pct, rsxc_up_rules.h). */
+static int up_pct(void) { return upr_pct(knob_upscale(), aa_mode(), rc_be_dlss); }
 static int up_engine_ok(void);   /* (rsxc_dlss.inc: FSR or DLSS, the one RSX_AA names, can run) */
 static void up_forget(void);     /* (rsxc_dlss.inc: the upscalers' history starts again) */
 static int up_engine_tried(void); /* (rsxc_dlss.inc: its DLL's load has been tried) */
