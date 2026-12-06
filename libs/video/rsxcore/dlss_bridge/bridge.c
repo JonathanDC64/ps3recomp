@@ -30,6 +30,7 @@ static int                  g_up;       /* NGX started */
 static NVSDK_NGX_Handle*    g_feat;
 static NVSDK_NGX_Parameter* g_params;
 static char                 g_why[96];
+static unsigned             g_preset;   /* the model the last create asked for (0: NVIDIA's default) */
 
 /* "<what> (NGX 0x<code>)" into g_why, by hand: there is no C runtime here. */
 static void why(const char* what, unsigned code)
@@ -60,6 +61,8 @@ static void zero(void* p, unsigned n)
 EXPORT int des_dlss_api(void) { return DES_DLSS_API; }
 
 EXPORT const char* des_dlss_why(void) { return g_why; }
+
+EXPORT int des_dlss_preset(void) { return (int)g_preset; }
 
 EXPORT int des_dlss_init(void* dev, const wchar_t* ngx_dir, const wchar_t* data_dir)
 {
@@ -145,6 +148,16 @@ EXPORT int des_dlss_create(void* cmd, unsigned w, unsigned h, unsigned out_w, un
     if (flags & DES_DLSS_AUTO_EXPOSURE) f |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     if (flags & DES_DLSS_DEPTH_INVERTED) f |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     if (flags & DES_DLSS_MV_JITTERED) f |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+    /* The model, the same on every quality mode (a hint NGX reads at create; one it does not know is its default) */
+    g_preset = (flags & DES_DLSS_PRESET_MASK) >> DES_DLSS_PRESET_SHIFT;
+    if (g_preset) {
+        NVSDK_NGX_Parameter_SetUI(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, g_preset);
+        NVSDK_NGX_Parameter_SetUI(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, g_preset);
+        NVSDK_NGX_Parameter_SetUI(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, g_preset);
+        NVSDK_NGX_Parameter_SetUI(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, g_preset);
+        NVSDK_NGX_Parameter_SetUI(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, g_preset);
+        NVSDK_NGX_Parameter_SetUI(g_params, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, g_preset);
+    }
     cp.InFeatureCreateFlags = f;
     r = NGX_D3D12_CREATE_DLSS_EXT((ID3D12GraphicsCommandList*)cmd, 1, 1, &g_feat, g_params, &cp);
     if (r != NVSDK_NGX_Result_Success || !g_feat) {
