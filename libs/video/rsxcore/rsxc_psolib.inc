@@ -811,6 +811,7 @@ static void pso_lib_tick(void)
         if (t) CloseHandle(t); else InterlockedExchange(&s_pso_lib_saving, 0);
     }
 }
+static __declspec(thread) int t_pso_bg;   /* 1 on the background builders (mvb_worker): nothing waits for them */
 /* A guest-FP pipeline (vp_get_fp_pso, psj's workers): the GPU layer's, which
  * loads it from its library or compiles and stores it. One it compiled goes
  * into the manifest under today's name (rc_be_pso_record, on this miss
@@ -822,10 +823,11 @@ static gpu_pipeline pso_create_cached(const gpu_pipeline_desc* pd, const gm_rec*
     uint32_t how = GPU_PIPELINE_FAILED;
     const double t0 = perf_now();
     const gpu_pipeline pso = rc_pipeline(pd, &how);
-    /* A draw that waits this long is a hitch: the first 32 are logged. */
+    /* A draw that waits this long is a hitch: the first 32 are logged. (Not a
+     * build on the background builders: no draw waits for those.) */
     { const double ms = (perf_now() - t0) * 1000.0;
       static volatile LONG said;
-      if (ms >= 8.0 && InterlockedIncrement(&said) <= 32)
+      if (ms >= 8.0 && !t_pso_bg && InterlockedIncrement(&said) <= 32)
           printf("[D3D12] a draw waited %.0f ms for a pipeline %s (warm-up %s)\n", ms,
                  how == GPU_PIPELINE_LOADED ? "loaded from the library" : "compiled",
                  !s_pso_warm_started ? "not started" : s_pso_warm_off ? "off"

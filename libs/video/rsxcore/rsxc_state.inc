@@ -246,9 +246,11 @@ static u32 s_draw_srv_sets = 2;
  * the AA source at POST_SRV_AA + half. (They were slots 21-27, one set.) */
 #define POST_SRV_SMAA (VP_TEX_SRV_BASE + VP_TEX_SLOTS)
 #define POST_SRV_AA   (POST_SRV_SMAA + 12)
-/* RSX_AO's tables (rsxc_ao.inc), three 4-wide ones a half. */
+/* RSX_AO's tables (rsxc_ao.inc), three 4-wide ones a half, and the light
+ * shadows' screen pass's (rsxc_plscreen.inc), one a half, after them. */
 #define POST_SRV_AO   (POST_SRV_AA + 2)
-#define SRV_HEAP_SIZE (POST_SRV_AO + 24)
+#define POST_SRV_PLS  (POST_SRV_AO + 24)
+#define SRV_HEAP_SIZE (POST_SRV_AO + 32)
 /* RSX_MBLUR's tables (rsxc_mblur.inc), four 4-wide ones a half, past the
  * heap's end: the pool grows by them only when RSX_MBLUR_FP is set at the
  * start (s_mb_slots), so without it the pool is made as before. */
@@ -372,6 +374,7 @@ typedef struct {
     u32 hdrv;               /* HDR: a scene program's clamp limit (dr_hdrv), float bits, or 0 (PSO key) */
     u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
     u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
+    u32 lsv;                /* RSX_LIGHT_SHADOWS: 1 for the program with the receiver edit (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
     int pending;            /* not built yet: 1 in this frame's batch (psj), 2 a twin in the background (mvb_add) */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */

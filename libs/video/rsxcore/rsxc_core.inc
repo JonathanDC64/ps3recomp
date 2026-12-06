@@ -17,6 +17,7 @@
 #include "rsxc_mv.inc"
 #include "rsxc_scene.inc"
 #include "rsxc_jit.inc"
+#include "rsxc_pl.inc"        /* RSX_LIGHT_SHADOWS: the lights and casters */
 #include "rsxc_targets.inc"
 #include "rsxc_writeback.inc"
 #include "rsxc_zpass.inc"

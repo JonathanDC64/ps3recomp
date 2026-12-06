@@ -44,6 +44,9 @@ static inline u32 draw_srv(u32 d)
     return DRAW_SRV_BASE + (s_rf_buf * MAX_DRAWS + d) * RSX_FP_UNITS;
 }
 
+#include "rsxc_plcube.inc"   /* RSX_LIGHT_SHADOWS */
+#include "rsxc_plscreen.inc"   /* RSX_LIGHT_SHADOWS: the screen pass for torches */
+
 /* The VP pass's binds for the whole batch: at its start, and again after
  * each part RSX_SUBMIT_SPLIT submits (a part's submit drops every bind,
  * gpu.h's cmd_split). Each draw binds the rest itself. */
@@ -122,6 +125,14 @@ static void rf_vp_pass(RfJob* const j)
         /* (No vertex buffer or vertex constants: RSX_VP_BUFFERS=0, or their
          * allocation failed. The pass is skipped rather than faulting.) */
         if (any && vpso.v && s_vb.n && s_rc_vpcb.n) {
+            if (s_plc_have) {   /* RSX_LIGHT_SHADOWS: the cubes first, then the frame's target again */
+                pl_cube_pass(j, rc);
+                gpu_cmd_pass_begin(rc, &disp_pass);
+                const gpu_viewport pvp = {0, 0, (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 1.0f};
+                const gpu_rect psc = {0, 0, (int32_t)s_d3d.host_w, (int32_t)s_d3d.host_h};
+                gpu_cmd_set_viewport(rc, &pvp);
+                gpu_cmd_set_scissor(rc, &psc);
+            }
             s_vp_topo_strip = 0;
             s_split_running = 0;   /* (the last batch's parts: gpu_draws_may_run) */
             vp_pass_binds(rc, vpso, j);
@@ -217,11 +228,13 @@ static void rf_vp_pass(RfJob* const j)
             }
             if (!knob_cs()) s_cs.log_valid = 0;
             s_cs.go = 0;
-            if ((knob_scene_log() > 0 || knob_ao() || knob_cs()) && j->present && j->n >= AA_MIN_SCENE) {
+            s_pls.go = 0;
+            const int pls_w = pls_check(j);   /* RSX_LIGHT_SHADOWS: the screen pass wanted (rsxc_plscreen.inc) */
+            if ((knob_scene_log() > 0 || knob_ao() || knob_cs() || pls_w) && j->present && j->n >= AA_MIN_SCENE) {
                 int why = SC_RUN;
                 const int ok = scene_pick(draws, j->n, j->par, &scam, &why);
                 if (knob_scene_log() > 0) scene_log(&scam, ok, why, j->n);
-                if (ok && (knob_ao() || knob_cs())) ao_before = ao_point(draws, j->n, &scam);
+                if (ok && (knob_ao() || knob_cs() || pls_w)) ao_before = ao_point(draws, j->n, &scam);
                 if (knob_ao()) {
                     ao_log(draws, j->n, &scam, ao_before, !ok ? s_sc_why[why] : ao_before < 0 ? k_ao_no_point : NULL);
                     if (ao_before < 0) s_ao.hist_ok = 0;   /* (the next AO'd scene is not the last's) */
@@ -231,6 +244,7 @@ static void rf_vp_pass(RfJob* const j)
                     if (ao_before >= 0) cs_begin(draws, j->n, &scam, ao_before, j->par);
                     else cs_log(!ok ? s_sc_why[why] : k_ao_no_point);
                 }
+                if (pls_w) pls_begin(ok, !ok ? s_sc_why[why] : NULL, ao_before);
             }
             /* RSX_UI_RES: not before what needs T at the render size, the blur
              * (it draws as T's own pass) and AO. */
@@ -313,6 +327,7 @@ static void rf_vp_pass(RfJob* const j)
                         ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
                     rebind = ao_ran;
                     if (cs_run(&scam, j->jit, ao_ran)) rebind = 1;
+                    if (pls_run(&scam, j->jit, j->par)) rebind = 1;
                     ao_before = -1;
                 }
                 if (aa_t >= 0 && d >= aa_before) {
@@ -856,6 +871,15 @@ static void rf_vp_pass(RfJob* const j)
                     fprintf(stderr, "            vs_idx=%d cb_slot=%u vbofs=%u cull=%u blend=%d%c",
                             dr->vs_idx, dr->cb_slot, dr->vb_byte_offset / 256,
                             dr->cull, dr->blend, 10); } }
+            }
+            if (s_plc_have && !j->threaded && ps3_env_int("RSX_LIGHT_SHADOWS_VIEW", 0) > 0) {   /* its debug view */
+                pl_cube_view(j, rc);
+                gpu_cmd_pass_begin(rc, &disp_pass);
+                const gpu_viewport pvp = {0, 0, (float)s_d3d.host_w, (float)s_d3d.host_h, 0.0f, 1.0f};
+                const gpu_rect psc = {0, 0, (int32_t)s_d3d.host_w, (int32_t)s_d3d.host_h};
+                gpu_cmd_set_viewport(rc, &pvp);
+                gpu_cmd_set_scissor(rc, &psc);
+                cur_rt = -1;
             }
             if (perf_on()) s_perf_gpu += perf_now() - _rec0;   /* reuse: record time */
             fpwatch_batch(draws, j->n);
@@ -2350,6 +2374,7 @@ rtt_dump_done:;
 
     /* RSX_JITTER: the scene's draws moved by this batch's offset (rsxc_jit.inc). */
     jit_apply(draws, s_d3d.draw_count, s_rf_par);
+    pl_cube_prepare(draws, s_d3d.draw_count);   /* RSX_LIGHT_SHADOWS (rsxc_plcube.inc) */
 
     /* The hand-off: everything before this line runs on the FIFO thread. */
     RfJob* const j = &s_rf_job;
