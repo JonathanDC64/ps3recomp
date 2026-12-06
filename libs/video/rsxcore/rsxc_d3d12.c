@@ -280,6 +280,10 @@ static int rc_be_pso_unrecord(const rc_be_pso_desc* rec, u32 nel, gpu_pipeline_d
  * 28-29 fps. RSX_FRAMES_IN_FLIGHT=0 drains at each batch as before. */
 static int rc_be_frames_in_flight(void) { return 1; }
 
+/* rsxc_up_drawing (rsxc_up.inc): what the last scene was drawn with, for a menu, from this instance only (the other
+ * renderers link beside it). */
+#define RC_UPD_D3D12 1
+
 #include "rsxc_core.inc"
 
 #include "rsx_out.h"
