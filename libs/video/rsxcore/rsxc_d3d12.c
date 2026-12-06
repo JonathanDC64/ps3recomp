@@ -104,6 +104,11 @@ static const int rc_be_cache_files = 1;
 /* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler runs on D3D12 only. */
 static const int rc_be_ffx = 1;
 
+/* RSX_FG (rsxc_fg.inc): AMD's frame generation swap chain replaces the swap
+ * chain through the bridge (gpu_d3d12_swap_replace), so only this instance
+ * has it. */
+#define RC_FG_D3D12 1
+
 /* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS, through its bridge DLL, runs on D3D12 only. */
 static const int rc_be_dlss = 1;
 

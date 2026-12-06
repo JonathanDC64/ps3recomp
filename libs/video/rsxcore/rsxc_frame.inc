@@ -318,9 +318,9 @@ static void rf_vp_pass(RfJob* const j)
                 if (aa_t >= 0 && d >= aa_before) {
                     int ran = 0;   /* the engine that ran (up_drew: 3 TAA, 4 FSR, 5 DLSS, or aa_mode's 1 or 2) */
                     if (taa) {
-                        if (aa_mode() == 4 && !up_skip && ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ran = 4;
-                        else if (aa_mode() == 5 && !up_skip && dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h)) ran = 5;
-                        else if (taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok)) ran = 3;
+                        if (aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 4;
+                        else if (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 5;
+                        else if (fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m, ui_t == taa_sc.t)) ran = 3;
                     }
                     if (!ran && aa_run_rt(aa_t)) ran = aa_mode() == 2 ? 2 : 1;   /* (FXAA where TAA has no camera; SMAA may fall to it) */
                     if (ran) rebind = 1;
@@ -369,6 +369,7 @@ static void rf_vp_pass(RfJob* const j)
                     }
                     if (split_ok || redo) {
                         if (s_up.pend) up_land(rc, ui_t);   /* RSX_UPSCALE: the upscaler's picture into T' */
+                        if (split_ok) fg_split(ui_t);   /* RSX_FG: T' (no HUD yet) as the HUD-less picture; nothing without it */
                         vp_pass_binds(rc, vpso, j);
                         vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
                         vf_lo = 0; vf_in = s_vf_cap;
@@ -1266,6 +1267,7 @@ static void rf_tail(RfJob* const j)
     if (j->present) {
         hold_frame(fi);
         blit_to_window(fi);
+        fg_tail();   /* (RSX_FG=2: the HUD-less rectangle alone, when no picture was given at a split) */
     }
 
     /* Close and execute */

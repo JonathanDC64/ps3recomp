@@ -163,7 +163,7 @@ int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsi
 /* An upscaler (FSR, DLSS) that has run this batch and not yet landed: its
  * picture is in s_ffx.tex[1], ow x oh, fp16 T's format (up_land). */
 static struct {
-    int pend, fp16;
+    int pend, fp16, pq;
     u32 ow, oh;
 } s_up;
 

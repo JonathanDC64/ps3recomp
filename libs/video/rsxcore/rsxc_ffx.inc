@@ -30,7 +30,9 @@
  * ffxCreateContext, ffxDestroyContext, ffxQuery and ffxDispatch are used. The
  * upscaler's version is asked for (ffxQuery) and the one named "3.1." chosen,
  * the highest if there are several: RSX_FFX_VERSION=<name prefix> takes
- * another (4. tries FSR 4, which needs an RDNA 4 GPU).
+ * another (4. tries FSR 4, which needs an RDNA 4 GPU). With RSX_FG
+ * (rsxc_fg.inc) amd_fidelityfx_framegeneration_dx12.dll is loaded from the same
+ * folder too, before the loader, and ffxConfigure is taken from it.
  *
  * Where FSR cannot run (no DLLs, a version that is not there, Vulkan, Linux,
  * the context or a dispatch failing) RSX_AA=4 runs TAA instead (mode 3), with
@@ -83,6 +85,7 @@
 
 #define FFX_DLL_UPSCALER L"amd_fidelityfx_upscaler_dx12.dll"
 #define FFX_DLL_LOADER   L"amd_fidelityfx_loader_dx12.dll"
+#define FFX_DLL_FRAMEGEN L"amd_fidelityfx_framegeneration_dx12.dll"
 #define FFX_PATH_MAX     1024
 
 static struct {
@@ -92,6 +95,12 @@ static struct {
     PfnFfxDestroyContext destroy;
     PfnFfxQuery          query;
     PfnFfxDispatch       dispatch;
+    PfnFfxConfigure      configure;           /* (RSX_FG's) */
+    int                  fg_want;             /* RSX_FG: load the frame generation DLL too (rsxc_fg.inc) */
+    HMODULE              fg_dll;              /* it, or NULL when it was not there */
+    char                 dir_u8[FFX_PATH_MAX * 3];   /* the DLLs' folder, as the lines say it */
+    int                  last_reset;          /* the last run's reset and jitter offset, as FSR got them */
+    float                last_jit[2];         /* (RSX_FG's prepare gets the same) */
     int                  ver;                 /* 0 not asked, 1 chosen, -1 none */
     uint64_t             ver_id;
     char                 ver_name[64];
@@ -147,6 +156,7 @@ static const char rsx_ffx_src[] =
     "{\n"
     "    float3 c = t0.Load(int3(int2(pos.xy), 0)).rgb;\n"
     "    if (sz.w > 0.5) { c = any(isnan(c)) ? 0.0 : clamp(c, 0.0, 65000.0); }\n"
+    "    else if (sz.z > 0.5) c = saturate(c);\n"   /* (DLSS's LDR: the game's own, sRGB encoded, colour) */
     "    else c = srgb_to_lin(saturate(c));\n"
     "    return float4(c, 1.0);\n"
     "}\n"
@@ -155,6 +165,7 @@ static const char rsx_ffx_src[] =
     "{\n"
     "    float3 c = t0.Load(int3(int2(pos.xy), 0)).rgb;\n"
     "    if (sz.w > 0.5) return float4(c, 1.0);\n"
+    "    if (sz.z > 0.5) return float4(saturate(c), 1.0);\n"
     "    return float4(lin_to_srgb(saturate(c)), 1.0);\n"
     "}\n";
 
@@ -174,14 +185,9 @@ static void ffx_msg(uint32_t type, const wchar_t* m)
     printf("[FSR] AMD %s: %s\n", type == FFX_API_MESSAGE_TYPE_ERROR ? "error" : "warning", u);
 }
 
-/* The DLLs, once: 1 when the four calls are there. */
-static int ffx_load(void)
+/* The DLLs' folder: RSX_FFX_DIR, or "ffx" beside the executable (no trailing slash; empty when there is none). */
+static void ffx_dir(wchar_t* dir)
 {
-    if (s_ffx.load < 0 && s_ffx.lgen != ps3_env_gen) s_ffx.load = 0;   /* a setenv since: look again */
-    if (s_ffx.load) return s_ffx.load > 0;
-    s_ffx.load = -1;
-    s_ffx.lgen = ps3_env_gen;
-    wchar_t dir[FFX_PATH_MAX];
     dir[0] = 0;
     const char* e = getenv("RSX_FFX_DIR");
     if (e && *e) {
@@ -197,12 +203,39 @@ static int ffx_load(void)
         }
     }
     for (size_t n = wcslen(dir); n > 1 && (dir[n - 1] == L'\\' || dir[n - 1] == L'/'); n--) dir[n - 1] = 0;
+}
+
+/* The frame generation DLL, when it is not loaded yet (RSX_FG). ffx_load has it loaded before the loader (the
+ * loader finds a module already there); a start with RSX_FG off loads the loader without it, and a later
+ * RSX_FG comes here (rsxc_fg.inc: fg_ffx_ready). */
+static void ffx_fg_load(void)
+{
+    if (s_ffx.fg_dll) return;
+    wchar_t dir[FFX_PATH_MAX], path[FFX_PATH_MAX];
+    ffx_dir(dir);
+    if (!dir[0]) return;
+    _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_FRAMEGEN);
+    path[FFX_PATH_MAX - 1] = 0;
+    s_ffx.fg_dll = LoadLibraryW(path);
+}
+
+/* The DLLs, once: 1 when the four calls are there. */
+static int ffx_load(void)
+{
+    if (s_ffx.load < 0 && s_ffx.lgen != ps3_env_gen) s_ffx.load = 0;   /* a setenv since: look again */
+    if (s_ffx.load) return s_ffx.load > 0;
+    s_ffx.load = -1;
+    s_ffx.lgen = ps3_env_gen;
+    wchar_t dir[FFX_PATH_MAX];
+    ffx_dir(dir);
     HMODULE ld = NULL;
+    ffx_utf8(dir, s_ffx.dir_u8, sizeof s_ffx.dir_u8);
     if (dir[0]) {
         wchar_t path[FFX_PATH_MAX];
         _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_UPSCALER);
         path[FFX_PATH_MAX - 1] = 0;
         const HMODULE up = LoadLibraryW(path);   /* first: the loader then finds the module loaded */
+        if (up && s_ffx.fg_want) ffx_fg_load();   /* (RSX_FG: the same, for frame generation) */
         _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_LOADER);
         path[FFX_PATH_MAX - 1] = 0;
         if (up) ld = LoadLibraryW(path);
@@ -212,6 +245,7 @@ static int ffx_load(void)
         s_ffx.destroy  = (PfnFfxDestroyContext)(void*)GetProcAddress(ld, "ffxDestroyContext");
         s_ffx.query    = (PfnFfxQuery)(void*)GetProcAddress(ld, "ffxQuery");
         s_ffx.dispatch = (PfnFfxDispatch)(void*)GetProcAddress(ld, "ffxDispatch");
+        s_ffx.configure = (PfnFfxConfigure)(void*)GetProcAddress(ld, "ffxConfigure");
     }
     if (!ld || !s_ffx.create || !s_ffx.destroy || !s_ffx.query || !s_ffx.dispatch) {
         char u[FFX_PATH_MAX * 3];
@@ -503,6 +537,9 @@ static void ffx_count(int reset, int failed)
     s_ffx.runs = s_ffx.resets = s_ffx.fails = 0;
 }
 
+static void mvs_note(u32 w, u32 h, int reset, int vel);
+static int mvs_novel(void);   /* (RSX_FG_MVSTAT, rsxc_fg.inc) */
+
 /* FSR on T (sc->t, aa_pick's target), at the split: the arguments are taa_run's,
  * and jit this batch's jitter in T's pixels (RfJob's jit: positive x right,
  * positive y down, as rsxc_jit.inc moves the draws). Leaves T in
@@ -551,6 +588,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     }
     gpu_cmd* const c = s_rc_cmd;
     vel = vel && GPU_VALID(s_mvt.tex) && s_mvt.w == w && s_mvt.h == h;
+    if (mvs_novel()) vel = 0;   /* (RSX_FG_MVSTAT_NOVEL, a diagnostic) */
     const int reset = !(s_taa.hok && mv_far && s_taa.by == 4 && s_ffx.lvalid && s_ffx.lw == w && s_ffx.lh == h &&
                         s_ffx.low == uw && s_ffx.loh == uh && s_ffx.lfmt == r->dxgi);
     const u32 at3 = smaa_srv(), at1 = aa_srv();   /* (s_rf_par's: this batch's half) */
@@ -578,6 +616,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     float km[32];
     memset(km, 0, sizeof km);
     taa_motion_pass(sc, r, !reset, vel, 4u, mv_m, at3, km);
+    mvs_note(w, h, reset, vel);
 
     /* 3. FSR. lin, the motion, the depth and out are shader resources now (out
      * always is: FSR gives it back as it takes it). */
@@ -605,6 +644,9 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
                         s_ffx.st[1]);
     dd.jitterOffset.x = jo[0] * jsign;
     dd.jitterOffset.y = jo[1] * jsign;
+    s_ffx.last_jit[0] = dd.jitterOffset.x;
+    s_ffx.last_jit[1] = dd.jitterOffset.y;
+    s_ffx.last_reset = reset;
     dd.motionVectorScale.x = (float)w;
     dd.motionVectorScale.y = (float)h;
     dd.renderSize.width = w;
@@ -639,7 +681,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     /* FSR set its own descriptor heap, compute root signature and pipeline. */
     gpu_cmd_set_table_pools(c, s_rc_srv_pool, s_rc_samp_pool);
     if (up) {   /* 4. out: later, into T' (up_land); T is left as it is */
-        s_up.pend = 1; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
+        s_up.pend = 1; s_up.pq = 0; s_up.fp16 = fp16; s_up.ow = uw; s_up.oh = uh;
     } else {
         /* 4. out, into T (RGB only) */
         off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
@@ -676,6 +718,7 @@ static void up_land(gpu_cmd* c, int t)
     srv_write(at1, s_ffx.tex[1], TAA_FMT, GPU_SWIZZLE_IDENTITY);
     float k[32];
     memset(k, 0, sizeof k);
+    k[18] = s_up.pq ? 1.0f : 0.0f;
     k[19] = s_up.fp16 ? 1.0f : 0.0f;
     off_rt_transition(t, GPU_STATE_RENDER_TARGET);
     taa_draw(c, r->rtv, r->hw, r->hh, s_taa.lay1, s_ffx.out[s_up.fp16], at1, k);
