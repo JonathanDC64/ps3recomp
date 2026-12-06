@@ -73,7 +73,7 @@ file(GLOB_RECURSE HLE_SOURCES CONFIGURE_DEPENDS
     "runtime/diag/*.c"      # yz_frontier_trace, used by the live draw engine
 )
 # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
-list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/|/dlss_bridge/")   # (the DLSS bridge is its own DLL: libs/video/rsxcore/dlss_bridge/build_bridge.cmake)
+list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/|/dlss_bridge/|/sl_bridge/")   # (the DLSS and Streamline bridges are their own DLLs: libs/video/rsxcore/dlss_bridge/build_bridge.cmake, sl_bridge/build_sl_bridge.cmake)
 # Exclude sceNpCommerce.c: it is a pure duplicate of sceNpCommerce2.c (defines the
 # same sceNpCommerce2* symbols, no v1 API of its own). MSVC lib only warned
 # (LNK4006) but lld-link errors on the duplicate symbols when linking an exe.
@@ -778,6 +778,15 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_rsx_texture_override PRIVATE -UNDEBUG)
     endif()
     add_test(NAME rsx_texture_override COMMAND test_rsx_texture_override)
+    # Frame generation's Auto: the multiplier a display and a frame rate cap fit (rsxc_fg_auto.h).
+    add_executable(test_rsx_fg_auto libs/video/tests/test_rsx_fg_auto.c)
+    target_include_directories(test_rsx_fg_auto PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_fg_auto PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_fg_auto PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_fg_auto COMMAND test_rsx_fg_auto)
     # RSX local memory's size and base (vm_local.c): PS3_LOCAL_MB, read once, so one run per value.
     add_executable(test_vm_local runtime/memory/tests/test_vm_local.c runtime/memory/vm_local.c)
     target_include_directories(test_vm_local PRIVATE runtime/memory)
@@ -1023,6 +1032,25 @@ if(WIN32 AND PS3RECOMP_DLSS_SDK)
         VERBATIM)
 endif()
 
+# The Streamline bridge (RSX_FG 2-4, DLSS frame generation + Reflex,
+# libs/video/rsxcore/rsxc_fg.inc), for dev PCs: des_sl_bridge.dll, ours, built
+# against NVIDIA's Streamline headers, which are theirs and are only read from
+# the folder given (include/; nothing of it is copied into this tree). Absent
+# unless the folder is given, and never in CI:
+#   cmake -DPS3RECOMP_SL_SDK=<Streamline SDK folder> ...
+#   cmake --build build --target des_sl_bridge
+# The DLL lands in <build>/streamline/. NVIDIA's own DLLs (sl.interposer.dll and
+# the plugins, from the SDK's bin/x64) are not built here: they go in a folder
+# of their own, which the renderer hands to the bridge. The build is
+# build_sl_bridge.cmake, the same a player's setup runs.
+if(WIN32 AND PS3RECOMP_SL_SDK)
+    add_custom_target(des_sl_bridge
+        COMMAND "${CMAKE_COMMAND}" "-DSDK=${PS3RECOMP_SL_SDK}" "-DOUT=${CMAKE_BINARY_DIR}/streamline"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsxcore/sl_bridge/build_sl_bridge.cmake"
+        COMMENT "Building des_sl_bridge.dll"
+        VERBATIM)
+endif()
+
 # The portable renderer's shader texts (libs/video/rsxcore/rsxc_shader.c) and
 # compile service (libs/video/gpu/gpu_shader.c) against today's D3D12
 # renderer's exports, byte for byte: libs/video/tests/test_shader_text_identity.c.
@@ -1088,6 +1116,19 @@ if(PS3RECOMP_RSX_HAL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     # stream differs from the fetch path's, so no goldens (--lag); every other check.
     add_test(NAME rsx_synth_cpu_lists COMMAND test_rsx_synth --lag 1 --env VF_TRI_LIST=0
              --out test_rsx_synth_cpu_lists.out)
+
+    # The motion vectors' camera cut test (rsxc_mv_cut), on its own: libs/video/tests/test_mv_cut.c. No GPU.
+    add_executable(test_mv_cut EXCLUDE_FROM_ALL
+        libs/video/tests/test_mv_cut.c
+        runtime/host/host_stubs.c
+    )
+    target_compile_definitions(test_mv_cut PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(test_mv_cut PRIVATE ps3recomp_runtime)
+    if(WIN32)
+        target_link_libraries(test_mv_cut PRIVATE dxguid)
+    endif()
+    set_target_properties(test_mv_cut PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME mv_cut COMMAND test_mv_cut)
 
     # The route switch's choice (libs/video/rsx_out.c: RSX_BACKEND, the starts that fall back, Vulkan's to the
     # default and the new path's D3D12 to the legacy renderer, and Vulkan's start mark), built here against
