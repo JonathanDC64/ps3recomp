@@ -69,7 +69,7 @@
  * On rf_vp_pass's thread.
  */
 
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(RC_FFX_ON)   /* (its passes and targets are FSR's: rsxc_ffx.inc) */
 
 #include "dlss_bridge/des_dlss_bridge.h"
 
@@ -733,9 +733,7 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
  * (up_phases) is for it only; TAA, which runs where it cannot, keeps its 8. */
 static int up_engine_ok(void)
 {
-    if (aa_mode() == 4)
-        return rc_be_ffx && s_ffx.load > 0 && s_ffx.ver >= 0 && !s_ffx.dfail && !s_ffx.xfail && !s_ffx.pfail &&
-               (!s_ffx.tw || s_ffx.tmade);
+    if (aa_mode() == 4) return ffx_engine_ok();
     if (aa_mode() == 5) return rc_be_dlss && s_dl.load == 1 && !s_dl.dfail && !s_dl.xfail;
     return 0;
 }
@@ -743,13 +741,13 @@ static int up_engine_ok(void)
 /* RSX_UPSCALE's line: whether the load of the upscaler RSX_AA names has been tried. */
 static int up_engine_tried(void)
 {
-    if (aa_mode() == 4) return s_ffx.load != 0;
+    if (aa_mode() == 4) return ffx_engine_tried();
     if (aa_mode() == 5) return s_dl.load != 0;
     return 1;
 }
 
 /* The history of both starts again (a split that failed after one ran). */
-static void up_forget(void) { s_ffx.lvalid = 0; s_dl.lvalid = 0; }
+static void up_forget(void) { ffx_forget(); s_dl.lvalid = 0; }
 
 /* The renderer's teardown (rc_backend_shutdown), after the GPU wait and before
  * the device goes: the feature and NGX end, and a restart starts them again. */
@@ -784,14 +782,14 @@ int rsxc_up_why(void)
 const char* rsxc_up_why_text(int why) { return upr_why_text(why); }   /* (rsxc_up_rules.h) */
 #endif
 
-#else  /* !_WIN32 */
+#else  /* not Windows, or no FSR backend */
 
 static void dlss_shutdown(void) {}
 static void dlss_bg_start(void) {}
 static int dlss_prewarm(void) { return 0; }
-static int up_engine_ok(void) { return 0; }
-static int up_engine_tried(void) { return 1; }
-static void up_forget(void) { (void)s_up_why_fsr; (void)s_up_why_dlss; }
+static int up_engine_ok(void) { return aa_mode() == 4 && ffx_engine_ok(); }
+static int up_engine_tried(void) { return aa_mode() == 4 ? ffx_engine_tried() : 1; }
+static void up_forget(void) { ffx_forget(); (void)s_up_why_fsr; (void)s_up_why_dlss; }
 
 static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok,
                     u32 ow, u32 oh)

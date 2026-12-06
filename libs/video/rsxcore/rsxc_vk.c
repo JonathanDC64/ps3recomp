@@ -193,8 +193,10 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { (void)d; (void)t; retur
  * says why). The spv target keeps its own, in <cache>/gpu/spv/. */
 static const int rc_be_cache_files = 0;
 
-/* No FidelityFX upscaler here: RSX_AA=4 runs TAA (rsxc_ffx.inc). */
-static const int rc_be_ffx = 0;
+/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler through its Vulkan backend (AMD's _vk DLLs on Windows, our
+ * build of AMD's source on Linux and the Mac). */
+static const int rc_be_ffx = 1;
+#define RC_FFX_VK 1
 
 /* No DLSS here: RSX_AA=5 runs TAA (rsxc_dlss.inc). */
 static const int rc_be_dlss = 0;

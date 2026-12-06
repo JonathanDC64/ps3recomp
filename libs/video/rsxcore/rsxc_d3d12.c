@@ -101,8 +101,9 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { return gpu_native(d, GP
  * pipeline library). */
 static const int rc_be_cache_files = 1;
 
-/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler runs on D3D12 only. */
+/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler through its D3D12 backend (Vulkan's: rsxc_vk.c). */
 static const int rc_be_ffx = 1;
+#define RC_FFX_DX12 1
 
 /* RSX_FG (rsxc_fg.inc): AMD's frame generation swap chain replaces the swap
  * chain through the bridge (gpu_d3d12_swap_replace), so only this instance

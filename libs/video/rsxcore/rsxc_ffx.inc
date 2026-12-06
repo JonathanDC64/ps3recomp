@@ -28,14 +28,17 @@
  * running executable: amd_fidelityfx_upscaler_dx12.dll (loaded first, so the
  * loader finds it already there) and amd_fidelityfx_loader_dx12.dll, whose
  * ffxCreateContext, ffxDestroyContext, ffxQuery and ffxDispatch are used. The
+ * Vulkan renderer (RC_FFX_VK) loads the _vk DLLs of the same names on Windows;
+ * on Linux and the Mac libamd_fidelityfx_upscaler_vk.so / .dylib (AMD's MIT
+ * source built by tools/ffx), which has the five calls itself (no loader). The
  * upscaler's version is asked for (ffxQuery) and the one named "3.1." chosen,
  * the highest if there are several: RSX_FFX_VERSION=<name prefix> takes
  * another (4. tries FSR 4, which needs an RDNA 4 GPU). With RSX_FG
  * (rsxc_fg.inc) amd_fidelityfx_framegeneration_dx12.dll is loaded from the same
  * folder too, before the loader, and ffxConfigure is taken from it.
  *
- * Where FSR cannot run (no DLLs, a version that is not there, Vulkan, Linux,
- * the context or a dispatch failing) RSX_AA=4 runs TAA instead (mode 3), with
+ * Where FSR cannot run (no DLLs, a version that is not there, the null
+ * renderer, the context or a dispatch failing) RSX_AA=4 runs TAA instead (mode 3), with
  * one line saying why, once per reason. DLLs that were not there are looked
  * for again after the next setenv (ps3_env_gen), so files fetched while the
  * game runs are taken once the menu sets RSX_FFX_DIR. A context that cannot be
@@ -45,6 +48,13 @@
  * not run FSR, T's size or format changed, or RSX_MV has no far-point matrix
  * (a camera cut). s_taa.by says who made the history last, so TAA does not
  * follow FSR's, nor FSR TAA's.
+ *
+ * On Vulkan FSR gets a copy of the depth in an R32F target (a pass of ours
+ * after pass 1): AMD's Vulkan code moves only the depth plane of a
+ * depth-stencil image and views the depth as D32, which does not fit D24S8.
+ * Its inputs are left readable by every shader (compute too) and out in
+ * UNORDERED_ACCESS for the dispatch, the states whose layouts both sides
+ * agree on (gpu_vk_state_layout; AMD's getVKImageLayoutFromResourceState).
  *
  * The depth is not inverted. A far plane at infinity (SceneCam's zfar 0) is
  * told to FSR with its infinite flag. The game's units are metres. The tables
@@ -68,7 +78,9 @@
 
 #define FFX_ST_RUNS 600u
 
-#if defined(_WIN32)
+/* The backend says which of AMD's backends it can hand FSR (rsxc_d3d12.c: RC_FFX_DX12, rsxc_vk.c: RC_FFX_VK). */
+#if defined(RC_FFX_DX12) || defined(RC_FFX_VK)
+#define RC_FFX_ON 1
 
 /* AMD's headers, as they are (they use a C23 attribute spelling for one deprecation) */
 #if defined(__clang__)
@@ -77,21 +89,63 @@
 #endif
 #include "ffx/api/include/ffx_api.h"
 #include "ffx/api/include/ffx_api_types.h"
+#if defined(RC_FFX_DX12)
 #include "ffx/api/include/dx12/ffx_api_dx12.h"
+#else
+#include "ffx/api/include/vk/ffx_api_vk.h"
+#endif
 #include "ffx/upscalers/include/ffx_upscale.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
 
+/* Paths and libraries: wide paths and LoadLibraryW on Windows, UTF-8 and dlopen elsewhere. */
+#if defined(_WIN32)
+typedef wchar_t ffx_ch;
+typedef HMODULE ffx_lib;
+#define FFX_JOIN            L"%ls\\%ls"
+#define ffx_sprint          _snwprintf
+#define ffx_lib_open(p)     LoadLibraryW(p)
+#define ffx_lib_sym(l, n)   ((void*)GetProcAddress((l), (n)))
+#define ffx_there(p)        (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES)
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+typedef char ffx_ch;
+typedef void* ffx_lib;
+#define FFX_JOIN            "%s/%s"
+#define ffx_sprint          snprintf
+#define ffx_lib_open(p)     dlopen((p), RTLD_NOW | RTLD_LOCAL)
+#define ffx_lib_sym(l, n)   dlsym((l), (n))
+#define ffx_there(p)        (access((p), F_OK) == 0)
+#endif
+
+#if defined(RC_FFX_DX12)
 #define FFX_DLL_UPSCALER L"amd_fidelityfx_upscaler_dx12.dll"
 #define FFX_DLL_LOADER   L"amd_fidelityfx_loader_dx12.dll"
 #define FFX_DLL_FRAMEGEN L"amd_fidelityfx_framegeneration_dx12.dll"
+#elif defined(_WIN32)
+#define FFX_DLL_UPSCALER L"amd_fidelityfx_upscaler_vk.dll"
+#define FFX_DLL_LOADER   L"amd_fidelityfx_loader_vk.dll"
+#define FFX_DLL_FRAMEGEN L"amd_fidelityfx_framegeneration_vk.dll"
+#elif defined(__APPLE__)   /* (ours: the upscaler has the five calls itself, so it is its own loader) */
+#define FFX_DLL_UPSCALER "libamd_fidelityfx_upscaler_vk.dylib"
+#define FFX_DLL_LOADER   FFX_DLL_UPSCALER
+#define FFX_DLL_FRAMEGEN "libamd_fidelityfx_framegeneration_vk.dylib"
+#else
+#define FFX_DLL_UPSCALER "libamd_fidelityfx_upscaler_vk.so"
+#define FFX_DLL_LOADER   FFX_DLL_UPSCALER
+#define FFX_DLL_FRAMEGEN "libamd_fidelityfx_framegeneration_vk.so"
+#endif
 #define FFX_PATH_MAX     1024
 
 static struct {
     int                  load;                /* 0 not tried, 1 loaded, -1 no files */
     unsigned             lgen;                /* ps3_env_gen when the files were not there */
-    wchar_t              miss[FFX_PATH_MAX];  /* the file the load found missing (looked at again, up_appeared) */
+    ffx_ch               miss[FFX_PATH_MAX];  /* the file the load found missing (looked at again, up_appeared) */
     unsigned             mtick;
     PfnFfxCreateContext  create;
     PfnFfxDestroyContext destroy;
@@ -99,7 +153,7 @@ static struct {
     PfnFfxDispatch       dispatch;
     PfnFfxConfigure      configure;           /* (RSX_FG's) */
     int                  fg_want;             /* RSX_FG: load the frame generation DLL too (rsxc_fg.inc) */
-    HMODULE              fg_dll;              /* it, or NULL when it was not there */
+    ffx_lib              fg_dll;              /* it, or NULL when it was not there */
     char                 dir_u8[FFX_PATH_MAX * 3];   /* the DLLs' folder, as the lines say it */
     int                  last_reset;          /* the last run's reset and jitter offset, as FSR got them */
     float                last_jit[2];         /* (RSX_FG's prepare gets the same) */
@@ -115,13 +169,20 @@ static struct {
     /* the creation descriptions stay alive as long as the context does */
     struct ffxCreateContextDescUpscale        cd;
     struct ffxCreateContextDescUpscaleVersion vd;
+#if defined(RC_FFX_DX12)
     struct ffxCreateBackendDX12Desc           bd;
+#else
+    struct ffxCreateBackendVKDesc             bd;
+    VkDeviceContext      vdc;                 /* the device as AMD's Vulkan backend takes it (ffx_vk_dev) */
+#endif
     struct ffxOverrideVersion                 ov;
     gpu_pipeline         lin, out[2];         /* out: RGBA8 and FP16 T */
+    gpu_pipeline         dep;                 /* (Vulkan: the depth's copy) */
     int                  pfail;
-    gpu_texture          tex[2];              /* lin (a target, the render size), out (a storage image, the output size) */
-    gpu_view             lin_rtv;
-    gpu_state            st[2];
+    gpu_texture          tex[3];              /* lin (a target, the render size), out (a storage image, the output size);
+                                               * Vulkan: the depth's copy (R32F, the render size) */
+    gpu_view             lin_rtv, dep_rtv;
+    gpu_state            st[3];
     u32                  tw, th, tow, toh;
     int                  tmade;
     int                  lvalid;              /* the last FSR run's sizes and format are known */
@@ -171,11 +232,54 @@ static const char rsx_ffx_src[] =
     "    return float4(lin_to_srgb(saturate(c)), 1.0);\n"
     "}\n";
 
+#if defined(RC_FFX_VK)
+/* Vulkan's depth copy: t0 the depth (pass 1's table), into an R32F target. */
+static const char rsx_ffx_dep_src[] =
+    "Texture2D<float4> t0 : register(t0);\n"
+    "float4 vs_main(uint id : SV_VertexID) : SV_Position\n"
+    "{\n"
+    "    const float2 t = float2((id << 1) & 2, id & 2);\n"
+    "    return float4(t * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+    "}\n"
+    "float4 ps_dep(float4 pos : SV_Position) : SV_Target\n"
+    "{\n"
+    "    return t0.Load(int3(int2(pos.xy), 0)).rrrr;\n"
+    "}\n";
+#endif
+
+#if defined(_WIN32)
 static void ffx_utf8(const wchar_t* w, char* out, size_t cap)
 {
     out[0] = 0;
     if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL) <= 0) out[0] = 0;
 }
+#define ffx_path_u8 ffx_utf8
+#else
+/* AMD's messages are wide strings everywhere (UTF-32 here). */
+static void ffx_utf8(const wchar_t* w, char* out, size_t cap)
+{
+    size_t o = 0;
+    for (; w && *w; w++) {
+        const unsigned long c = (unsigned long)*w;
+        unsigned char u[4];
+        size_t n;
+        if (c < 0x80ul) { u[0] = (unsigned char)c; n = 1; }
+        else if (c < 0x800ul) { u[0] = (unsigned char)(0xC0 | (c >> 6)); u[1] = (unsigned char)(0x80 | (c & 0x3F)); n = 2; }
+        else if (c < 0x10000ul) {
+            u[0] = (unsigned char)(0xE0 | (c >> 12)); u[1] = (unsigned char)(0x80 | ((c >> 6) & 0x3F));
+            u[2] = (unsigned char)(0x80 | (c & 0x3F)); n = 3;
+        } else if (c < 0x110000ul) {
+            u[0] = (unsigned char)(0xF0 | (c >> 18)); u[1] = (unsigned char)(0x80 | ((c >> 12) & 0x3F));
+            u[2] = (unsigned char)(0x80 | ((c >> 6) & 0x3F)); u[3] = (unsigned char)(0x80 | (c & 0x3F)); n = 4;
+        } else continue;
+        if (o + n >= cap) break;
+        memcpy(out + o, u, n);
+        o += n;
+    }
+    out[o] = 0;
+}
+static void ffx_path_u8(const char* p, char* out, size_t cap) { snprintf(out, cap, "%s", p); }
+#endif
 
 /* AMD's own messages (warnings and errors from its runtime), at most 20 lines. */
 static void ffx_msg(uint32_t type, const wchar_t* m)
@@ -190,18 +294,19 @@ static void ffx_msg(uint32_t type, const wchar_t* m)
 /* A file a load found missing, now there (looked at once a second at most): a download that finished moves the
  * engine on without a setenv, and the reason the menu shows (FILES) goes with the load that works. Cleared when it
  * says yes, so a file that is there but does not load is not tried again every second. */
-static int up_appeared(wchar_t* path, unsigned* tick)
+static int up_appeared(ffx_ch* path, unsigned* tick)
 {
     if (!path[0]) return 0;
     const unsigned now = (unsigned)GetTickCount();
     if (*tick && (unsigned)(now - *tick) < 1000u) return 0;
     *tick = now | 1u;
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!ffx_there(path)) return 0;
     path[0] = 0;
     return 1;
 }
 
 /* The DLLs' folder: RSX_FFX_DIR, or "ffx" beside the executable (no trailing slash; empty when there is none). */
+#if defined(_WIN32)
 static void ffx_dir(wchar_t* dir)
 {
     dir[0] = 0;
@@ -220,6 +325,32 @@ static void ffx_dir(wchar_t* dir)
     }
     for (size_t n = wcslen(dir); n > 1 && (dir[n - 1] == L'\\' || dir[n - 1] == L'/'); n--) dir[n - 1] = 0;
 }
+#else
+static void ffx_dir(char* dir)
+{
+    dir[0] = 0;
+    const char* e = getenv("RSX_FFX_DIR");
+    if (e && *e) {
+        snprintf(dir, FFX_PATH_MAX, "%s", e);
+    } else {
+        char exe[FFX_PATH_MAX];
+        int ok = 0;
+#if defined(__APPLE__)
+        uint32_t sz = (uint32_t)sizeof exe;
+        ok = _NSGetExecutablePath(exe, &sz) == 0;
+#else
+        const ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        if (n > 0) { exe[n] = 0; ok = 1; }
+#endif
+        char* sl = ok ? strrchr(exe, '/') : NULL;
+        if (sl) {
+            *sl = 0;
+            if (strlen(exe) + 5 < FFX_PATH_MAX) snprintf(dir, FFX_PATH_MAX, "%s/ffx", exe);
+        }
+    }
+    for (size_t n = strlen(dir); n > 1 && dir[n - 1] == '/'; n--) dir[n - 1] = 0;
+}
+#endif
 
 /* The frame generation DLL, when it is not loaded yet (RSX_FG). ffx_load has it loaded before the loader (the
  * loader finds a module already there); a start with RSX_FG off loads the loader without it, and a later
@@ -227,12 +358,12 @@ static void ffx_dir(wchar_t* dir)
 static void ffx_fg_load(void)
 {
     if (s_ffx.fg_dll) return;
-    wchar_t dir[FFX_PATH_MAX], path[FFX_PATH_MAX];
+    ffx_ch dir[FFX_PATH_MAX], path[FFX_PATH_MAX];
     ffx_dir(dir);
     if (!dir[0]) return;
-    _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_FRAMEGEN);
+    ffx_sprint(path, FFX_PATH_MAX, FFX_JOIN, dir, FFX_DLL_FRAMEGEN);
     path[FFX_PATH_MAX - 1] = 0;
-    s_ffx.fg_dll = LoadLibraryW(path);
+    s_ffx.fg_dll = ffx_lib_open(path);
 }
 
 /* The DLLs, once: 1 when the four calls are there. */
@@ -243,35 +374,35 @@ static int ffx_load(void)
     if (s_ffx.load) return s_ffx.load > 0;
     s_ffx.load = -1;
     s_ffx.lgen = ps3_env_gen;
-    wchar_t dir[FFX_PATH_MAX];
+    ffx_ch dir[FFX_PATH_MAX];
     ffx_dir(dir);
-    HMODULE ld = NULL;
-    ffx_utf8(dir, s_ffx.dir_u8, sizeof s_ffx.dir_u8);
+    ffx_lib ld = NULL;
+    ffx_path_u8(dir, s_ffx.dir_u8, sizeof s_ffx.dir_u8);
     if (dir[0]) {
-        wchar_t path[FFX_PATH_MAX];
-        _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_UPSCALER);
+        ffx_ch path[FFX_PATH_MAX];
+        ffx_sprint(path, FFX_PATH_MAX, FFX_JOIN, dir, FFX_DLL_UPSCALER);
         path[FFX_PATH_MAX - 1] = 0;
-        const HMODULE up = LoadLibraryW(path);   /* first: the loader then finds the module loaded */
+        const ffx_lib up = ffx_lib_open(path);   /* first: the loader then finds the module loaded */
         if (up && s_ffx.fg_want) ffx_fg_load();   /* (RSX_FG: the same, for frame generation) */
-        _snwprintf(path, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_LOADER);
+        ffx_sprint(path, FFX_PATH_MAX, FFX_JOIN, dir, FFX_DLL_LOADER);
         path[FFX_PATH_MAX - 1] = 0;
-        if (up) ld = LoadLibraryW(path);
+        if (up) ld = ffx_lib_open(path);
     }
     if (ld) {
-        s_ffx.create   = (PfnFfxCreateContext)(void*)GetProcAddress(ld, "ffxCreateContext");
-        s_ffx.destroy  = (PfnFfxDestroyContext)(void*)GetProcAddress(ld, "ffxDestroyContext");
-        s_ffx.query    = (PfnFfxQuery)(void*)GetProcAddress(ld, "ffxQuery");
-        s_ffx.dispatch = (PfnFfxDispatch)(void*)GetProcAddress(ld, "ffxDispatch");
-        s_ffx.configure = (PfnFfxConfigure)(void*)GetProcAddress(ld, "ffxConfigure");
+        s_ffx.create   = (PfnFfxCreateContext)ffx_lib_sym(ld, "ffxCreateContext");
+        s_ffx.destroy  = (PfnFfxDestroyContext)ffx_lib_sym(ld, "ffxDestroyContext");
+        s_ffx.query    = (PfnFfxQuery)ffx_lib_sym(ld, "ffxQuery");
+        s_ffx.dispatch = (PfnFfxDispatch)ffx_lib_sym(ld, "ffxDispatch");
+        s_ffx.configure = (PfnFfxConfigure)ffx_lib_sym(ld, "ffxConfigure");
     }
     if (!ld || !s_ffx.create || !s_ffx.destroy || !s_ffx.query || !s_ffx.dispatch) {
         char u[FFX_PATH_MAX * 3];
-        ffx_utf8(dir, u, sizeof u);
+        ffx_path_u8(dir, u, sizeof u);
         printf("[FSR] no AMD FidelityFX files in %s: TAA instead\n", u);
         s_up_why_fsr = UP_WHY_FILES;
-        _snwprintf(s_ffx.miss, FFX_PATH_MAX, L"%ls\\%ls", dir, FFX_DLL_LOADER);
+        ffx_sprint(s_ffx.miss, FFX_PATH_MAX, FFX_JOIN, dir, FFX_DLL_LOADER);
         s_ffx.miss[FFX_PATH_MAX - 1] = 0;
-        if (GetFileAttributesW(s_ffx.miss) != INVALID_FILE_ATTRIBUTES) s_ffx.miss[0] = 0;   /* there, but not loading */
+        if (ffx_there(s_ffx.miss)) s_ffx.miss[0] = 0;   /* there, but not loading */
         s_ffx.mtick = (unsigned)GetTickCount() | 1u;
         return 0;
     }
@@ -387,9 +518,15 @@ static int ffx_context(void* dev, u32 w, u32 h, u32 ow, u32 oh, u32 fl)
     s_ffx.vd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
     s_ffx.vd.header.pNext = &s_ffx.bd.header;
     s_ffx.vd.version = FFX_UPSCALER_VERSION;
+#if defined(RC_FFX_DX12)
     s_ffx.bd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     s_ffx.bd.header.pNext = &s_ffx.ov.header;
     s_ffx.bd.device = (ID3D12Device*)dev;
+#else
+    s_ffx.bd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    s_ffx.bd.header.pNext = &s_ffx.ov.header;
+    s_ffx.bd.deviceContext = *(const VkDeviceContext*)dev;
+#endif
     s_ffx.ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
     s_ffx.ov.versionId = s_ffx.ver_id;
     ffxContext ctx = NULL;
@@ -414,7 +551,11 @@ static int ffx_context(void* dev, u32 w, u32 h, u32 ow, u32 oh, u32 fl)
  * these are FSR's: lin, and out for an RGBA8 and an FP16 T. */
 static int ffx_ready(void)
 {
+#if defined(RC_FFX_VK)
+    if (s_ffx.lin.v && s_ffx.out[0].v && s_ffx.out[1].v && s_ffx.dep.v) return 1;
+#else
     if (s_ffx.lin.v && s_ffx.out[0].v && s_ffx.out[1].v) return 1;
+#endif
     if (s_ffx.pfail || !s_rc_dev || !GPU_VALID(s_taa.lay3) || !GPU_VALID(s_taa.lay1)) return 0;
     s_ffx.pfail = 1;   /* until it is made */
     gpu_layout_desc l3, l1;
@@ -439,7 +580,24 @@ static int ffx_ready(void)
     }
     sc_shader_drop(&vs3); sc_shader_drop(&vs1);
     sc_shader_drop(&pl); sc_shader_drop(&po);
-    if (!s_ffx.lin.v || !s_ffx.out[0].v || !s_ffx.out[1].v) {
+#if defined(RC_FFX_VK)
+    if (ok && !s_ffx.dep.v) {
+        const size_t nd = sizeof rsx_ffx_dep_src - 1;
+        gpu_shader dv = sc_shader_for(&l3, GPU_SC_VS, rsx_ffx_dep_src, nd, "rsx_ffx_dep", "vs_main", fl);
+        gpu_shader dp = {0};
+        if (GPU_VALID(dv)) dp = sc_shader_for(&l3, GPU_SC_PS, rsx_ffx_dep_src, nd, "rsx_ffx_dep", "ps_dep", fl);
+        if (GPU_VALID(dv) && GPU_VALID(dp)) {
+            gpu_pipeline_desc pd;
+            pass_desc(&pd, s_taa.lay3, dv, dp, GPU_FORMAT_R32_FLOAT, GPU_WRITE_ALL, 1);
+            s_ffx.dep = rc_pipeline(&pd, NULL);
+        } else {
+            printf("[FSR] shader compile failed: %s\n", sc_msg("?"));
+        }
+        sc_shader_drop(&dv); sc_shader_drop(&dp);
+    }
+    if (!s_ffx.dep.v) ok = 0;
+#endif
+    if (!ok || !s_ffx.lin.v || !s_ffx.out[0].v || !s_ffx.out[1].v) {
         printf("[FSR] the passes could not be made: TAA instead\n");
         s_up_why_fsr = UP_WHY_START;
         return 0;
@@ -454,15 +612,16 @@ static int ffx_tex_make(int i, u32 w, u32 h)
 {
     rc_grave_tex(&s_ffx.tex[i]);   /* the open list may still use it (its view goes with it) */
     if (i == 0) s_ffx.lin_rtv.id = 0;
+    if (i == 2) s_ffx.dep_rtv.id = 0;
     gpu_texture_desc td;
     memset(&td, 0, sizeof td);
     td.width = w; td.height = h; td.layers = 1; td.mips = 1;
-    td.format = TAA_FMT;
+    td.format = i == 2 ? GPU_FORMAT_R32_FLOAT : TAA_FMT;
     td.samples = 1;
-    if (i == 0) {
+    if (i != 1) {
         td.use = GPU_USE_RT | GPU_USE_SAMPLED;
         td.state = GPU_STATE_RENDER_TARGET;
-        td.clear_format = TAA_FMT;
+        td.clear_format = td.format;
     } else {
         td.use = GPU_USE_STORAGE | GPU_USE_SAMPLED;
         td.state = GPU_STATE_PIXEL_SHADER_RESOURCE;
@@ -470,13 +629,14 @@ static int ffx_tex_make(int i, u32 w, u32 h)
     s_ffx.tex[i] = gpu_texture_create(s_rc_dev, &td);
     if (!GPU_VALID(s_ffx.tex[i])) return 0;
     s_ffx.st[i] = td.state;
-    if (i == 0) {
+    if (i != 1) {
         gpu_view_desc rv;
         memset(&rv, 0, sizeof rv);
-        rv.texture = s_ffx.tex[0];
+        rv.texture = s_ffx.tex[i];
         rv.kind = GPU_VIEW_RTV;
-        s_ffx.lin_rtv = gpu_view_get(s_rc_dev, &rv);
-        return s_ffx.lin_rtv.id != 0;
+        gpu_view* const v = i == 0 ? &s_ffx.lin_rtv : &s_ffx.dep_rtv;
+        *v = gpu_view_get(s_rc_dev, &rv);
+        return v->id != 0;
     }
     return 1;
 }
@@ -489,6 +649,9 @@ static int ffx_targets(u32 w, u32 h, u32 ow, u32 oh)
     s_ffx.tw = w; s_ffx.th = h; s_ffx.tow = ow; s_ffx.toh = oh;
     s_ffx.lvalid = 0;
     s_ffx.tmade = ffx_tex_make(0, w, h) && ffx_tex_make(1, ow, oh);
+#if defined(RC_FFX_VK)
+    if (s_ffx.tmade) s_ffx.tmade = ffx_tex_make(2, w, h);
+#endif
     if (!s_ffx.tmade) { printf("[FSR] no %ux%u -> %ux%u targets: TAA instead\n", w, h, ow, oh); s_up_why_fsr = UP_WHY_START; }
     return s_ffx.tmade;
 }
@@ -520,7 +683,7 @@ static u32 ffx_state_of(gpu_state s)
  * resource, by hand: that helper is C++). fmt is the FFX surface format of
  * what we made; FSR's D3D12 backend takes the real one from the resource
  * (patchDxgiFormatWithFfxUsage), so a typeless depth may say R32_FLOAT. */
-static struct FfxApiResource ffx_res(void* res, u32 fmt, u32 w, u32 h, u32 usage, gpu_state st)
+static struct FfxApiResource ffx_res_as(void* res, u32 fmt, u32 w, u32 h, u32 usage, u32 ffx_st)
 {
     struct FfxApiResource r;
     memset(&r, 0, sizeof r);
@@ -533,9 +696,25 @@ static struct FfxApiResource ffx_res(void* res, u32 fmt, u32 w, u32 h, u32 usage
     r.description.mipCount = 1;
     r.description.flags = FFX_API_RESOURCE_FLAGS_NONE;
     r.description.usage = usage;
-    r.state = ffx_state_of(st);
+    r.state = ffx_st;
     return r;
 }
+
+static struct FfxApiResource ffx_res(void* res, u32 fmt, u32 w, u32 h, u32 usage, gpu_state st)
+{
+    return ffx_res_as(res, fmt, w, h, usage, ffx_state_of(st));
+}
+
+#if defined(RC_FFX_VK)
+/* The device as AMD's Vulkan backend takes it; NULL when the renderer cannot say. */
+static void* ffx_vk_dev(void)
+{
+    s_ffx.vdc.vkDevice = (VkDevice)gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+    s_ffx.vdc.vkPhysicalDevice = (VkPhysicalDevice)gpu_native(s_rc_dev, GPU_NATIVE_ADAPTER, 0);
+    s_ffx.vdc.vkDeviceProcAddr = (PFN_vkGetDeviceProcAddr)(uintptr_t)gpu_native(s_rc_dev, GPU_NATIVE_PROC, 0);
+    return s_ffx.vdc.vkDevice && s_ffx.vdc.vkPhysicalDevice && s_ffx.vdc.vkDeviceProcAddr ? (void*)&s_ffx.vdc : NULL;
+}
+#endif
 
 static float ffx_knob_sharp(void)
 {
@@ -592,7 +771,11 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     if (!up_rule_sizes_ok(w, h, uw, uh)) return 0;   /* (a render size past the output: none is made; TAA runs, no failure kept) */
     if (s_ffx.dfail && (s_ffx.dw != w || s_ffx.dh != h || s_ffx.dow != uw || s_ffx.doh != uh)) s_ffx.dfail = 0;
     if (s_ffx.dfail) return 0;
+#if defined(RC_FFX_DX12)
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
+#else
+    void* const dev = ffx_vk_dev();
+#endif
     if (!dev || !ffx_version(dev) || !ffx_ready() || !ffx_targets(w, h, uw, uh) ||
         !ffx_context(dev, w, h, uw, uh, ffx_ctx_flags(sc, fp16)))
         return 0;
@@ -600,9 +783,14 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     void* const res_lin = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[0].id);
     void* const res_out = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[1].id);
     void* const res_mot = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_taa.tex[0].id);
+#if defined(RC_FFX_DX12)
     void* const res_dep = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_zeta[sc->z].tex.id);
     void* const cmdl = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)s_rc_cmd);
     if (!res_lin || !res_out || !res_mot || !res_dep || !cmdl) return 0;
+#else
+    void* const res_dep = gpu_native(s_rc_dev, GPU_NATIVE_TEXTURE, s_ffx.tex[2].id);   /* (the depth's copy) */
+    if (!res_lin || !res_out || !res_mot || !res_dep || !s_rc_cmd) return 0;
+#endif
 
     static unsigned gen;
     static float sharp = 0.5f, jsign = 1.0f;
@@ -642,6 +830,19 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     memset(km, 0, sizeof km);
     taa_motion_pass(sc, r, !reset, vel, 4u, mv_m, at3, km);
     mvs_note(w, h, reset, vel);
+#if defined(RC_FFX_VK)
+    /* 2b. the depth's copy (pass 1's table: t0 the depth), then every input readable by FSR's compute shaders and
+     * out writable (layouts both sides agree on). */
+    ffx_state(c, 2, GPU_STATE_RENDER_TARGET);
+    taa_draw(c, s_ffx.dep_rtv, w, h, s_taa.lay3, s_ffx.dep, at3, k);
+    {
+        const gpu_state rd = GPU_STATE_NON_PIXEL_SHADER_RESOURCE | GPU_STATE_PIXEL_SHADER_RESOURCE;
+        ffx_state(c, 0, rd);
+        ffx_state(c, 2, rd);
+        taa_state(c, 0, rd);
+        ffx_state(c, 1, GPU_STATE_UNORDERED_ACCESS);
+    }
+#endif
 
     /* 3. FSR. lin, the motion, the depth and out are shader resources now (out
      * always is: FSR gives it back as it takes it). */
@@ -658,6 +859,7 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     struct ffxDispatchDescUpscale dd;
     memset(&dd, 0, sizeof dd);
     dd.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+#if defined(RC_FFX_DX12)
     dd.commandList = cmdl;
     dd.color = ffx_res(res_lin, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, w, h, FFX_API_RESOURCE_USAGE_READ_ONLY,
                        s_ffx.st[0]);
@@ -667,6 +869,16 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
                                FFX_API_RESOURCE_USAGE_READ_ONLY, s_taa.st[0]);
     dd.output = ffx_res(res_out, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, uw, uh, FFX_API_RESOURCE_USAGE_UAV,
                         s_ffx.st[1]);
+#else
+    dd.color = ffx_res_as(res_lin, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, w, h, FFX_API_RESOURCE_USAGE_READ_ONLY,
+                          FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    dd.depth = ffx_res_as(res_dep, FFX_API_SURFACE_FORMAT_R32_FLOAT, w, h, FFX_API_RESOURCE_USAGE_READ_ONLY,
+                          FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    dd.motionVectors = ffx_res_as(res_mot, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, w, h,
+                                  FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    dd.output = ffx_res_as(res_out, FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT, uw, uh, FFX_API_RESOURCE_USAGE_UAV,
+                           FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+#endif
     dd.jitterOffset.x = jo[0] * jsign;
     dd.jitterOffset.y = jo[1] * jsign;
     s_ffx.last_jit[0] = dd.jitterOffset.x;
@@ -689,7 +901,13 @@ static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* m
     dd.cameraFovAngleVertical = sc->fy > 0.0f ? 2.0f * atanf(1.0f / sc->fy) : 1.0f;
     dd.viewSpaceToMetersFactor = 1.0f;
     dd.flags = 0;
+#if defined(RC_FFX_VK)
+    dd.commandList = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)c);   /* (last: the pass ends, held barriers go) */
+#endif
     const ffxReturnCode_t rc = s_ffx.dispatch(&s_ffx.ctx, &dd.header);
+#if defined(RC_FFX_VK)
+    ffx_state(c, 1, GPU_STATE_PIXEL_SHADER_RESOURCE);   /* (FSR's writes, for the out pass) */
+#endif
     ffx_count(reset, rc != FFX_API_RETURN_OK);
     if (rc != FFX_API_RETURN_OK) {
         static int said;
@@ -752,13 +970,26 @@ static void up_land(gpu_cmd* c, int t)
     taa_draw(c, r->rtv, r->hw, r->hh, s_taa.lay1, s_ffx.out[s_up.fp16], at1, k);
 }
 
-#else  /* !_WIN32 */
+/* RSX_UPSCALE: FSR loaded, with no failed context, dispatch or pass (up_engine_ok, rsxc_dlss.inc). */
+static int ffx_engine_ok(void)
+{
+    return rc_be_ffx && s_ffx.load > 0 && s_ffx.ver >= 0 && !s_ffx.dfail && !s_ffx.xfail && !s_ffx.pfail &&
+           (!s_ffx.tw || s_ffx.tmade);
+}
+static int ffx_engine_tried(void) { return s_ffx.load != 0; }
+static void ffx_forget(void) { s_ffx.lvalid = 0; }
+
+#else  /* neither RC_FFX_DX12 nor RC_FFX_VK */
+
+static int ffx_engine_ok(void) { return 0; }
+static int ffx_engine_tried(void) { return 1; }
+static void ffx_forget(void) {}
 
 static int ffx_run(const SceneCam* sc, u32 par, const float* jit, const float* mv_m, int mv_far, int vel, int hok,
                    u32 ow, u32 oh)
 {
     (void)sc; (void)par; (void)jit; (void)mv_m; (void)mv_far; (void)vel; (void)hok; (void)ow; (void)oh;
-    return rc_be_ffx && 0;   /* (FidelityFX's D3D12 DLLs: Windows only) */
+    return rc_be_ffx && 0;   /* (no FidelityFX backend for this renderer) */
 }
 
 static void up_land(gpu_cmd* c, int t) { (void)c; (void)t; s_up.pend = 0; }

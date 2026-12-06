@@ -686,12 +686,14 @@ enum {
     GPU_NATIVE_QUEUE = 1,     /* ID3D12CommandQueue* / VkQueue */
     GPU_NATIVE_ADAPTER = 2,   /* IDXGIAdapter1* / VkPhysicalDevice */
     GPU_NATIVE_INSTANCE = 3,  /* IDXGIFactory* / VkInstance */
-    GPU_NATIVE_CMD = 4,       /* handle (uintptr_t)gpu_cmd*: ID3D12GraphicsCommandList* / VkCommandBuffer */
+    GPU_NATIVE_CMD = 4,       /* handle (uintptr_t)gpu_cmd*: ID3D12GraphicsCommandList* / VkCommandBuffer (Vulkan:
+                               * the pass is ended and held barriers sent, so ask right before recording into it) */
     GPU_NATIVE_BUFFER = 5,    /* handle gpu_buffer.id: ID3D12Resource* / VkBuffer */
     GPU_NATIVE_TEXTURE = 6,   /* handle gpu_texture.id: ID3D12Resource* / VkImage */
     GPU_NATIVE_LAYOUT = 7,    /* handle gpu_layout.id: ID3D12RootSignature* / VkPipelineLayout */
     GPU_NATIVE_SWAPCHAIN = 8, /* handle gpu_swapchain.id: IDXGISwapChain3* / VkSwapchainKHR */
-    GPU_NATIVE_PIPELINE = 9   /* handle gpu_pipeline.v: ID3D12PipelineState* / VkPipeline */
+    GPU_NATIVE_PIPELINE = 9,  /* handle gpu_pipeline.v: ID3D12PipelineState* / VkPipeline */
+    GPU_NATIVE_PROC = 10      /* NULL / PFN_vkGetDeviceProcAddr (for a library that takes the device's calls) */
 };
 
 /* Creating a device. Each backend has its own create function (below). */
