@@ -385,6 +385,9 @@ EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
     NVSDK_NGX_Resource_VK bb = res(&e->backbuffer, false), depth = res(&e->depth, false), mv = res(&e->motion, false),
                           out = res(&e->out, true), hl = res(&e->hudless, false);
     const int has_hl = e->hudless.image != 0;
+    const int rect = e->rect_w && e->rect_h;   /* (the picture's rectangle, else the whole back buffer) */
+    const unsigned rx = rect ? e->rect_x : 0, ry = rect ? e->rect_y : 0;
+    const unsigned rw = rect ? e->rect_w : e->backbuffer.w, rh = rect ? e->rect_h : e->backbuffer.h;
     NVSDK_NGX_Parameter* p = g_fg_params;
     /* the resources (the helper's required and optional ones; ours are the first four) */
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_Backbuffer, &bb);
@@ -452,8 +455,8 @@ EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
            NVSDK_NGX_DLSSG_Parameter_DepthSubrectWidth, NVSDK_NGX_DLSSG_Parameter_DepthSubrectHeight, 0, 0,
            e->depth.w, e->depth.h);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectBaseY,
-           NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight, 0, 0,
-           has_hl ? e->hudless.w : 0, has_hl ? e->hudless.h : 0);
+           NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectWidth, NVSDK_NGX_DLSSG_Parameter_HUDLessSubrectHeight,
+           has_hl ? rx : 0, has_hl ? ry : 0, has_hl ? rw : 0, has_hl ? rh : 0);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_UISubrectBaseX, NVSDK_NGX_DLSSG_Parameter_UISubrectBaseY,
            NVSDK_NGX_DLSSG_Parameter_UISubrectWidth, NVSDK_NGX_DLSSG_Parameter_UISubrectHeight, 0, 0, 0, 0);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_UIAlphaSubrectBaseY,
@@ -468,10 +471,10 @@ EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
     NVSDK_NGX_Parameter_SetF(p, NVSDK_NGX_DLSSG_Parameter_MinRelativeLinearDepthObjectSeparation, 40.0f);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectBaseY,
            NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectWidth, NVSDK_NGX_DLSSG_Parameter_InputBackbufferSubrectHeight,
-           0, 0, e->backbuffer.w, e->backbuffer.h);
+           rx, ry, rw, rh);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseX,
            NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectBaseY, NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectWidth,
-           NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight, 0, 0, e->out.w, e->out.h);
+           NVSDK_NGX_DLSSG_Parameter_OutputInterpolatedSubrectHeight, rx, ry, rw, rh);
     set_xy(p, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseX, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectBaseY,
            NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectWidth, NVSDK_NGX_DLSSG_Parameter_OutputRealSubrectHeight, 0, 0, 0, 0);
 
