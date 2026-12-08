@@ -43,6 +43,7 @@ static NVSDK_NGX_Parameter* g_sr_params;
 static unsigned             g_preset;
 static NVSDK_NGX_Handle*    g_fg;
 static NVSDK_NGX_Parameter* g_fg_params;
+static unsigned             g_fg_count; /* the frames made between two backbuffers at most (NGX's MultiFrameCountMax) */
 static char                 g_why[128];
 
 static void zero(void* p, unsigned n)
@@ -208,6 +209,11 @@ EXPORT unsigned des_dlss_vk_init(void* instance, void* pd, void* device, void* g
     NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_FrameGeneration_Available, &fg);
     NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_FrameGeneration_NeedsUpdatedDriver, &fg_need);
     NVSDK_NGX_Parameter_GetI(caps, NVSDK_NGX_Parameter_FrameGeneration_FeatureInitResult, &fg_init);
+    /* (NVIDIA's guide: not set, or under 1, is 1; 3 is 4x) */
+    unsigned fg_count = 0;
+    if (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(caps, NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &fg_count)))
+        fg_count = 0;
+    g_fg_count = fg_count > 1 ? fg_count : 1;
     NVSDK_NGX_VULKAN_DestroyParameters(caps);
     g_avail = (feature_ok(0, sr, sr_need, sr_init) ? DES_DLSS_VK_SR : 0u) |
               (feature_ok(1, fg, fg_need, fg_init) ? DES_DLSS_VK_FG : 0u);
@@ -378,10 +384,20 @@ static void set_xy(NVSDK_NGX_Parameter* p, const char* x, const char* y, const c
     NVSDK_NGX_Parameter_SetUI(p, h, sh);
 }
 
+EXPORT int des_dlssg_vk_most(void)
+{
+    return (g_avail & DES_DLSS_VK_FG) ? (int)g_fg_count + 1 : 0;
+}
+
 EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
 {
     if (!g_fg || !g_fg_params) { why_only("no frame generation feature"); return 0; }
-    if (e->size < sizeof(DesDlssgVkEval)) { why_only("DesDlssgVkEval is the wrong size"); return 0; }
+    /* (a caller from before multi_count has the struct up to it: one made frame) */
+    if (e->size < offsetof(DesDlssgVkEval, multi_count)) { why_only("DesDlssgVkEval is the wrong size"); return 0; }
+    const int multi = e->size >= sizeof(DesDlssgVkEval);
+    const unsigned count = multi && e->multi_count ? e->multi_count : 1u;
+    const unsigned index = multi && e->multi_index ? e->multi_index : 1u;
+    if (count > g_fg_count || index > count) { why_only("more made frames asked for than the card makes"); return 0; }
     NVSDK_NGX_Resource_VK bb = res(&e->backbuffer, false), depth = res(&e->depth, false), mv = res(&e->motion, false),
                           out = res(&e->out, true), hl = res(&e->hudless, false);
     const int has_hl = e->hudless.image != 0;
@@ -401,9 +417,9 @@ EXPORT int des_dlssg_vk_eval(const DesDlssgVkEval* e)
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_OutputReal, 0);
     NVSDK_NGX_Parameter_SetVoidPointer(p, NVSDK_NGX_DLSSG_Parameter_OutputDisableInterpolation, 0);
 
-    /* the optional parameters: one made frame (count 1, index 1), our camera, NVIDIA's defaults for the rest */
-    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, 1);
-    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, 1);
+    /* the optional parameters: which made frame of how many, our camera, NVIDIA's defaults for the rest */
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_MultiFrameCount, count);
+    NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_DLSSG_Parameter_MultiFrameIndex, index);
     static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     copy(g_view_to_clip, e->view_to_clip, sizeof g_view_to_clip);
     copy(g_clip_to_view, e->clip_to_view, sizeof g_clip_to_view);
