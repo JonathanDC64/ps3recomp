@@ -1690,6 +1690,19 @@ static void dred_list(const void* list, uint32_t count, const UINT* lastp,
 /* On the first device removal, with GPU_DEVICE_BREADCRUMBS: the reason, the
  * command history around the last completed breadcrumb, and the page-fault
  * address. Today's dred_report, once per device. */
+/* (Reflex on D3D12 comes through Streamline, rsxc_fg.inc) */
+static int d12_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out)
+{
+    (void)d; (void)sc; (void)op; (void)a; (void)b; (void)out;
+    return 1;
+}
+
+static int d12_swap_images(gpu_device* d, gpu_swapchain sc, uint32_t count)
+{
+    (void)d; (void)sc; (void)count;
+    return 1;
+}
+
 static void d12_fault_report(gpu_device* d, const char* where)
 {
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);

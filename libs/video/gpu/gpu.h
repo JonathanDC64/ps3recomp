@@ -326,6 +326,9 @@ enum {
     GPU_CAP_DEVICE_FAULT        = 1u << 21,   /* gpu_fault_report says where a lost device was */
     GPU_CAP_BREADCRUMBS         = 1u << 22,   /* gpu_cmd_marker's text survives a lost device */
     GPU_CAP_UNUSED_ATTACHMENTS  = 1u << 23,   /* a pipeline's targets may differ from the bound ones */
+    GPU_CAP_QUEUE2              = 1u << 25,   /* a second queue (gpu_submit_desc.queue, GPU_PRESENT_QUEUE2): work
+                                               * and presents that do not wait behind the first queue's */
+    GPU_CAP_LOW_LATENCY         = 1u << 26,   /* gpu_swap_latency: NVIDIA Reflex on Vulkan (VK_NV_low_latency2) */
     GPU_CAP_PIPELINES_KEPT      = 1u << 24    /* GPU_PIPELINE_STORE_ONLY's pipelines are kept for the draw that
                                                * asks for the same one: the cache keeps no compiled code from
                                                * run to run (a Mac's portability drivers), so the start's
@@ -637,11 +640,37 @@ enum {
 typedef struct gpu_submit_desc {
     gpu_swapchain swapchain;   /* for the two swap chain options */
     uint32_t      flags;       /* GPU_SUBMIT_* */
+    uint32_t      queue;       /* 1: the second queue (GPU_CAP_QUEUE2; else the first); its fences carry
+                                * GPU_FENCE_QUEUE2 and only fence_wait takes them */
+    gpu_fence     wait;        /* not 0: the GPU waits for this fence (either queue's) before the work */
 } gpu_submit_desc;
+#define GPU_FENCE_QUEUE2 (1ull << 62)
 
 /* A swap chain. The window is an HWND on Windows and an SDL_Window* elsewhere. */
 enum { GPU_SWAP_TEARING = 1u << 0 };      /* allow presenting with tearing (GPU_CAP_TEARING) */
 enum { GPU_PRESENT_TEARING = 0x200u };    /* DXGI_PRESENT_ALLOW_TEARING: with interval 0 */
+enum { GPU_PRESENT_QUEUE2 = 0x10000u };
+
+/* gpu_swap_latency's ops (GPU_CAP_LOW_LATENCY: NVIDIA Reflex on Vulkan). */
+enum {
+    GPU_LATENCY_MODE = 0,       /* a: 0 off, 1 on, 2 on with boost; b: the shortest time between frames in us (0: none) */
+    GPU_LATENCY_SLEEP = 1,      /* the driver's sleep asked for; GPU_LATENCY_WAIT waits for its end */
+    GPU_LATENCY_WAIT = 2,       /* up to a us for the sleep's end: 0 ended (or none asked), 1 not yet */
+    GPU_LATENCY_MARKER = 3,     /* a: GPU_LATENCY_SIM_START...; b: the frame's present id */
+    GPU_LATENCY_NEXT_ID = 4,    /* *out: the present id the swap chain's next present gets */
+    GPU_LATENCY_SUBMIT_ID = 5,  /* a: the present id the submits from now on work for (0: none) */
+    GPU_LATENCY_TIMES = 6       /* out[0], out[1]: the latest frame's latency (its start to the GPU's end) and GPU time,
+                                 * in us; 1 when no frame has them yet */
+};
+/* GPU_LATENCY_MARKER's markers (VkLatencyMarkerNV's values). */
+enum {
+    GPU_LATENCY_SIM_START = 0,
+    GPU_LATENCY_SIM_END = 1,
+    GPU_LATENCY_RENDER_START = 2,
+    GPU_LATENCY_RENDER_END = 3,
+    GPU_LATENCY_PRESENT_START = 4,
+    GPU_LATENCY_PRESENT_END = 5
+};   /* present on the second queue (GPU_CAP_QUEUE2 only), after work submitted there */
 typedef struct gpu_swapchain_desc {
     void*      window;
     uint32_t   width, height;
@@ -712,7 +741,10 @@ enum {
     GPU_DEVICE_WARP        = 1u << 3,
     /* Vulkan: the extensions and features NVIDIA's DLSS asks for (rsxc_dlss.inc), on an NVIDIA device that has them
      * all; D3D12 needs none. */
-    GPU_DEVICE_NGX         = 1u << 4
+    GPU_DEVICE_NGX         = 1u << 4,
+    /* Vulkan: NVIDIA Reflex (VK_NV_low_latency2, GPU_CAP_LOW_LATENCY) on an NVIDIA device that has it; its swap
+     * chains are made for it. Nothing changes until gpu_swap_latency sets a mode. */
+    GPU_DEVICE_LOW_LATENCY = 1u << 5
 };
 typedef struct gpu_device_desc {
     uint32_t flags;       /* GPU_DEVICE_* */
@@ -869,6 +901,12 @@ typedef struct gpu_device_desc {
     /* 1 if the window takes the colour space now, with the format DXGI pairs it with (scRGB on RGBA16F, \
      * HDR10 on R10G10B10A2); changes nothing. Off Windows, the core's only word on a display's HDR. */ \
     X(swap_hdr_offered,  R, int,            (gpu_device* d, gpu_swapchain sc, uint32_t colour_space), (d, sc, colour_space)) \
+    /* NVIDIA Reflex on Vulkan (GPU_CAP_LOW_LATENCY), op GPU_LATENCY_*: 0 done, nonzero not (no such cap or swap chain, \
+     * or the call failed). out: what the op hands back (may be NULL for the others). The render thread's. */ \
+    X(swap_latency,      R, int,            (gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out), (d, sc, op, a, b, out)) \
+    /* Vulkan: the least count of images the swap chain is made with (as gpu_swapchain_desc.buffers), from the next \
+     * acquire; 0 done, nonzero not (D3D12: its swap chain keeps its count). The render thread's, between frames. */ \
+    X(swap_images,       R, int,            (gpu_device* d, gpu_swapchain sc, uint32_t count), (d, sc, count)) \
     /* On a lost device, prints what the API says of where the GPU was (DRED, device fault). */ \
     X(fault_report,      V, void,           (gpu_device* d, const char* where), (d, where)) \
     /* The API's own object (GPU_NATIVE_*), for the few things that stay per backend. */ \

@@ -134,6 +134,8 @@ static void wait_until(int64_t t)
  * wait that timed out the gate is off until a present is seen again. Costs
  * nothing below interval 2; at 2-4, one vkWaitForPresentKHR and the wait it
  * is for. */
+static int ll_mode_set(gpu_vk_device* dd, gpu_vk_swap* s);   /* (below: NVIDIA Reflex on Vulkan) */
+
 static void present_gate(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
 {
     if (!(dd->base.caps.bits & GPU_CAP_PRESENT_WAIT) || s->present_id <= s->chain_id0 || !s->period || !s->sc)
@@ -463,6 +465,16 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
         pm.pPresentModes = both;
         ci.pNext = &pm;
     }
+#ifdef VK_NV_low_latency2
+    VkSwapchainLatencyCreateInfoNV lci;   /* (GPU_CAP_LOW_LATENCY: Reflex's modes take only such a swap chain) */
+    memset(&lci, 0, sizeof lci);
+    if (dd->has_low_latency) {
+        lci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+        lci.latencyModeEnable = VK_TRUE;
+        lci.pNext = (void*)ci.pNext;
+        ci.pNext = &lci;
+    }
+#endif
 #ifdef _WIN32
     if (s->excl_held && s->sc) dd->vk.vkReleaseFullScreenExclusiveModeEXT(dd->device, s->sc);   /* (before it is retired) */
     s->excl_held = 0;
@@ -560,6 +572,7 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     s->period = refresh_ticks(s->window);   /* (step VC2: present_gate; a new chain, maybe a new display) */
     s->vblank = 0;
     s->chain_id0 = s->present_id;
+    if (s->ll_mode) ll_mode_set(dd, s);   /* (Reflex's mode is the swap chain's: set again on the new one) */
 #ifdef _WIN32
     s->excl_held = s->excl_app && IsWindowVisible((HWND)s->window) && GetForegroundWindow() == (HWND)s->window
                 && dd->vk.vkAcquireFullScreenExclusiveModeEXT(dd->device, s->sc) == VK_SUCCESS;
@@ -793,6 +806,113 @@ void gpu_vk_swap_submit_sems(gpu_vk_device* dd, const gpu_submit_desc* how, VkSe
     (void)nsig;
 }
 
+/* ---- NVIDIA Reflex on Vulkan (GPU_CAP_LOW_LATENCY, VK_NV_low_latency2) ---- */
+static int ll_mode_set(gpu_vk_device* dd, gpu_vk_swap* s)
+{
+#ifdef VK_NV_low_latency2
+    VkLatencySleepModeInfoNV mi;
+    memset(&mi, 0, sizeof mi);
+    mi.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+    mi.lowLatencyMode = s->ll_mode ? VK_TRUE : VK_FALSE;
+    mi.lowLatencyBoost = s->ll_mode >= 2 ? VK_TRUE : VK_FALSE;
+    mi.minimumIntervalUs = s->ll_mode ? s->ll_us : 0;
+    return dd->vk.vkSetLatencySleepModeNV(dd->device, s->sc, &mi) == VK_SUCCESS ? 0 : 1;
+#else
+    (void)dd; (void)s;
+    return 1;
+#endif
+}
+
+/* gpu_swap_images: the new count from the next acquire's chain_again (nothing when it is the count asked already). */
+int gpu_vk_swap_images(gpu_device* d, gpu_swapchain sc, uint32_t count)
+{
+    gpu_vk_device* const dd = GPU_VK_DEV(d);
+    gpu_vk_swap* const s = swap_of(dd, sc);
+    if (!s || !count) return 1;
+    if (count > GPU_VK_MAX_IMAGES) count = GPU_VK_MAX_IMAGES;
+    if (count == s->buffers) return 0;
+    s->buffers = count;
+    if (s->sc) s->recreate = 1;
+    return 0;
+}
+
+int gpu_vk_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out)
+{
+    gpu_vk_device* const dd = GPU_VK_DEV(d);
+    gpu_vk_swap* const s = swap_of(dd, sc);
+    if (!(dd->base.caps.bits & GPU_CAP_LOW_LATENCY) || !s || dd->lost) return 1;
+#ifdef VK_NV_low_latency2
+    switch (op) {
+    case GPU_LATENCY_MODE:
+        s->ll_mode = a > 2 ? 2u : (uint32_t)a;
+        s->ll_us = b > 1000000 ? 1000000u : (uint32_t)b;
+        return s->sc ? ll_mode_set(dd, s) : 0;   /* (no swap chain while minimized: set on the next) */
+    case GPU_LATENCY_SLEEP: {
+        if (!s->sc || !s->ll_mode) return 1;
+        VkLatencySleepInfoNV li;
+        memset(&li, 0, sizeof li);
+        li.sType = VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV;
+        li.signalSemaphore = dd->ll_sem;
+        li.value = dd->ll_value + 1;
+        if (dd->vk.vkLatencySleepNV(dd->device, s->sc, &li) != VK_SUCCESS) return 1;
+        dd->ll_value++;
+        return 0;
+    }
+    case GPU_LATENCY_WAIT: {
+        VkSemaphoreWaitInfo wi;
+        memset(&wi, 0, sizeof wi);
+        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &dd->ll_sem;
+        wi.pValues = &dd->ll_value;
+        return dd->vk.vkWaitSemaphores(dd->device, &wi, a * 1000ull) == VK_SUCCESS ? 0 : 1;
+    }
+    case GPU_LATENCY_MARKER: {
+        if (!s->sc) return 1;
+        VkSetLatencyMarkerInfoNV mk;
+        memset(&mk, 0, sizeof mk);
+        mk.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
+        mk.presentID = b;
+        mk.marker = (VkLatencyMarkerNV)a;
+        dd->vk.vkSetLatencyMarkerNV(dd->device, s->sc, &mk);
+        return 0;
+    }
+    case GPU_LATENCY_NEXT_ID:
+        if (out) *out = s->present_id + 1;
+        return 0;
+    case GPU_LATENCY_SUBMIT_ID:
+        dd->ll_submit_id = a;
+        return 0;
+    case GPU_LATENCY_TIMES: {
+        if (!s->sc || !out) return 1;
+        VkLatencyTimingsFrameReportNV fr[64];
+        VkGetLatencyMarkerInfoNV gi;
+        memset(fr, 0, sizeof fr);
+        memset(&gi, 0, sizeof gi);
+        for (uint32_t i = 0; i < 64; i++) fr[i].sType = VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV;
+        gi.sType = VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV;
+        gi.timingCount = 64;
+        gi.pTimings = fr;
+        dd->vk.vkGetLatencyTimingsNV(dd->device, s->sc, &gi);
+        for (uint32_t i = gi.timingCount < 64 ? gi.timingCount : 64; i-- > 0;) {   /* (the latest with both ends) */
+            const VkLatencyTimingsFrameReportNV* const f = &fr[i];
+            if (!f->simStartTimeUs || f->gpuRenderEndTimeUs <= f->simStartTimeUs) continue;
+            out[0] = f->gpuRenderEndTimeUs - f->simStartTimeUs;
+            out[1] = f->gpuRenderEndTimeUs > f->gpuRenderStartTimeUs ? f->gpuRenderEndTimeUs - f->gpuRenderStartTimeUs
+                                                                     : 0;
+            return 0;
+        }
+        return 1;
+    }
+    default:
+        return 1;
+    }
+#else
+    (void)op; (void)a; (void)b; (void)out;
+    return 1;
+#endif
+}
+
 /* gpu.h's codes (step VC2): GPU_PRESENTED (out of date and suboptimal too:
  * the next acquire makes it again); GPU_PRESENT_LOST on a lost device;
  * GPU_PRESENT_SURFACE_LOST once the window's surface cannot be made again
@@ -818,7 +938,12 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     }
     if (s->present_fence[idx]) dd->vk.vkResetFences(dd->device, 1, &s->present_fence[idx]);
     const int blit = s->shadow && !s->signalled && shadow_record(dd, s, idx);   /* (step L1) */
-    gpu_vk_lock(&dd->qlock);
+    /* GPU_PRESENT_QUEUE2: the present and its empty submit on the second queue (one on the first would wait for
+     * everything submitted there) */
+    const int q2 = (flags & GPU_PRESENT_QUEUE2) && dd->queue2;
+    VkQueue const queue = q2 ? dd->queue2 : dd->queue;
+    gpu_vk_mutex* const ql = q2 ? &dd->qlock2 : &dd->qlock;
+    gpu_vk_lock(ql);
     if (!s->signalled) {   /* (step VC1: always, gpu_vk_swap_submit_sems says why) */
         VkSemaphoreSubmitInfo w, g;
         VkCommandBufferSubmitInfo cbi;
@@ -841,7 +966,7 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
         si.pCommandBufferInfos = &cbi;
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &g;
-        dd->vk.vkQueueSubmit2(dd->queue, 1, &si, blit ? s->blit_fence[idx] : VK_NULL_HANDLE);
+        dd->vk.vkQueueSubmit2(queue, 1, &si, blit ? s->blit_fence[idx] : VK_NULL_HANDLE);
         s->waited = s->signalled = 1;
     }
     VkPresentInfoKHR pi;
@@ -885,8 +1010,8 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
         *tail = &pf;
         tail = &pf.pNext;
     }
-    const VkResult r = dd->vk.vkQueuePresentKHR(dd->queue, &pi);
-    gpu_vk_unlock(&dd->qlock);
+    const VkResult r = dd->vk.vkQueuePresentKHR(queue, &pi);
+    gpu_vk_unlock(ql);
     s->queued_at = now_ticks();
     s->current = -1;
     const int code = gpu_vk_present_code(r);

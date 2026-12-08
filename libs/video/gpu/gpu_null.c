@@ -3684,6 +3684,18 @@ static uint32_t nl_format_support(gpu_device* d, gpu_format f, uint32_t samples)
     return r;
 }
 
+static int nl_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out)
+{
+    (void)d; (void)sc; (void)op; (void)a; (void)b; (void)out;
+    return 1;
+}
+
+static int nl_swap_images(gpu_device* d, gpu_swapchain sc, uint32_t count)
+{
+    (void)d; (void)sc; (void)count;
+    return 1;
+}
+
 static void nl_fault_report(gpu_device* d, const char* where)
 {
     const uint32_t lost = at_load32(&GPU_NULL_DEV(d)->lost);

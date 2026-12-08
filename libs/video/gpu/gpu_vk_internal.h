@@ -413,6 +413,7 @@ typedef struct gpu_vk_swap {
     uint32_t         waited, signalled;
     uint32_t         stats_misses;     /* swap_stats' waits for a present not yet shown (a test hook) */
     uint64_t         present_id, done_id;
+    uint32_t         ll_mode, ll_us;   /* GPU_LATENCY_MODE as last set (set again on a swap chain made again) */
     int64_t          done_qpc;
     /* Step VC2: the window's surface lost (made again at the next acquire),
      * and given up on (it could not be: GPU_PRESENT_SURFACE_LOST). */
@@ -587,6 +588,7 @@ typedef struct gpu_vk_device {
     uint32_t                   validation;      /* the validation layer is on (RSX_VK_VALIDATION=1) */
     uint32_t                   has_surface, has_host_reset, has_dual_src;
     uint32_t                   has_portability;   /* VK_KHR_portability_subset (a Mac's MoltenVK, KosmicKrisp) */
+    uint32_t                   has_low_latency;   /* VK_NV_low_latency2 (GPU_DEVICE_LOW_LATENCY) */
     uint32_t                   has_ngx;   /* NVIDIA's DLSS extensions and features (GPU_DEVICE_NGX) */
     const char*                dev_ext[48];   /* the device's extensions (GPU_NATIVE_EXTENSION) */
     uint32_t                   n_dev_ext;
@@ -598,6 +600,16 @@ typedef struct gpu_vk_device {
     VkSemaphore                timeline;
     uint64_t                   timeline_value;  /* the last value signalled, under qlock */
     gpu_vk_mutex               qlock;           /* the queue: submits, signals, presents */
+    /* GPU_CAP_QUEUE2: a second queue of the family, with its own timeline (two queues cannot signal one in
+     * order); its fences are values | GPU_FENCE_QUEUE2. */
+    VkQueue                    queue2;
+    VkSemaphore                timeline2;
+    uint64_t                   timeline2_value; /* under qlock2 */
+    gpu_vk_mutex               qlock2;
+    /* GPU_CAP_LOW_LATENCY (VK_NV_low_latency2): the sleep's timeline semaphore and its last value; the present id
+     * the submits work for (GPU_LATENCY_SUBMIT_ID, 0 none) */
+    VkSemaphore                ll_sem;
+    uint64_t                   ll_value, ll_submit_id;
     volatile uint32_t          lost;            /* the first VkResult that said so */
     volatile uint32_t          fault_done;
 
@@ -797,6 +809,8 @@ int           gpu_vk_swap_stats(gpu_device* d, gpu_swapchain sc, gpu_present_sta
 int           gpu_vk_swap_hdr(gpu_device* d, gpu_swapchain sc, uint32_t colour_space, const gpu_hdr_metadata* meta);
 int           gpu_vk_swap_hdr_offered(gpu_device* d, gpu_swapchain sc, uint32_t colour_space);
 /* Under qlock, in a submit: the waits and signals its swap chain options ask. */
+int           gpu_vk_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out);
+int           gpu_vk_swap_images(gpu_device* d, gpu_swapchain sc, uint32_t count);
 void          gpu_vk_swap_submit_sems(gpu_vk_device* dd, const gpu_submit_desc* how, VkSemaphoreSubmitInfo* wait,
                                       uint32_t* nwait, VkSemaphoreSubmitInfo* sig, uint32_t* nsig);
 /* The instance extensions a surface needs here (NULL-terminated). */
