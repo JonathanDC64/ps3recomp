@@ -4,7 +4,8 @@
  *
  * The engines make frames without a swap chain of their own: the window's swap chain stays the renderer's, and the
  * pacing is ours. DLSS frame generation (RSX_FG=2) through the bridge's Vulkan half (des_dlssg_vk_*, one made frame
- * per call, 2x); FSR 3.1's (RSX_FG=1) through AMD's frame generation library with no swap chain of AMD's
+ * per call: 2x, or 3x and 4x where the card makes more, des_dlssg_vk_most); FSR 3.1's (RSX_FG=1, 2x) through AMD's
+ * frame generation library with no swap chain of AMD's
  * (FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY: configure, prepare and the frame generation dispatch, all
  * ours, into M).
  *
@@ -17,7 +18,12 @@
  *   rectangle is copied into S, and S is presented: the made frame shows first. W[k] is due half a game frame later
  *   (the game frames' spacing, smoothed): the idle tick between the game's frames (fg_tick, from rc_overlay_tick)
  *   copies it into the image the renderer took for its next frame, presents it and takes another one. A game frame
- *   that comes while W is still held shows W first (no frame is ever dropped, only shown early).
+ *   that comes while W is still held shows W first (no game frame is ever dropped, only shown early).
+ *   3x and 4x (DLSS's, the amount over 2): the n = amount - 1 frames between N-1 and N are made by n calls, one into
+ *   M and the others into X[] (fgv_make_more, recorded right after the game frame's present, so the first made frame
+ *   waits for none of them, and before the next frame's work changes the inputs). The tick shows X[0], X[1], then
+ *   W[k], each a 1/amount of the game frames' spacing after the one before. A game frame that comes while made frames
+ *   are still held drops them (they are between frames already past) and shows W first.
  * Frames with nothing to make from (no upscaler or TAA ran: menus, loading, a movie; TAA for DLSS's, as on D3D12) are
  * presented as they are.
  * The core's frame slot is never moved by the pacer's presents: they use none of its slots.
@@ -25,8 +31,8 @@
  * Knobs: RSX_FG as on D3D12 (live). RSX_FG_LOG=1: a line every 600 game frames (made, shown late,
  * the spacing). RSX_FG_UNSHOWN=1 (a diagnostic): frames are made for frames that are not presented (a hidden
  * window, RSX_PRESENT=0), so made frames can be measured with nothing shown; RSX_FG_SHOT=<folder>[:<every>] then
- * writes the game frame before, the made frame and the game frame after as BMPs every <every> made frames
- * (default 60), 10 sets at most.
+ * writes the game frame before, the made frames (3x and 4x: two or three) and the game frame after as BMPs every
+ * <every> made frames (default 60), 10 sets at most.
  */
 
 #if defined(RC_FG_VK)
@@ -46,6 +52,7 @@
 #endif
 
 #define FGV_W    2                     /* the game frames held: the one shown late, and the next one's */
+#define FGV_X    2                     /* the made frames after the first (4x: three made, M and X[0], X[1]) */
 #define FGV_SLOT0 (2 * FRAME_COUNT)     /* the pacer's first command recorder */
 enum { FGV_NONE, FGV_FSR, FGV_DLSS };
 
@@ -58,6 +65,7 @@ typedef int  (*FgvEvalFn)(const DesDlssgVkEval*);
 typedef int  (*FgvEvalFn)(const void*);
 #endif
 typedef void (*FgvReleaseFn)(void);
+typedef int  (*FgvMostFn)(void);
 
 static struct {
     int            kind;               /* the engine RSX_FG asks for now (FGV_*) */
@@ -65,6 +73,8 @@ static struct {
     FgvCreateFn    create;
     FgvEvalFn      eval;
     FgvReleaseFn   release;
+    FgvMostFn      most_fn;            /* (optional: a bridge from before 3x and 4x has none) */
+    int            most;               /* DLSS's most (2 to 4), once it is ready; 0 before */
     int            feat;               /* DLSS's feature is there, for fw x fh and the format ffmt */
     u32            fw, fh;
     unsigned       ffmt;
@@ -94,6 +104,10 @@ static struct {
     gpu_state*     dsp;                /* its state */
     gpu_texture   w[FGV_W], m, hl;    /* the held game frames, the made frame, the HUD-less picture (window size) */
     gpu_state      wst[FGV_W], mst, hlst;
+    gpu_texture    x[FGV_X];           /* the made frames after the first (3x, 4x; window size, made when first asked) */
+    gpu_state      xst[FGV_X];
+    gpu_box        xb;                 /* their picture rectangle (the rest is the game frame's: fgv_show_held) */
+    int            xn, xtfail;         /* how many of them are there; they could not be made at this size */
     gpu_view       hl_rtv;
     u32            tw, th;
     gpu_format     tfmt;
@@ -115,25 +129,32 @@ static struct {
     int            hl_want, hl_ok;
     /* the pacer */
     int            pend;               /* W index + 1: the game frame held behind a made one */
-    int64_t        due_us;
+    int            xpend, xnext;       /* the made frames in X still to show before W, and the next one's index */
+    int            more;               /* the made frames this game frame (2 or 3) when X's are still to be made */
+    int64_t        due_us;             /* the next held frame's time (X[xnext] while xpend, else W) */
+    double         step_us;            /* the time between the shown frames (the game frames' spacing / amount) */
     int64_t        game_us;            /* the last game frame's present */
     double         gap_us;             /* the game frames' spacing, smoothed (0: none yet) */
     int64_t        made_us;            /* the last made frame */
     int            wi;                 /* the W the next game frame is held in */
     gpu_fence      sf[RC_FG_SLOTS];
     u32            si, sn;
-    gpu_fence      mfence;             /* the made frame's submit (the second queue's show waits for it) */
+    gpu_fence      mfence;             /* the made frames' last submit (the second queue's shows wait for it) */
     gpu_fence      wq2[FGV_W];         /* the second queue's last read of W[i] (GPU_CAP_QUEUE2) */
+    gpu_fence      xq2[FGV_X];         /* ... and of X[i] */
     /* NVIDIA Reflex (GPU_CAP_LOW_LATENCY, while DLSS frame generation runs): its mode and frame limit as set, the
      * frame's present id (the game frame's own present: the made frame's) and the markers given for it, the frames
      * whose present came under another id */
     uint64_t       rf_id;
     int            rf_on, rf_frame, rf_said;
     unsigned       rf_mode, rf_us, rf_marks, rf_miss;
-    /* the amount (2x, or none where 2x does not fit the display: Auto's rule, as D3D12's fgm_update) and why none is made */
-    volatile int   held;               /* 0 none, else 2 */
+    /* the amount (2x up to the engine's most, or none where 2x does not fit the display: Auto's rule, as D3D12's
+     * fgm_update) and why none is made */
+    volatile int   held;               /* 0 none, else 2 to 4 */
     volatile int   why;                /* FG_WHY_* (0: frames are made, or frame generation is off) */
-    int            valid, knob, cand, said_amt, said_clamp;
+    int            valid, knob, cand, said_amt, said_clamp, most_was;
+    FgRate         rate;               /* the rate the game really draws at, with a frame rate cap (the 45 fps rule) */
+    uint64_t       scene;              /* the game frames with inputs (frames made from them, or that could be) */
     int64_t        upd_us, cand_us;
     int            refresh_mhz, cap_mhz;
     unsigned       limit_us, keep_limit;   /* Auto, no cap, V-Sync on: the shown frames' time the drawn rate is held to */
@@ -143,7 +164,7 @@ static struct {
     plat_timer     pace_timer;
     volatile uint64_t made_total, shown_total;   /* the menu's counter (rsxc_fg_generated_count, rsxc_fg_shown_count) */
     /* counts (RSX_FG_LOG) */
-    u32            frames, made, late, ticked, fails, lines;
+    u32            frames, made, late, ticked, fails, lines, xdrop;
     int64_t        lag_sum, lag_max;   /* how long after its time the tick showed a held frame */
     int            said_aa, said_img, said_hdr, said_hl, said_files, said_cfg, said_prep;
     u32            shots, shot_n;
@@ -215,30 +236,45 @@ static int fgv_knob(void)
     return v < 0 ? 0 : v;
 }
 
-/* The amount, at a game frame, about every 100 ms and at once when the knob changes: D3D12's rule (fgm_update) with
- * 2x the most either engine makes here. A fixed amount is 2x; Auto is 2x where the frame rate cap times two fits the
- * display (fg_auto_multiplier), a new pick taking over once it has held 2 s. */
+/* The most the engine makes: FSR's 2x; DLSS's what the card makes (des_dlssg_vk_most). 2 until it is ready, and while
+ * the images for the frames past the first could not be made at this size (fgv_x_images), so the amount, its pacing
+ * and the menu all say what is made. */
+static int fgv_most(void)
+{
+    return s_fgv.kind == FGV_DLSS && s_fgv.most >= 2 && !s_fgv.xtfail ? s_fgv.most : 2;
+}
+
+/* The amount, at a game frame, about every 100 ms and at once when the knob or the engine's most changes: D3D12's
+ * rule (fgm_update). A fixed amount is that (the engine's most at the most); Auto is the most where the frame rate
+ * cap times it fits the display, 3x and 4x only for a game that draws 45 fps or more (fg_auto_multiplier), a new pick
+ * taking over once it has held 2 s. */
 static void fgv_update(void)
 {
     const int64_t now = fgv_us();
-    const int knob = fgv_knob();
-    const int changed = !s_fgv.valid || knob != s_fgv.knob;
+    const int knob = fgv_knob(), most = fgv_most();
+    const int changed = !s_fgv.valid || knob != s_fgv.knob || most != s_fgv.most_was;
     if (!changed && now - s_fgv.upd_us < 100000) return;
     s_fgv.valid = 1;
     s_fgv.upd_us = now;
     s_fgv.knob = knob;
+    s_fgv.most_was = most;
     if (knob >= 2) {
-        s_fgv.held = 2;
-        s_fgv.cand = 2;
+        s_fgv.held = knob < most ? knob : most;
+        s_fgv.cand = s_fgv.held;
         s_fgv.cap_mhz = -1;
         s_fgv.limit_us = s_fgv.keep_limit = 0;
-        if (knob > 2 && !s_fgv.said_clamp++) printf("[FG] the most frame generation makes on Vulkan is x2: x%d runs as x2\n", knob);
+        memset(&s_fgv.rate, 0, sizeof s_fgv.rate);   /* (Auto's rate does not carry over: back to Auto, it starts fresh) */
+        /* (DLSS: once the card has said, not before; fgv_x_images says its own) */
+        if (knob > most && (s_fgv.kind != FGV_DLSS || (s_fgv.most >= 2 && !s_fgv.xtfail)) && !s_fgv.said_clamp++)
+            printf("[FG] the most this engine makes on Vulkan is x%d: x%d runs as x%d\n", most, knob, most);
     } else {
         /* (the display: its mode unless the measured rate is a little over it, as on D3D12) */
         const int mode = rc_display_mode_mhz(), meas = rc_display_refresh_mhz();
         const int refresh = mode <= 0 ? meas : meas > mode && meas <= mode + mode / 100 ? meas : mode;
         const int cap = fg_cap_mhz(getenv("DES_FPS"), getenv("DES_VSYNC"), refresh, mode);
-        const int cand = fg_auto_multiplier(refresh, cap, 2, 0, s_fgv.held);
+        if (cap > 0) fg_rate_step(&s_fgv.rate, now, s_fgv.scene);   /* (the rate the game really draws at, for the 45 fps rule) */
+        else memset(&s_fgv.rate, 0, sizeof s_fgv.rate);
+        const int cand = fg_auto_multiplier(refresh, cap, most, cap > 0 ? s_fgv.rate.rate_mhz : 0, s_fgv.held);
         s_fgv.refresh_mhz = refresh;
         s_fgv.cap_mhz = cap;
         if (changed || cand == s_fgv.held) {
@@ -263,18 +299,21 @@ static void fgv_update(void)
     if (said != s_fgv.said_amt || (int)s_fgv.limit_us != s_fgv.said_limit) {   /* (a quiet line: only when it changes) */
         s_fgv.said_amt = said;
         s_fgv.said_limit = (int)s_fgv.limit_us;
+        char x[16];
+        snprintf(x, sizeof x, "x%d", s_fgv.held);
         if (knob >= 2)
-            printf("[FG] frame generation amount: x2 (fixed)\n");
+            printf("[FG] frame generation amount: %s (fixed)\n", x);
         else if (s_fgv.cap_mhz > 0)
             printf("[FG] frame generation amount: Auto %s (display %.2f Hz, frame rate cap %.2f fps%s)\n",
-                   s_fgv.held ? "x2" : "none", s_fgv.refresh_mhz / 1000.0, s_fgv.cap_mhz / 1000.0,
+                   s_fgv.held ? x : "none", s_fgv.refresh_mhz / 1000.0, s_fgv.cap_mhz / 1000.0,
                    s_fgv.held ? "" : ": 2x does not fit the display");
         else {
             char hold[64];
             hold[0] = 0;
-            if (s_fgv.limit_us) snprintf(hold, sizeof hold, ", drawn rate held to %.1f fps", 1.0e6 / (s_fgv.limit_us * 2.0));
+            if (s_fgv.limit_us)
+                snprintf(hold, sizeof hold, ", drawn rate held to %.1f fps", 1.0e6 / ((double)s_fgv.limit_us * s_fgv.held));
             printf("[FG] frame generation amount: Auto %s (display %.2f Hz, no frame rate cap%s%s)\n",
-                   s_fgv.held ? "x2" : "none", s_fgv.refresh_mhz / 1000.0, hold,
+                   s_fgv.held ? x : "none", s_fgv.refresh_mhz / 1000.0, hold,
                    s_fgv.held ? "" : ": 2x does not fit the display");
         }
     }
@@ -311,6 +350,15 @@ static int fgv_dlss_ready(void)
     return 0;
 }
 #else
+/* The card's most (2 to 4), from the bridge (2 without the call). The bridge reads it once, when NGX starts. */
+static void fgv_ask_most(void)
+{
+    int m = s_fgv.most_fn ? s_fgv.most_fn() : 2;
+    if (m < 2) m = 2;
+    if (m > FGV_X + 2) m = FGV_X + 2;
+    s_fgv.most = m;
+}
+
 static int fgv_dlss_ready(void)
 {
     if (s_fgv.eval) return 1;
@@ -355,7 +403,10 @@ static int fgv_dlss_ready(void)
         printf("[FG] the DLSS bridge has no frame generation calls: no frames made\n");
         return 0;
     }
-    printf("[FG] DLSS frame generation on Vulkan: ready (2x, paced by the renderer)\n");
+    s_fgv.most_fn = (FgvMostFn)ffx_lib_sym(s_dl.mod, "des_dlssg_vk_most");
+    fgv_ask_most();
+    printf("[FG] DLSS frame generation on Vulkan: ready (up to x%d, paced by the renderer%s)\n", s_fgv.most,
+           s_fgv.most_fn ? "" : "; this DLSS bridge was built before 3x and 4x");
     return 1;
 }
 #endif
@@ -613,9 +664,28 @@ static void fgv_w_free(int i)
     gpu_fence_wait(s_rc_dev, s_fgv.wq2[i], 2000);
     s_fgv.wq2[i] = 0;
 }
+/* X[i] about to be written: likewise. */
+static void fgv_x_free(int i)
+{
+    if (!s_fgv.xq2[i]) return;
+    gpu_fence_wait(s_rc_dev, s_fgv.xq2[i], 2000);
+    s_fgv.xq2[i] = 0;
+}
 static void fgv_q2_idle(void)
 {
     for (int i = 0; i < FGV_W; i++) fgv_w_free(i);
+    for (int i = 0; i < FGV_X; i++) fgv_x_free(i);
+}
+
+/* The X images go (the second queue's reads of them done). */
+static void fgv_x_drop(void)
+{
+    for (int i = 0; i < FGV_X; i++) {
+        fgv_x_free(i);
+        rc_grave_tex(&s_fgv.x[i]);
+    }
+    s_fgv.xn = 0;
+    s_fgv.xtfail = 0;
 }
 
 static void fgv_tex(gpu_cmd* c, gpu_texture t, gpu_state* st, gpu_state to)
@@ -636,8 +706,9 @@ static int fgv_images(void)
     for (int i = 0; i < FGV_W; i++) rc_grave_tex(&s_fgv.w[i]);
     rc_grave_tex(&s_fgv.m);
     rc_grave_tex(&s_fgv.hl);
+    fgv_x_drop();   /* (made again at the new size when asked) */
     s_fgv.hl_rtv.id = 0;
-    s_fgv.pend = 0;
+    s_fgv.pend = s_fgv.xpend = 0;
     s_fgv.tfail = 1;
     s_fgv.tfw = w; s_fgv.tfh = h; s_fgv.tffmt = fmt;
     gpu_texture_desc td;
@@ -676,6 +747,35 @@ static int fgv_images(void)
     printf("[FG] frame generation images made: %ux%u%s\n", w, h, !s_hdr.active ? "" : s_hdr.pq ? ", HDR10" : ", scRGB");
     return 1;
 }
+
+/* The X images for n made frames a game frame (n - 1 of them), as W and M are (fgv_images made those). 1 when they
+ * are there; else the frames run as 2x (said once). DLSS's only: a Mac has none. */
+#if defined(DLSS_VK)
+static int fgv_x_images(int n)
+{
+    const int need = n - 1;
+    if (need <= s_fgv.xn) return 1;
+    if (s_fgv.xtfail) return 0;
+    gpu_texture_desc td;
+    memset(&td, 0, sizeof td);
+    td.width = s_fgv.tw; td.height = s_fgv.th; td.layers = 1; td.mips = 1; td.samples = 1;
+    td.format = s_fgv.tfmt;
+    td.state = GPU_STATE_COMMON;
+    td.use = GPU_USE_SAMPLED | GPU_USE_STORAGE | GPU_USE_COPY_SRC | GPU_USE_COPY_DST;
+    for (int i = s_fgv.xn; i < need; i++) {
+        s_fgv.x[i] = gpu_texture_create(s_rc_dev, &td);
+        s_fgv.xst[i] = GPU_STATE_COMMON;
+        if (!GPU_VALID(s_fgv.x[i])) {
+            fgv_x_drop();
+            s_fgv.xtfail = 1;   /* (until the size or the format changes: fgv_images drops them then) */
+            printf("[FG] no %ux%u images for x%d frame generation: x2 instead\n", s_fgv.tw, s_fgv.th, n + 1);
+            return 0;
+        }
+        s_fgv.xn = i + 1;
+    }
+    return 1;
+}
+#endif
 
 /* DLSS's feature for the picture's size (its rectangle in the window: NGX takes the subrects at the size the
  * feature was made for, 0xBAD00005 otherwise) and the window's format, made on its own list (submitted and waited
@@ -971,18 +1071,42 @@ static void fgv_take_image(void)
     if (s_rc_have_image) swap_follow(img);
 }
 
-/* The held game frame into the window's image and presented, and another image taken. save >= 0: the image holds
- * the next game frame, which is held in W[save] first. */
-static int64_t s_fgv_c_cmd, s_fgv_c_pres, s_fgv_c_acq;   /* (RSX_FG_LOG=2: the last show's parts) */
-static void fgv_show_held(int save)
+/* Nothing held is shown any more (a resize, the window gone, frame generation stopping). */
+static void fgv_unhold(void)
 {
-    const int p = s_fgv.pend - 1;
     s_fgv.pend = 0;
-    if (p < 0 || !s_rc_have_image) return;
+    s_fgv.xpend = 0;
+}
+
+/* The made frames still held are not shown: a game frame came first (they are between two frames already past). */
+static void fgv_drop_x(void)
+{
+    s_fgv.xdrop += (u32)s_fgv.xpend;
+    s_fgv.xpend = 0;
+}
+
+/* The next held frame (a made one in X while there are, else the game frame in W) into the window's image and
+ * presented, and another image taken. save >= 0: the image holds the next game frame, which is held in W[save] first.
+ * 1 when it was presented (and saved). */
+static int64_t s_fgv_c_cmd, s_fgv_c_pres, s_fgv_c_acq;   /* (RSX_FG_LOG=2: the last show's parts) */
+static int fgv_show_held(int save)
+{
+    const int j = s_fgv.xpend > 0 ? s_fgv.xnext : -1;
+    const int p = s_fgv.pend - 1;
+    if (j >= 0) {
+        s_fgv.xpend--;
+        s_fgv.xnext++;
+        s_fgv.due_us += (int64_t)s_fgv.step_us;   /* (the next one: a step after this one's time) */
+    } else {
+        s_fgv.pend = 0;
+    }
+    if ((j < 0 && p < 0) || j >= s_fgv.xn || !s_rc_have_image) return 0;
+    const gpu_texture src = j >= 0 ? s_fgv.x[j] : s_fgv.w[p];
+    gpu_state* const srcst = j >= 0 ? &s_fgv.xst[j] : &s_fgv.wst[p];
     const int64_t a0 = fgv_us();
     gpu_cmd* const c = fgv_cmd();
     s_fgv_c_cmd = fgv_us() - a0;
-    if (!c) return;
+    if (!c) return 0;
     const gpu_texture S = s_rc_swap_image[s_rc_image];
     gpu_state sst = GPU_STATE_PRESENT;
     const int q2 = save < 0 && s_fgv.mfence && fgv_q2();   /* (save: the image holds the first queue's frame) */
@@ -993,11 +1117,26 @@ static void fgv_show_held(int save)
         gpu_cmd_copy_texture_whole(c, s_fgv.w[save], S);
     }
     fgv_tex(c, S, &sst, GPU_STATE_COPY_DEST);
-    fgv_tex(c, s_fgv.w[p], &s_fgv.wst[p], GPU_STATE_COPY_SOURCE);
-    gpu_cmd_copy_texture_whole(c, S, s_fgv.w[p]);
+    const int bars = j >= 0 && p >= 0;   /* (a made frame in X: the game frame's bars and what is over them first, as M has them) */
+    if (bars) {
+        fgv_tex(c, s_fgv.w[p], &s_fgv.wst[p], GPU_STATE_COPY_SOURCE);
+        gpu_cmd_copy_texture_whole(c, S, s_fgv.w[p]);
+    }
+    fgv_tex(c, src, srcst, GPU_STATE_COPY_SOURCE);
+    if (bars) gpu_cmd_copy_texture(c, S, 0, s_fgv.xb.left, s_fgv.xb.top, 0, src, 0, &s_fgv.xb);
+    else gpu_cmd_copy_texture_whole(c, S, src);
     fgv_tex(c, S, &sst, GPU_STATE_PRESENT);
-    if (q2) s_fgv.wq2[p] = fgv_submit_on(c, 1, s_fgv.mfence);
-    else fgv_submit(c);
+    if (q2) {
+        const gpu_fence f = fgv_submit_on(c, 1, s_fgv.mfence);
+        if (j >= 0) s_fgv.xq2[j] = f;
+        if (p >= 0 && (j < 0 || bars)) s_fgv.wq2[p] = f;
+    } else {
+        fgv_submit(c);
+    }
+    if (j >= 0) {
+        s_fgv.made_total++;
+        s_fgv.shown_total++;
+    }
     uint32_t fl;
     const uint32_t iv = fgv_interval(&fl);
     if (q2) fl |= GPU_PRESENT_QUEUE2;
@@ -1012,14 +1151,12 @@ static void fgv_show_held(int save)
     fgv_take_image();
     s_fgv_c_pres = a2 - a1;
     s_fgv_c_acq = fgv_us() - a2;
+    return 1;
 }
 
-/* The held game frame shown now, before what the window's image holds (a game frame with nothing to make from, or
- * a repaint), which is carried into the image taken after it (through W[wi], the next one to be written anyway). */
-static void fgv_show_held_keep(void)
+/* After shows that saved the window's image in W[k] (fgv_show_held(k)): the image taken last gets it back. */
+static void fgv_keep_back(int k)
 {
-    const int k = s_fgv.wi;
-    fgv_show_held(k);
     if (!s_rc_have_image) return;
     gpu_cmd* const c = fgv_cmd();
     if (!c) return;
@@ -1030,6 +1167,16 @@ static void fgv_show_held_keep(void)
     gpu_cmd_copy_texture_whole(c, S, s_fgv.w[k]);
     fgv_tex(c, S, &sst, GPU_STATE_PRESENT);
     fgv_submit(c);
+}
+
+/* The held game frame shown now (made frames still held before it are dropped: a game frame or a repaint came first),
+ * before what the window's image holds (a game frame with nothing to make from, or a repaint), which is carried into
+ * the image taken after it (through W[wi], the next one to be written anyway). */
+static void fgv_show_held_keep(void)
+{
+    const int k = s_fgv.wi;
+    fgv_drop_x();
+    if (fgv_show_held(k)) fgv_keep_back(k);
 }
 
 /* RSX_FG_LOG=2 (a diagnostic): 240 game frames traced after the first 1200 that made a frame, printed at once (the
@@ -1054,25 +1201,27 @@ static void fgv_trace_tick(int64_t lag, int64_t cost)
 /* The held game frame once it is due: between the game's frames (rc_overlay_tick), and at each of its draws (the
  * render thread can spend most of a frame's time in them, where the idle tick never runs). Mid-frame is safe: the
  * frame only writes the window's image at its end (blit_to_window), and the pacer's command lists are its own. */
-static void fg_tick(void)
+static int fgv_tick(void)   /* (1 when a held frame was shown) */
 {
-    if (!s_fgv.pend) return;
+    if (!s_fgv.pend) return 0;   /* (set while anything is held: the made frames in X are before W) */
     const int64_t now = fgv_us();
-    if (now < s_fgv.due_us) return;
-    if (s_rf_tid && GetCurrentThreadId() == s_rf_tid) return;   /* (RSX_RF_THREAD: a draw on the replay; the FIFO thread's tick shows it) */
+    if (now < s_fgv.due_us) return 0;
+    if (s_rf_tid && GetCurrentThreadId() == s_rf_tid) return 0;   /* (RSX_RF_THREAD: a draw on the replay; the FIFO thread's tick shows it) */
     rf_join();   /* (RSX_RF_THREAD: the image and the slots are the replay's) */
-    if (!s_fgv.pend) return;
+    if (!s_fgv.pend) return 0;
     if (!knob_present() || s_session_locked || window_hidden()) {
-        s_fgv.pend = 0;
-        return;
+        fgv_unhold();
+        return 0;
     }
     s_fgv.ticked++;
     const int64_t lag = now - s_fgv.due_us;
     s_fgv.lag_sum += lag;
     if (lag > s_fgv.lag_max) s_fgv.lag_max = lag;
-    fgv_show_held(-1);
+    const int shown = fgv_show_held(-1);
     fgv_trace_tick(lag, fgv_us() - now);
+    return shown;
 }
+static void fg_tick(void) { (void)fgv_tick(); }
 
 /* Until t (fgv_us's clock): the thread's high-resolution timer for all but the last 1.5 ms, then a spin (fgm_pace's). */
 static int64_t fgv_wait(int64_t t)
@@ -1136,14 +1285,13 @@ static void fgv_rf_apply(void)
     s_fgv.rf_us = us;
 }
 
-/* After the game frame's present: the next frame's id (its present comes after the held frame's, when one is held),
+/* After the game frame's present: the next frame's id (its present comes after the held frames', when some are held),
  * Reflex's sleep, SIM_START. The sleep's wait is the renderer's: a held frame that falls due in it is shown then. */
-static void fg_tick(void);
 static void fgv_rf_sleep(void)
 {
     uint64_t next = 0;
     if (gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_NEXT_ID, 0, 0, &next)) return;
-    s_fgv.rf_id = next + (s_fgv.pend ? 1u : 0u);
+    s_fgv.rf_id = next + (uint64_t)(s_fgv.xpend > 0 ? s_fgv.xpend : 0) + (s_fgv.pend ? 1u : 0u);
     s_fgv.rf_marks = 0;
     gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_SUBMIT_ID, s_fgv.rf_id, 0, NULL);
     if (!gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_SLEEP, 0, 0, NULL)) {
@@ -1156,9 +1304,9 @@ static void fgv_rf_sleep(void)
                 const int64_t d = s_fgv.due_us - now;
                 if (d <= 0) {
                     s_fgv_tick_from = 2;
-                    fg_tick();
+                    const int shown = fgv_tick();
                     s_fgv_tick_from = 0;
-                    if (s_fgv.pend) s_fgv.pend = 0;   /* (not shown: the window went; never twice) */
+                    if (!shown) fgv_unhold();   /* (not shown: the window went; never twice) */
                     continue;
                 }
                 if (d < t) t = d > 1500 ? d - 1500 : 0;   /* (the last 1.5 ms polled: the wait's own wake-up is coarse) */
@@ -1177,22 +1325,26 @@ static void fgv_pace(void)
         return;
     }
     int64_t now = fgv_us();
-    const int64_t target = s_fgv.pace_last + 2 * (int64_t)us;
+    const int64_t target = s_fgv.pace_last + (int64_t)s_fgv.held * (int64_t)us;   /* (the held shown frames' time) */
     if (s_fgv.pace_valid && now < target) {
-        if (s_fgv.pend && s_fgv.due_us < target && s_rc_have_image) {
+        int saved = -1;   /* (the W the window's image, the new game frame, went into: it gets it back at the end) */
+        while (s_fgv.pend && s_fgv.due_us < target && s_rc_have_image) {   /* (the made frames in X first, then W) */
             now = fgv_wait(s_fgv.due_us);
-            if (knob_present() && !s_session_locked && !window_hidden()) {
-                s_fgv.ticked++;
-                const int64_t lag = now - s_fgv.due_us;
-                s_fgv.lag_sum += lag;
-                if (lag > s_fgv.lag_max) s_fgv.lag_max = lag;
-                fgv_show_held_keep();
-                s_fgv_tick_from = 2;
-                fgv_trace_tick(lag, fgv_us() - now);
-                s_fgv_tick_from = 0;
+            if (!knob_present() || s_session_locked || window_hidden()) {
+                fgv_unhold();
+                break;
             }
-            s_fgv.pend = 0;
+            s_fgv.ticked++;
+            const int64_t lag = now - s_fgv.due_us;
+            s_fgv.lag_sum += lag;
+            if (lag > s_fgv.lag_max) s_fgv.lag_max = lag;
+            const int save = saved < 0 ? s_fgv.wi : -1;
+            if (fgv_show_held(save) && save >= 0) saved = save;
+            s_fgv_tick_from = 2;
+            fgv_trace_tick(lag, fgv_us() - now);
+            s_fgv_tick_from = 0;
         }
+        if (saved >= 0) fgv_keep_back(saved);
         now = fgv_wait(target);
         s_fgv.pace_last = target;
     } else {
@@ -1201,8 +1353,9 @@ static void fgv_pace(void)
     s_fgv.pace_valid = 1;
 }
 
-/* RSX_FG_SHOT: the three pictures of a made frame, as BMPs (the GPU is idle after each). */
-static void fgv_shot(int prev, int cur)
+/* RSX_FG_SHOT: the pictures of a made frame, as BMPs (the GPU is idle after each): the game frames before and after,
+ * and the made one, with nx made after it (3x and 4x: X[0] as g2, X[1] as g3). */
+static void fgv_shot(int prev, int cur, int nx)
 {
     static char dir[260];
     static unsigned every = 60, gen = ~0u;
@@ -1228,25 +1381,82 @@ static void fgv_shot(int prev, int cur)
     cap_readback_write(s_fgv.w[prev], s_fgv.tw, s_fgv.th, s_fgv.tfmt, s_fgv.wst[prev], fi, path);
     snprintf(path, sizeof path, "%s/fg_%02u_g.bmp", dir, s_fgv.shots);
     cap_readback_write(s_fgv.m, s_fgv.tw, s_fgv.th, s_fgv.tfmt, s_fgv.mst, fi, path);
+    for (int i = 0; i < nx && i < s_fgv.xn; i++) {
+        snprintf(path, sizeof path, "%s/fg_%02u_g%d.bmp", dir, s_fgv.shots, i + 2);
+        cap_readback_write(s_fgv.x[i], s_fgv.tw, s_fgv.th, s_fgv.tfmt, s_fgv.xst[i], fi, path);
+    }
     snprintf(path, sizeof path, "%s/fg_%02u_b.bmp", dir, s_fgv.shots);
     cap_readback_write(s_fgv.w[cur], s_fgv.tw, s_fgv.th, s_fgv.tfmt, s_fgv.wst[cur], fi, path);
-    printf("[FG] made frame %u written to %s (a: the game frame before, g: made, b: the game frame after)\n",
-           s_fgv.shots, dir);
+    printf("[FG] made frame %u written to %s (a: the game frame before, g%s: made, in order, b: the game frame after)\n",
+           s_fgv.shots, dir, nx >= 2 ? ", g2, g3" : nx == 1 ? ", g2" : "");
     s_fgv.shots++;
 }
 
+/* 3x and 4x (DLSS's): the made frames after the first, the game frame's calls 2 to n into X[0] to X[n-2], on a list
+ * of their own. Right after the game frame's present (fg_present_end: the present waits for every submit before it on
+ * the queue, so these would hold the first made frame back), and before the next frame's work changes the inputs,
+ * which are the first call's. A call that fails ends them: the ones made are shown, the next frame starts afresh.
+ * The made frames' count. */
+static int fgv_make_more(void)
+{
+    const int n = s_fgv.more;
+    s_fgv.more = 0;
+    int got = 0;
+#if defined(DLSS_VK)
+    gpu_cmd* const c = n >= 2 && s_fgv.feat && s_fgv.xn >= n - 1 ? fgv_cmd() : NULL;
+    if (c) {
+        const int k = s_fgv.wi ^ 1;   /* (the game frame the first call made from: fgv_make moved wi on from it) */
+        fgv_tex(c, s_fgv.w[k], &s_fgv.wst[k], GPU_STATE_COMMON);   /* (in GENERAL, as fgv_make has them) */
+        if (GPU_VALID(s_fgv.hl)) fgv_tex(c, s_fgv.hl, &s_fgv.hlst, GPU_STATE_COMMON);
+        fgv_tex(c, s_fgv.dtex, s_fgv.dsp, GPU_STATE_COMMON);
+        taa_state(c, 0, GPU_STATE_COMMON);
+        for (int i = 0; i < n - 1; i++) {
+            fgv_x_free(i);
+            fgv_tex(c, s_fgv.x[i], &s_fgv.xst[i], GPU_STATE_UNORDERED_ACCESS);
+        }
+        DesDlssgVkEval e = s_fgv.ev;   /* (the first call's, but for the output and the index) */
+        e.cmd = gpu_native(s_rc_dev, GPU_NATIVE_CMD, (uintptr_t)c);   /* (asked right before: the barriers are sent) */
+        e.reset = 0;
+        for (int i = 2; e.cmd && i <= n; i++) {
+            e.multi_index = (unsigned)i;
+            if (!dlss_vk_image(&e.out, s_fgv.x[i - 2], s_fgv.tw, s_fgv.th) || !s_fgv.eval(&e)) {
+                if (s_fgv.fails++ < 4)
+                    printf("[FG] DLSS frame generation's made frame %d of %d did not run: %s\n", i, n,
+                           s_dl.why ? s_dl.why() : "?");
+                break;
+            }
+            got++;
+        }
+        gpu_cmd_end(s_rc_dev, c);
+        gpu_submit_desc how;
+        memset(&how, 0, sizeof how);
+        how.flags = GPU_SUBMIT_SIGNAL;   /* (not the window's image: no acquire to wait for, no present to hold) */
+        s_fgv.sf[s_fgv.si] = gpu_submit(s_rc_dev, &c, 1, &how);
+        s_fgv.mfence = s_fgv.sf[s_fgv.si];   /* (the second queue's shows of X and W wait for these) */
+        if (got < n - 1) s_fgv.pvalid = 0;
+    }
+#else
+    (void)n;   /* (a Mac has no DLSS: never more than one) */
+#endif
+    if (s_fgv.xpend > got) s_fgv.xpend = got;   /* (the ones not made are not shown) */
+    return got;
+}
+
 /* A game frame's present (show) or a frame not presented (RSX_FG_UNSHOWN, !show): the game frame held in W[k] and,
- * with inputs, the made frame in M; shown: M's picture rectangle in the window's image. 1 when a frame was made. */
+ * with inputs, the made frame in M (3x and 4x: the first of them; fgv_make_more the others, set in s_fgv.more);
+ * shown: M's picture rectangle in the window's image. 1 when a frame was made. */
 static int fgv_make(int show)
 {
+    if (s_fgv.more) fgv_make_more();   /* (not as a rule: fg_present_end made them. NGX's calls for a pair all run) */
     const int k = s_fgv.wi;
     fgv_w_free(k);
     const gpu_viewport vp = blit_viewport();
     int saved = 0;
-    if (show && s_fgv.pend) {   /* (the last game frame is still held: shown first, this one held as it goes) */
+    if (show && s_fgv.pend) {   /* (the last game frame is still held: shown first, the made frames before it dropped,
+                                 * and this one held as it goes) */
         s_fgv.late++;
-        fgv_show_held(k);
-        saved = 1;
+        fgv_drop_x();
+        saved = fgv_show_held(k);
         if (!s_rc_have_image) return 0;
     }
     const int dl = s_fgv.kind == FGV_DLSS;
@@ -1279,12 +1489,17 @@ static int fgv_make(int show)
     if (s_fgv.hl_ok) fgv_tex(c, s_fgv.hl, &s_fgv.hlst, GPU_STATE_COMMON);
     fgv_tex(c, s_fgv.dtex, s_fgv.dsp, GPU_STATE_COMMON);
     taa_state(c, 0, GPU_STATE_COMMON);
-    int ok, rs;
+    int ok, rs, more = 0;
     if (dl) {
 #if !defined(DLSS_VK)
         ok = rs = 0;   /* (not reached: fgv_feature answers 0 on a Mac) */
 #else
         DesDlssgVkEval* const e = &s_fgv.ev;
+        /* the frames made between the last game frame and this one: the amount less one where the X images are there
+         * (a reset's call makes none to show, and NVIDIA's rule reads the reset at the first call only: one) */
+        const int nm = s_fgv.held > 2 && !e->reset && fgv_x_images(s_fgv.held - 1) ? s_fgv.held - 1 : 1;
+        e->multi_count = (unsigned)nm;
+        e->multi_index = 1;
         ok = dlss_vk_image(&e->backbuffer, s_fgv.w[k], s_fgv.tw, s_fgv.th) &&
              dlss_vk_image(&e->out, s_fgv.m, s_fgv.tw, s_fgv.th);
         memset(&e->hudless, 0, sizeof e->hudless);
@@ -1297,6 +1512,11 @@ static int fgv_make(int show)
             if (!ok && s_fgv.fails++ < 4) printf("[FG] DLSS frame generation did not run: %s\n", s_dl.why ? s_dl.why() : "?");
         }
         rs = e->reset;
+        if (ok && nm > 1) {   /* (the others after the present: fgv_make_more) */
+            more = nm;
+            s_fgv.xb.left = (unsigned)vp.x; s_fgv.xb.top = (unsigned)vp.y; s_fgv.xb.front = 0;
+            s_fgv.xb.right = (unsigned)(vp.x + vp.width); s_fgv.xb.bottom = (unsigned)(vp.y + vp.height); s_fgv.xb.back = 1;
+        }
 #endif
     } else {
         rs = s_fgv.fin.reset;
@@ -1324,6 +1544,7 @@ static int fgv_make(int show)
     fgv_tex(c, S, &sst, GPU_STATE_PRESENT);
     fgv_submit(c);
     s_fgv.mfence = s_fgv.sf[s_fgv.si];
+    s_fgv.more = more;
     if (made) {
         s_fgv.wi ^= 1;
         s_fgv.made++;
@@ -1332,9 +1553,12 @@ static int fgv_make(int show)
             s_fgv.made_total++;
             s_fgv.shown_total++;
         }
-        if (!show) fgv_shot(k ^ 1, k);
     } else if (ok) {
         s_fgv.wi ^= 1;   /* (the history holds this one now) */
+    }
+    if (!show) {   /* (nothing shown: the others at once) */
+        const int nx = s_fgv.more ? fgv_make_more() : 0;
+        if (made) fgv_shot(k ^ 1, k, nx);
     }
     return made;
 }
@@ -1350,6 +1574,7 @@ static void fg_present_begin(int game_frame)
         else if (s_fgv.why == FG_WHY_MENU) s_fgv.why = FG_WHY_NO_INPUTS;   /* (it closed, and the game has not drawn since) */
         return;
     }
+    if (s_fgv.in) s_fgv.scene++;   /* (a game frame the upscaler drew: Auto's 45 fps rule counts these) */
     fgv_update();
     fgv_rf_apply();
     fgv_pace();
@@ -1400,11 +1625,14 @@ static void fg_present_begin(int game_frame)
         fgv_show_held_keep();
     }
     s_fgv.hl_ok = 0;
-    if (made) {
+    if (made) {   /* (M is shown now; the others made, X[0] and X[1], then the game frame W, each a step after the last) */
+        const int n = s_fgv.more > 1 ? s_fgv.more : 1;
         s_fgv.pend = (s_fgv.wi ^ 1) + 1;   /* (fgv_make moved wi on from the one it held) */
-        const double half = s_fgv.limit_us && s_fgv.pace_valid ? (double)s_fgv.limit_us   /* (held: one shown frame's time) */
-                          : s_fgv.gap_us > 0.0 ? s_fgv.gap_us * 0.5 : 16667.0;
-        s_fgv.due_us = now + (int64_t)half;
+        s_fgv.xpend = n - 1;               /* (fgv_make_more makes them, at the present's end) */
+        s_fgv.xnext = 0;
+        s_fgv.step_us = s_fgv.limit_us && s_fgv.pace_valid ? (double)s_fgv.limit_us   /* (held: one shown frame's time) */
+                      : (s_fgv.gap_us > 0.0 ? s_fgv.gap_us : 33333.0) / (double)(n + 1);
+        s_fgv.due_us = now + (int64_t)s_fgv.step_us;
     }
     if (s_fgv.rf_frame) {   /* (the present the id was kept for: another came first, a held frame shown late) */
         uint64_t next = 0;
@@ -1412,28 +1640,34 @@ static void fg_present_begin(int game_frame)
     }
     if (lg > 0 && s_fgv.frames >= 600 && s_fgv.lines < 200) {
         s_fgv.lines++;
-        char rf[96];
+        char rf[96], xd[64];
         uint64_t lt[2] = {0, 0};
-        rf[0] = 0;
+        rf[0] = xd[0] = 0;
         if (s_fgv.rf_on && !gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_TIMES, 0, 0, lt))
             snprintf(rf, sizeof rf, ", Reflex latency %.1f ms (GPU %.1f ms), ids missed %u", (double)lt[0] / 1000.0,
                      (double)lt[1] / 1000.0, s_fgv.rf_miss);
+        if (s_fgv.held > 2 || s_fgv.xdrop)
+            snprintf(xd, sizeof xd, ", x%d, made frames not shown (a game frame came first) %u", s_fgv.held, s_fgv.xdrop);
         printf("[FG] %u game frames: %u made, held frames shown by the tick %u (%.2f ms after their time on average, "
-               "%.2f at most), early (a game frame came first) %u, game frame spacing %.2f ms%s\n", s_fgv.frames, s_fgv.made,
+               "%.2f at most), early (a game frame came first) %u, game frame spacing %.2f ms%s%s\n", s_fgv.frames, s_fgv.made,
                s_fgv.ticked, s_fgv.ticked ? s_fgv.lag_sum / 1000.0 / s_fgv.ticked : 0.0, s_fgv.lag_max / 1000.0, s_fgv.late,
-               s_fgv.gap_us / 1000.0, rf);
+               s_fgv.gap_us / 1000.0, xd, rf);
         s_fgv.rf_miss = 0;
+        s_fgv.xdrop = 0;
         s_fgv.frames = s_fgv.made = s_fgv.ticked = s_fgv.late = 0;
         s_fgv.lag_sum = s_fgv.lag_max = 0;
     }
 }
 
+/* After the present: 3x and 4x's other made frames (so the one just presented waits for none of them), then Reflex's
+ * end of the frame. */
 static void fg_present_end(void)
 {
-    if (!s_fgv.rf_frame) return;
+    const int rf = s_fgv.rf_frame;
     s_fgv.rf_frame = 0;
-    fgv_rf_mark(GPU_LATENCY_PRESENT_END);
-    if (s_fgv.rf_on) fgv_rf_sleep();
+    if (rf) fgv_rf_mark(GPU_LATENCY_PRESENT_END);
+    if (s_fgv.more) fgv_make_more();
+    if (rf && s_fgv.rf_on) fgv_rf_sleep();
 }
 
 /* A frame that is not presented (the frame end, a hidden window or RSX_PRESENT=0): with RSX_FG_UNSHOWN=1 the frame
@@ -1444,7 +1678,8 @@ static void fg_unshown(void)
     PS3_KNOB(on, ps3_env_int("RSX_FG_UNSHOWN", 0));
     const int in = s_fgv.in;
     s_fgv.in = 0;
-    s_fgv.pend = 0;
+    fgv_unhold();
+    if (in) s_fgv.scene++;   /* (as fg_present_begin) */
     if (on <= 0) return;
     fgv_update();   /* (the amount's rule as shown frames have it: Auto may say none) */
     const int why = !fgv_ready() ? FG_WHY_ENGINE
@@ -1456,7 +1691,8 @@ static void fg_unshown(void)
 
 static void fgv_drop(void)
 {
-    s_fgv.pend = 0;
+    fgv_unhold();
+    s_fgv.more = 0;   /* (the feature goes: its calls for the last pair with it) */
     s_fgv.in = 0;
     if (s_fgv.feat) {
         wait_for_gpu();
@@ -1470,7 +1706,7 @@ static void fgv_drop(void)
     s_fgv.pvalid = 0;
 }
 
-static void fg_resizing(void) { s_fgv.pend = 0; }   /* (the held frame is the old size's: dropped) */
+static void fg_resizing(void) { fgv_unhold(); }    /* (the held frames are the old size's: dropped) */
 static void fg_resized(void) {}                     /* (the images and the feature follow at the next frame) */
 
 /* RSX_FG, live (swap_resize, between frames): another engine drops the running one's feature. */
@@ -1485,8 +1721,11 @@ static void fg_switch(void)
     s_fgv.made_us = 0;
     s_fgv.valid = 0;   /* (the amount again, at once) */
     s_fgv.held = 0;
+    s_fgv.most_was = 0;
+    memset(&s_fgv.rate, 0, sizeof s_fgv.rate);
     s_fgv.why = FG_WHY_NONE;
     s_fgv.said_amt = 0;
+    s_fgv.said_clamp = 0;
     if (k) printf("[FG] RSX_FG=%d: %s frame generation asked for (Vulkan)\n", k == FGV_DLSS ? 2 : 1,
                   k == FGV_DLSS ? "DLSS" : "FSR");
     /* Two presents a game frame: with the two images of FRAME_COUNT each present waits for the one before last to let
@@ -1516,7 +1755,11 @@ static void fg_stop(void)
     s_fgv.cxfail = 0;
     s_fgv.fid = 0;
     s_fgv.create = NULL; s_fgv.eval = NULL; s_fgv.release = NULL;
+    s_fgv.most_fn = NULL;
+    s_fgv.most = s_fgv.most_was = 0;
+    s_fgv.more = 0;
     fgv_q2_idle();
+    fgv_x_drop();
     for (int i = 0; i < FGV_W; i++) rc_grave_tex(&s_fgv.w[i]);
     rc_grave_tex(&s_fgv.m);
     rc_grave_tex(&s_fgv.hl);
@@ -1532,7 +1775,8 @@ static void fg_stop(void)
     s_fgv.pool_src = 0;
     s_fgv.tfail = 0;
     s_fgv.tw = s_fgv.th = 0;
-    s_fgv.pend = s_fgv.in = 0;
+    fgv_unhold();
+    s_fgv.in = 0;
     s_fgv.kind = 0;
     s_fgv.dead = 0;
     memset(s_fgv.sf, 0, sizeof s_fgv.sf);
@@ -1550,8 +1794,7 @@ int RC_FG_NAME(rsxc_fg_counter_line)(char* out, int n, int base_fps);
 
 uint64_t RC_FG_NAME(rsxc_fg_generated_count)(void) { return s_fgv.made_total; }
 uint64_t RC_FG_NAME(rsxc_fg_shown_count)(void) { return s_fgv.shown_total; }
-/* (DLSS's makes 2x here: one frame per call) */
-int RC_FG_NAME(rsxc_fg_dlss_most)(void) { return s_fgv.kind == FGV_DLSS && s_fgv.create && !s_fgv.dead ? 2 : 0; }
+int RC_FG_NAME(rsxc_fg_dlss_most)(void) { return s_fgv.kind == FGV_DLSS && s_fgv.create && !s_fgv.dead ? fgv_most() : 0; }
 int RC_FG_NAME(rsxc_fg_auto_pick)(void) { return s_fgv.kind && !s_fgv.dead ? s_fgv.held : 0; }
 int RC_FG_NAME(rsxc_fg_why)(void) { return s_fgv.kind ? s_fgv.why : FG_WHY_NONE; }
 int RC_FG_NAME(rsxc_fg_maker)(void) { return fgv_engine(); }   /* (FGV_* are FG_MAKER_*'s values) */

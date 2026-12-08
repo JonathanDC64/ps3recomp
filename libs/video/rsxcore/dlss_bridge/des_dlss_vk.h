@@ -27,7 +27,9 @@
 extern "C" {
 #endif
 
-/* The calls' version; bumped when a call or a struct changes. The renderer refuses a bridge that says another. */
+/* The calls' version; bumped when a call or a struct changes in a way the other side cannot follow. The renderer
+ * refuses a bridge that says another. Not bumped for what either side can tell: a struct that grows at its end (its
+ * size says which fields the caller knows), a new call the renderer looks up as optional (des_dlssg_vk_most). */
 #define DES_DLSS_VK_API 1
 
 /* Features, as a mask (the extension lists, des_dlss_vk_init's answer, des_dlss_vk_why_code). */
@@ -86,6 +88,10 @@ typedef struct DesDlssgVkEval {
                                         * none (the frame is made from the whole picture, HUD included) */
     unsigned   rect_x, rect_y, rect_w, rect_h;   /* the picture's rectangle in backbuffer, hudless and out (black bars
                                                   * around it are left alone); rect_w or rect_h 0: the whole image */
+    /* (from here on: a caller whose size ends before a field has not set it) */
+    unsigned   multi_count;            /* the frames made between this backbuffer and the last: 1 (2x), up to
+                                        * des_dlssg_vk_most - 1 (3 for 4x); 0 as 1 */
+    unsigned   multi_index;            /* which of them this call makes: 1 to multi_count, in order; 0 as 1 */
 } DesDlssgVkEval;
 
 /* The calls' version (DES_DLSS_VK_API). */
@@ -119,10 +125,15 @@ void des_dlss_vk_release(void);                  /* harmless when there is none 
 int des_dlss_vk_preset(void);
 
 /* Frame generation for the output size w x h; backbuffer_format a VkFormat. Each eval makes one frame between the
- * last backbuffer and this one; presenting and pacing are the caller's. */
+ * last backbuffer and this one; presenting and pacing are the caller's. More than one (multi_count n): n evals with
+ * the same arguments but multi_index 1 to n, in order, each into its own out, make the n frames between them. A
+ * reset's eval is multi_index 1 (NVIDIA's rule: the reset is not read at another index). */
 int des_dlssg_vk_create(void* cmd, unsigned w, unsigned h, unsigned backbuffer_format);
 int des_dlssg_vk_eval(const DesDlssgVkEval* e);
 void des_dlssg_vk_release(void);
+/* The most frames shown for each one drawn: 2 (one made frame per pair), up to 4 where the card makes three (an
+ * RTX 50 series); 0 when frame generation is not started. Optional: a bridge without it makes 2. */
+int des_dlssg_vk_most(void);
 
 /* Ends NGX on the device (releases both features first). */
 void des_dlss_vk_shutdown(void* device);

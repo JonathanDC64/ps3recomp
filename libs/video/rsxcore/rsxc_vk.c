@@ -221,9 +221,10 @@ static const int rc_be_dlss = 0;
 
 /* RSX_FG (rsxc_fgvk.inc): frame generation made without a swap chain of the engine's, and our own pacing; FSR's on
  * every platform, DLSS's on Windows and Linux (rsxc_dlss.inc's DLSS_VK: no NVIDIA card on a Mac). RC_FG_SLOTS: the
- * pacer's command recorders, after the frames' and the overlay's. */
+ * pacer's command recorders, after the frames' and the overlay's (4x has up to six lists a game frame: the made frame,
+ * the two after it, three shows, and the image carried back; one used again waits for its last use to finish). */
 #define RC_FG_VK 1
-#define RC_FG_SLOTS 4
+#define RC_FG_SLOTS 8
 #define RC_FG_NAME(name) name##_vk   /* (its getters for the menu: rsx_out.c asks the renderer that runs) */
 
 /* Step VC2: the pipeline library is the device's VkPipelineCache
