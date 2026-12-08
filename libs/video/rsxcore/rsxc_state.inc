@@ -335,6 +335,7 @@ typedef struct {
     gpu_shader vsm;         /* RSX_MV: its motion-vector twin (mv_vs), made at its first twin draw */
     u8* vsm_code;           /* RSX_MV: a copy of the program's bytes for that; freed once made */
     u32 vsm_len;
+    int vsm_bg;             /* RSX_MV_BG: 1 while the background builder compiles vsm (mvb_add, mvb_collect) */
 } VPVSEntry;
 /* The per-draw VS cache grows and never evicts. Draws record a slot index
  * (vs_idx) and PSO keys carry it, so a slot must keep meaning the same

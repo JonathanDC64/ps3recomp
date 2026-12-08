@@ -817,15 +817,17 @@ static void pso_lib_tick(void)
  * path only). Step P3S: rec, its record in the neutral manifest (no magic:
  * none), is added once it is made, however it was. None on failure.
  * Thread-safe. */
+static __declspec(thread) int t_mvb_builder;   /* RSX_MV_BG: set on the background builders (mvb_worker) */
 static gpu_pipeline pso_create_cached(const gpu_pipeline_desc* pd, const gm_rec* rec)
 {
     uint32_t how = GPU_PIPELINE_FAILED;
     const double t0 = perf_now();
     const gpu_pipeline pso = rc_pipeline(pd, &how);
-    /* A draw that waits this long is a hitch: the first 32 are logged. */
+    /* A draw that waits this long is a hitch: the first 32 are logged (not
+     * the background builders': no draw waits for theirs). */
     { const double ms = (perf_now() - t0) * 1000.0;
       static volatile LONG said;
-      if (ms >= 8.0 && InterlockedIncrement(&said) <= 32)
+      if (ms >= 8.0 && !t_mvb_builder && InterlockedIncrement(&said) <= 32)
           printf("[D3D12] a draw waited %.0f ms for a pipeline %s (warm-up %s)\n", ms,
                  how == GPU_PIPELINE_LOADED ? "loaded from the library" : "compiled",
                  !s_pso_warm_started ? "not started" : s_pso_warm_off ? "off"

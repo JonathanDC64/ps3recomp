@@ -593,6 +593,9 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
           s_fp_vs4 = (int)hit->vs4;
           return hit->pso;
       } }
+    /* RSX_MV_BG: a twin whose vertex program's motion-vector form the builder
+     * is compiling keeps its plain pipeline, and asks again at its next draw */
+    if (key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].vsm_bg) return k_rc_no_pipe;
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -836,22 +839,29 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         if (said < 16 && ++said) printf("[D3D12] FX: fp 0x%X's variant, %d %s\n", fp_addr, k,
                                         k == 1 ? "sample changed" : "samples changed");
     }
+    /* RSX_MV_BG: a twin whose vertex program has no motion-vector form yet
+     * takes that form's text to the builder (vtext, below); mv_vs makes it
+     * here outside the pre-pass or with the builder off. */
+    char* vtext = NULL;
     if (key.mv) {   /* RSX_MV: the motion-vector twin (rsxc_mv.inc); none if either half fails */
-        const gpu_shader vm = mv_vs(vs_idx);
-        if (!GPU_VALID(vm) || !rsxc_fp_inject_mv(hlsl, sizeof hlsl, (blend & 1) != 0)) {
+        if (mvb_can()) vtext = mv_vs_text(vs_idx);
+        const gpu_shader vm = vtext ? (gpu_shader){0} : mv_vs(vs_idx);
+        if ((!vtext && !GPU_VALID(vm)) || !rsxc_fp_inject_mv(hlsl, sizeof hlsl, (blend & 1) != 0)) {
             static int said;
             if (said < 4 && ++said)
                 printf("[D3D12] RSX_MV: fp 0x%X has no motion-vector form (%s)%c", fp_addr,
-                       GPU_VALID(vm) ? "its text" : "the vertex program's", 10);
+                       (vtext || GPU_VALID(vm)) ? "its text" : "the vertex program's", 10);
+            free(vtext);
             return vp_fp_insert(&key);
         }
         vsb = vm;
     }
-    /* RSX_SHADOW_SOFT: the variant is compiled and built in the background
-     * (mvb_add; its description now, the pixel shader its builder's), and
-     * this draw takes the original program meanwhile. Outside the pre-pass,
-     * or with no room, it is built here as before. */
-    if (key.fxv & FXV_PCF) {
+    /* RSX_SHADOW_SOFT's variants and RSX_MV's twins are compiled and built in
+     * the background (mvb_add; the description now, the shaders the
+     * builder's). Meanwhile a variant's draw takes the original program, a
+     * twin's its plain pipeline. Outside the pre-pass, or with no room, they
+     * are made here as before. */
+    if ((key.fxv & FXV_PCF) || key.mv) {
         const gpu_shader none = {0};
         gpu_pipeline_desc qd;
         vp_fp_desc(&qd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
@@ -869,9 +879,23 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
             qr.cull = cull; qr.depth = depth;
             if (qr.vs_key && qr.ps_key) { qr.magic = GM_REC_MAGIC; qr.size = sizeof qr; }
         }
-        if (mvb_add(&qd, none, &qr, &key, hlsl))
+        if (mvb_add(&qd, none, &qr, &key, hlsl, vs_idx, vtext)) {
+            if (vtext) s_d3d.vp_vs[vs_idx].vsm_bg = 1;   /* (the job has the text) */
+            if (!(key.fxv & FXV_PCF)) return k_rc_no_pipe;
             return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
                                  d2c_mask, uvclamp, hdrv, 0u, mv);
+        }
+        if (vtext) {   /* (not queued: the vertex program's form made here, as before) */
+            free(vtext);
+            vtext = NULL;
+            vsb = mv_vs(vs_idx);
+            if (!GPU_VALID(vsb)) {
+                static int said;
+                if (said < 4 && ++said)
+                    printf("[D3D12] RSX_MV: fp 0x%X has no motion-vector form (the vertex program's)%c", fp_addr, 10);
+                return vp_fp_insert(&key);
+            }
+        }
     }
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
     if (!GPU_VALID(pb)) {
@@ -910,7 +934,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
 
     /* In the draw pre-pass: built with the frame's other missing pipelines
      * (psj_finish), which has pb from here. */
-    if (key.mv && mvb_add(&pd, pb, &rec, &key, NULL)) return k_rc_no_pipe;
+    if (key.mv && mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) return k_rc_no_pipe;
     if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);
