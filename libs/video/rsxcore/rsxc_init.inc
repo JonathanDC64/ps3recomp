@@ -53,6 +53,7 @@ static void frame_cmd_begin(u32 slot)
 static void frame_cmd_submit(void)
 {
     gpu_submit_desc how;
+    memset(&how, 0, sizeof how);
     how.swapchain = s_rc_swap;
     how.flags = GPU_SUBMIT_ACQUIRE_WAIT | GPU_SUBMIT_PRESENT_SIGNAL;
     gpu_cmd_end(s_rc_dev, s_rc_cmd);
@@ -190,7 +191,7 @@ static int init_d3d12(u32 width, u32 height)
         memset(&dd, 0, sizeof dd);
         if (rc_be_breadcrumbs()) dd.flags |= GPU_DEVICE_BREADCRUMBS;
         if (getenv("CELLMARK_IGPU")) dd.flags |= GPU_DEVICE_LOW_POWER;
-        dd.cmd_slots = 2 * FRAME_COUNT;   /* (step VM: the overlay's, RC_OVERLAY_SLOT on) */
+        dd.cmd_slots = 2 * FRAME_COUNT + RC_FG_SLOTS;   /* (step VM: the overlay's, RC_OVERLAY_SLOT on; then RSX_FG's pacer's) */
         s_rc_dev = rc_be_create(&dd);
         if (!start_step("device", s_rc_dev != NULL)) return -1;
     }

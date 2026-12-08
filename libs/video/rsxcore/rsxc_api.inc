@@ -425,6 +425,7 @@ static int present_queued(void)
 
 static void rc_overlay_tick(void)
 {
+    fg_tick();   /* (RC_FG_VK: the game's frame held behind a made one, when it is due; nothing without it) */
     /* Woken (rc_overlay_wake) with repaints off: the hold is made here
      * from the last frame shown, once the game has stopped presenting. */
     const int wake = s_overlay_wake && !s_overlay_repaint;
@@ -559,6 +560,7 @@ static struct gpu_device* rc_gpu_device(void) { return s_d3d.initialized ? s_rc_
 static gpu_fence overlay_gpu_submit(uint32_t flags)
 {
     gpu_submit_desc how;
+    memset(&how, 0, sizeof how);
     how.swapchain = s_rc_swap;
     how.flags = GPU_SUBMIT_ACQUIRE_WAIT | GPU_SUBMIT_PRESENT_SIGNAL | flags;
     gpu_cmd_end(s_rc_dev, s_overlay_gpu_cmd);

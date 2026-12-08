@@ -1167,6 +1167,11 @@ static void fg_present_begin(int game_frame);   /* swap_present: before a Presen
 static void fg_present_end(void);               /* ... and after it */
 static void fg_resizing(void);              /* swap_resize: before ResizeBuffers or SetFullscreenState */
 static void fg_resized(void);               /* swap_resize: the buffers have a new size */
+static void fg_tick(void);                  /* rc_overlay_tick, between frames: the pacer's frame due now (RC_FG_VK) */
+static void fg_unshown(void);               /* a frame that is not presented (RSX_FG_UNSHOWN, RC_FG_VK) */
+#ifndef RC_FG_SLOTS
+#define RC_FG_SLOTS 0                       /* command recorders of RSX_FG's own (RC_FG_VK's pacer) */
+#endif
 static void rc_acquire(void)
 {
     gpu_texture img;

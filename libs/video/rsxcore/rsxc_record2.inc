@@ -21,6 +21,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] arrays callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
+#ifdef RC_FG_VK
+    s_fgv_tick_from = 1;
+    fg_tick();   /* (the pacer's held frame, when it is due: a frame's draws can take most of its time) */
+    s_fgv_tick_from = 0;
+#endif
     /* Log the first 20 calls in detail, then every 1000th to show liveness
      * without flooding. */
     static u64 s_total = 0;
@@ -283,6 +288,11 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] indexed callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
+#ifdef RC_FG_VK
+    s_fgv_tick_from = 1;
+    fg_tick();   /* (the pacer's held frame, when it is due: a frame's draws can take most of its time) */
+    s_fgv_tick_from = 0;
+#endif
     static int log_count = 0;
     if (log_count < 8) {
         printf("[D3D12] draw_indexed(prim=%u, first=%u, count=%u)\n",

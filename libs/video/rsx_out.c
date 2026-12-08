@@ -27,6 +27,7 @@
 #endif
 #include "rsx_out.h"
 #include "rsx_d3d12_backend.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -211,6 +212,63 @@ int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsi
     return rsxc_up_drawing_d3d12(rw, rh, ow, oh, pct);
 }
 #endif
+
+/* Frame generation's counters, amount and reason, for the menu and the frame counter: as the Upscaler row's above,
+ * each renderer keeps its own (rsxc_fg_*_d3d12 in rsxc_fg.inc, rsxc_fg_*_vk in rsxc_fgvk.inc) and these ask the one
+ * that runs. Vulkan makes frames on Windows and Linux only (rsxc_vk.c's RC_FG_VK); elsewhere they answer "none". */
+#if defined(PS3RECOMP_RSX_HAL_VULKAN) && (defined(_WIN32) || defined(__linux__))
+#define RSX_OUT_FG_VK 1
+#endif
+#if defined(_WIN32)
+#define RSX_OUT_FG_D3D12 1
+#endif
+#if defined(RSX_OUT_FG_D3D12) || defined(RSX_OUT_FG_VK)
+#define RSX_OUT_FG_DECL(sfx)                                                                                           \
+    uint64_t rsxc_fg_generated_count_##sfx(void);                                                                      \
+    uint64_t rsxc_fg_shown_count_##sfx(void);                                                                          \
+    int rsxc_fg_dlss_most_##sfx(void);                                                                                 \
+    int rsxc_fg_auto_pick_##sfx(void);                                                                                 \
+    int rsxc_fg_why_##sfx(void);                                                                                       \
+    int rsxc_fg_maker_##sfx(void);                                                                                     \
+    int rsxc_fg_counter_line_##sfx(char* out, int n, int base_fps);
+#if defined(RSX_OUT_FG_D3D12)
+RSX_OUT_FG_DECL(d3d12)
+#endif
+#if defined(RSX_OUT_FG_VK)
+RSX_OUT_FG_DECL(vk)
+#endif
+#undef RSX_OUT_FG_DECL
+#endif
+#if defined(RSX_OUT_FG_D3D12) && defined(RSX_OUT_FG_VK)
+#define RSX_OUT_FG_CALL(name, args, none) return s_route == ROUTE_VULKAN ? name##_vk args : name##_d3d12 args
+#elif defined(RSX_OUT_FG_D3D12)
+#define RSX_OUT_FG_CALL(name, args, none) return name##_d3d12 args
+#elif defined(RSX_OUT_FG_VK)
+#define RSX_OUT_FG_CALL(name, args, none) return s_route == ROUTE_VULKAN ? name##_vk args : (none)
+#else
+#define RSX_OUT_FG_CALL(name, args, none) return (none)
+#endif
+uint64_t rsxc_fg_generated_count(void);
+uint64_t rsxc_fg_shown_count(void);
+int rsxc_fg_dlss_most(void);
+int rsxc_fg_auto_pick(void);
+int rsxc_fg_why(void);
+int rsxc_fg_maker(void);
+int rsxc_fg_counter_line(char* out, int n, int base_fps);
+uint64_t rsxc_fg_generated_count(void) { RSX_OUT_FG_CALL(rsxc_fg_generated_count, (), 0); }
+uint64_t rsxc_fg_shown_count(void) { RSX_OUT_FG_CALL(rsxc_fg_shown_count, (), 0); }
+int rsxc_fg_dlss_most(void) { RSX_OUT_FG_CALL(rsxc_fg_dlss_most, (), 0); }
+int rsxc_fg_auto_pick(void) { RSX_OUT_FG_CALL(rsxc_fg_auto_pick, (), 0); }
+int rsxc_fg_why(void) { RSX_OUT_FG_CALL(rsxc_fg_why, (), 0); }
+int rsxc_fg_maker(void) { RSX_OUT_FG_CALL(rsxc_fg_maker, (), 0); }
+int rsxc_fg_counter_line(char* out, int n, int base_fps)
+{
+#if !defined(RSX_OUT_FG_D3D12)
+    if (out && n > 0) out[0] = 0;   /* (Vulkan's writes its own) */
+#endif
+    RSX_OUT_FG_CALL(rsxc_fg_counter_line, (out, n, base_fps), 0);
+}
+#undef RSX_OUT_FG_CALL
 
 /* The new path's table on d3d12, null and vulkan, NULL on legacy. One load
  * and up to three compares once the route is picked. */

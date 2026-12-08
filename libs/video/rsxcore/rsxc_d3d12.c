@@ -109,6 +109,8 @@ static const int rc_be_ffx = 1;
  * chain through the bridge (gpu_d3d12_swap_replace), so only this instance
  * has it. */
 #define RC_FG_D3D12 1
+/* Its getters for the menu (rsxc_fg_*_d3d12): rsx_out.c asks the renderer that runs. */
+#define RC_FG_NAME(name) name##_d3d12
 
 /* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS, through its bridge DLL, runs on D3D12 only. */
 static const int rc_be_dlss = 1;
