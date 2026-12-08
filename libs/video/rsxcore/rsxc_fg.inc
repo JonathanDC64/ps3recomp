@@ -262,7 +262,15 @@ static struct {
  * counter adds the change in this to its rendered frames for the presented
  * rate (about 2x with RSX_FG=1). 0 without RSX_FG. Any thread; Windows only
  * (the port declares it under _WIN32). */
-uint64_t rsxc_fg_generated_count(void) { return s_fg.made_total; }
+/* (RC_FG_NAME: rsxc_fg_*_d3d12; rsx_out.c asks the renderer that runs) */
+uint64_t RC_FG_NAME(rsxc_fg_generated_count)(void);
+uint64_t RC_FG_NAME(rsxc_fg_shown_count)(void);
+int RC_FG_NAME(rsxc_fg_dlss_most)(void);
+int RC_FG_NAME(rsxc_fg_auto_pick)(void);
+int RC_FG_NAME(rsxc_fg_why)(void);
+int RC_FG_NAME(rsxc_fg_maker)(void);
+int RC_FG_NAME(rsxc_fg_counter_line)(char* out, int n, int base_fps);
+uint64_t RC_FG_NAME(rsxc_fg_generated_count)(void) { return s_fg.made_total; }
 
 /* The frames really presented to the display since the start: DXGI's own
  * present count (the proxy's, so the frames frame generation made are in it;
@@ -271,7 +279,7 @@ uint64_t rsxc_fg_generated_count(void) { return s_fg.made_total; }
  * drew: more than the drawn ones means frames are being generated now (it is
  * not when HDR, a window not in front or a missing input turned it off). 0
  * without RSX_FG. Any thread; Windows only (the port declares it under _WIN32). */
-uint64_t rsxc_fg_shown_count(void) { return s_fg.shown_total; }
+uint64_t RC_FG_NAME(rsxc_fg_shown_count)(void) { return s_fg.shown_total; }
 
 /* After a Present: DXGI's presents since the last one, added to shown_total. */
 static void fg_shown_sample(void)
@@ -1136,15 +1144,15 @@ static int fgm_inputs_wanted(void)
 /* For a menu (the port declares them under _WIN32; 0 without RSX_FG or before its engine is on):
  * The most DLSS frame generation makes on this GPU, as a multiplier (x2 on an RTX 40; Streamline says, so it is
  * known once the engine started); 0 when DLSS frame generation is not running. */
-int rsxc_fg_dlss_most(void) { return s_fg.on && s_fg.kind == FG_DLSS ? (int)s_sl.max + 1 : 0; }
+int RC_FG_NAME(rsxc_fg_dlss_most)(void) { return s_fg.on && s_fg.kind == FG_DLSS ? (int)s_sl.max + 1 : 0; }
 
 /* The multiplier in force now: Auto's pick (which has held 2 s) or the fixed one; 0 when none (no frames are made:
  * rsxc_fg_why says why). */
-int rsxc_fg_auto_pick(void) { return s_fg.on && fg_wanted() ? s_fgm.held : 0; }
+int RC_FG_NAME(rsxc_fg_auto_pick)(void) { return s_fg.on && fg_wanted() ? s_fgm.held : 0; }
 
 /* Why no frames are made now (FG_WHY_*, rsxc_fg_auto.h): 2x past the display, HDR, the window not in front, no inputs
  * (menus, movies, loading), the engine not running here. 0: they are, or frame generation is off. */
-int rsxc_fg_why(void)
+int RC_FG_NAME(rsxc_fg_why)(void)
 {
     if (s_fg_asked && !s_fg.on) return FG_WHY_ENGINE;
     if (!s_fg.on) return FG_WHY_NONE;
@@ -1165,16 +1173,16 @@ int rsxc_up_rule_fg_why(int maker, int aa, int hdr_blocks) { return upr_fg_rule(
 
 /* For the frame rate counter (the port declares them under _WIN32): the engine chosen in Settings now, FG_MAKER_*
  * (rsxc_fg_auto.h): 0 when frame generation is Off, the engine that is asked for otherwise (running or not). */
-int rsxc_fg_maker(void) { return fg_engine(); }
+int RC_FG_NAME(rsxc_fg_maker)(void) { return fg_engine(); }
 
 /* The counter's line under the big number (rsxc_fg_auto.h, fg_counter_text): while frames are made "Base <base_fps> \xC2\xB7
  * DLSS FG x2", else the state in a few words ("DLSS FG paused (menu)", "FSR FG off (60 Hz display)"). Nothing (0, out
  * empty) when frame generation is Off in Settings. base_fps: the game's own rate, which the counter measures. */
-int rsxc_fg_counter_line(char* out, int n, int base_fps)
+int RC_FG_NAME(rsxc_fg_counter_line)(char* out, int n, int base_fps)
 {
     if (!out || n <= 0) return 0;
     const int maker = fg_engine();
-    return fg_counter_text(out, (size_t)n, maker, maker ? rsxc_fg_why() : FG_WHY_NONE, rsxc_fg_auto_pick(), base_fps,
+    return fg_counter_text(out, (size_t)n, maker, maker ? RC_FG_NAME(rsxc_fg_why)() : FG_WHY_NONE, RC_FG_NAME(rsxc_fg_auto_pick)(), base_fps,
                            s_fgm.refresh_mhz);
 }
 
@@ -2592,7 +2600,10 @@ static void fg_stop(void)
     }
 }
 
-#else  /* !RC_FG_D3D12 */
+static void fg_tick(void) {}      /* (AMD's swap chain and Streamline's pace the made frames themselves) */
+static void fg_unshown(void) {}
+
+#elif !defined(RC_FG_VK)   /* (RC_FG_VK: rsxc_fgvk.inc) */
 
 static int fg_ran(int ran, const SceneCam* sc, int split)
 {
@@ -2623,5 +2634,7 @@ static void fg_present_end(void) {}
 static void fg_resizing(void) {}
 static void fg_resized(void) {}
 static void fg_switch(void) {}
+static void fg_tick(void) {}
+static void fg_unshown(void) {}
 
 #endif

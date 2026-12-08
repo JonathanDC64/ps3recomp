@@ -143,6 +143,9 @@ static gpu_device* rc_be_create(const gpu_device_desc* dd)
     /* RSX_AA=5 (rsxc_dlss.inc): what NVIDIA's DLSS needs on an NVIDIA device, made with the device as Vulkan
      * requires (it changes nothing else); RSX_DLSS_VK_EXT=0 leaves it out. */
     if (ps3_env_int("RSX_DLSS_VK_EXT", 1)) dn.flags |= GPU_DEVICE_NGX;
+    /* NVIDIA Reflex (rsxc_fgvk.inc: while DLSS frame generation runs); nothing changes until it is used.
+     * RSX_REFLEX_VK_EXT=0 leaves it out (a diagnostic). */
+    if (ps3_env_int("RSX_REFLEX_VK_EXT", 1)) dn.flags |= GPU_DEVICE_LOW_LATENCY;
 #endif
     gpu_device* const d = gpu_vk_create(&dn);
     if (d) rc_vk_spv_options(d);
@@ -214,6 +217,14 @@ static const int rc_be_ffx = 1;
 static const int rc_be_dlss = 1;
 #else
 static const int rc_be_dlss = 0;
+#endif
+
+/* RSX_FG (rsxc_fgvk.inc): frame generation made without a swap chain of the engine's, and our own pacing; DLSS's
+ * and FSR's, on Windows and Linux. RC_FG_SLOTS: the pacer's command recorders, after the frames' and the overlay's. */
+#if defined(_WIN32) || defined(__linux__)
+#define RC_FG_VK 1
+#define RC_FG_SLOTS 4
+#define RC_FG_NAME(name) name##_vk   /* (its getters for the menu: rsx_out.c asks the renderer that runs) */
 #endif
 
 /* Step VC2: the pipeline library is the device's VkPipelineCache

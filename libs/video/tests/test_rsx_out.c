@@ -48,6 +48,7 @@
 #include <unistd.h>
 #define MAX_PATH 4096
 #endif
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -245,6 +246,41 @@ int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, u
     return UP_VK;
 }
 #endif
+
+/* Each renderer's frame generation getters (rsxc_fg.inc, rsxc_fgvk.inc), told apart the same way: Vulkan's on Windows
+ * and Linux, D3D12's on Windows; rsx_out.c's plain-named ones ask the one that runs ("none" where it has none). */
+enum { FG_D3D12 = 33, FG_VK = 44 };
+#define FG_STUBS(sfx, v)                                                                                               \
+    uint64_t rsxc_fg_generated_count_##sfx(void);                                                                      \
+    uint64_t rsxc_fg_shown_count_##sfx(void);                                                                          \
+    int rsxc_fg_dlss_most_##sfx(void);                                                                                 \
+    int rsxc_fg_auto_pick_##sfx(void);                                                                                 \
+    int rsxc_fg_why_##sfx(void);                                                                                       \
+    int rsxc_fg_maker_##sfx(void);                                                                                     \
+    int rsxc_fg_counter_line_##sfx(char* out, int n, int base_fps);                                                    \
+    uint64_t rsxc_fg_generated_count_##sfx(void) { return (v); }                                                       \
+    uint64_t rsxc_fg_shown_count_##sfx(void) { return (v) + 1; }                                                       \
+    int rsxc_fg_dlss_most_##sfx(void) { return (v) + 2; }                                                              \
+    int rsxc_fg_auto_pick_##sfx(void) { return (v) + 3; }                                                              \
+    int rsxc_fg_why_##sfx(void) { return (v) + 4; }                                                                    \
+    int rsxc_fg_maker_##sfx(void) { return (v) + 5; }                                                                  \
+    int rsxc_fg_counter_line_##sfx(char* out, int n, int base_fps)                                                     \
+    {                                                                                                                  \
+        if (out && n > 0) snprintf(out, (size_t)n, "%s", #sfx);                                                        \
+        return (v) + 6 + base_fps * 0;                                                                                 \
+    }
+#ifdef _WIN32
+FG_STUBS(d3d12, FG_D3D12)
+#endif
+FG_STUBS(vk, FG_VK)
+#undef FG_STUBS
+uint64_t rsxc_fg_generated_count(void);
+uint64_t rsxc_fg_shown_count(void);
+int rsxc_fg_dlss_most(void);
+int rsxc_fg_auto_pick(void);
+int rsxc_fg_why(void);
+int rsxc_fg_maker(void);
+int rsxc_fg_counter_line(char* out, int n, int base_fps);
 
 #define FIELD_V_(name, legacy, params, args)      .name = TAB_PREFIX(name),
 #define FIELD_R_(ret, name, legacy, params, args) .name = TAB_PREFIX(name),
@@ -499,6 +535,24 @@ static int run_case(const char* name)
     check(rsxc_up_why() == up, "the upscaler's reason came from the renderer that runs");
     check(rsxc_up_drawing(NULL, NULL, NULL, NULL, NULL) == up, "what drew came from the renderer that runs");
 #endif
+    {
+        /* Frame generation's getters too: Vulkan's on its route, D3D12's on the others (none off Windows). */
+        const int vk = !strcmp(c->route, "vulkan");
+#ifdef _WIN32
+        const int fg = vk ? FG_VK : FG_D3D12;
+#else
+        const int fg = vk ? FG_VK : 0;
+#endif
+        const int on = vk || fg;
+        char line[16] = "x";
+        const int got = rsxc_fg_counter_line(line, (int)sizeof line, 30);
+        check(rsxc_fg_generated_count() == (uint64_t)fg && rsxc_fg_shown_count() == (uint64_t)(on ? fg + 1 : 0)
+                  && rsxc_fg_dlss_most() == (on ? fg + 2 : 0) && rsxc_fg_auto_pick() == (on ? fg + 3 : 0)
+                  && rsxc_fg_why() == (on ? fg + 4 : 0) && rsxc_fg_maker() == (on ? fg + 5 : 0),
+              "frame generation's getters came from the renderer that runs");
+        check(got == (on ? fg + 6 : 0) && !strcmp(line, !on ? "" : vk ? "vk" : "d3d12"),
+              "the frame counter's line came from the renderer that runs");
+    }
     /* The renderer that runs has the overlay and the tag, whether it was
      * handed them at the start or after a failed one; the overlay v2 too,
      * but on legacy, which has none. */

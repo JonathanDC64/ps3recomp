@@ -531,6 +531,12 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
     };
     int e_ngx = (desc->flags & GPU_DEVICE_NGX) && dd->props.vendorID == 0x10DEu;
+#ifdef VK_NV_low_latency2
+    const int e_ll = e_pid && (desc->flags & GPU_DEVICE_LOW_LATENCY) && dd->props.vendorID == 0x10DEu &&
+                     ext_has(ep, n, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+#else
+    const int e_ll = 0;
+#endif
     for (uint32_t i = 0; e_ngx && i < sizeof ngx_ext / sizeof ngx_ext[0]; i++)
         e_ngx = ext_has(ep, n, ngx_ext[i]);
 #ifdef _WIN32
@@ -641,6 +647,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int use_cp = e_cp && (desc->flags & GPU_DEVICE_BREADCRUMBS) && !(mask & GPU_CAP_BREADCRUMBS);
     const int use_host = e_host && !(mask & GPU_CAP_HOST_IMPORT);
     const int use_hdr = e_hdr && !(mask & GPU_CAP_HDR_METADATA);
+    const int use_ll = e_ll && pid.presentId && !(mask & GPU_CAP_LOW_LATENCY);   /* (it needs present ids) */
 
     name_list ext;
     memset(&ext, 0, sizeof ext);
@@ -683,6 +690,9 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     if (use_host) list_add(&ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (use_cp) list_add(&ext, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (use_hdr) list_add(&ext, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+#ifdef VK_NV_low_latency2
+    if (use_ll) list_add(&ext, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+#endif
     for (uint32_t i = 0; e_ngx && i < sizeof ngx_ext / sizeof ngx_ext[0]; i++) list_add(&ext, ngx_ext[i]);
 #ifdef _WIN32
     if (e_fse) list_add(&ext, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
@@ -692,13 +702,24 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     dd->has_portability = e_port ? 1u : 0u;
 #endif
 
-    const float prio = 1.0f;
+    /* A second queue of the family when it has one (GPU_CAP_QUEUE2: frame generation's presents) */
+    const float prio[2] = {1.0f, 1.0f};
+    uint32_t nfam = 0, nq = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties(dd->phys, &nfam, NULL);
+    if (dd->qfamily < nfam && !(mask & GPU_CAP_QUEUE2)) {
+        VkQueueFamilyProperties* const fp = (VkQueueFamilyProperties*)calloc(nfam, sizeof *fp);
+        if (fp) {
+            vkGetPhysicalDeviceQueueFamilyProperties(dd->phys, &nfam, fp);
+            if (fp[dd->qfamily].queueCount >= 2) nq = 2;
+            free(fp);
+        }
+    }
     VkDeviceQueueCreateInfo qi;
     memset(&qi, 0, sizeof qi);
     qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qi.queueFamilyIndex = dd->qfamily;
-    qi.queueCount = 1;
-    qi.pQueuePriorities = &prio;
+    qi.queueCount = nq;
+    qi.pQueuePriorities = prio;
     VkDeviceCreateInfo ci;
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -715,6 +736,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     }
     volkLoadDeviceTable(&dd->vk, dd->device);
     dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 0, &dd->queue);
+    if (nq >= 2) dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 1, &dd->queue2);
 
     dd->has_ngx = e_ngx ? 1u : 0u;
     memcpy(dd->dev_ext, ext.name, ext.n * sizeof ext.name[0]);
@@ -742,6 +764,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     dd->has_host_import = (uint32_t)use_host;
     dd->has_checkpoints = (uint32_t)use_cp;
     dd->has_hdr_meta = (uint32_t)use_hdr;
+    dd->has_low_latency = (uint32_t)use_ll;
 #ifdef _WIN32
     dd->has_fse = (uint32_t)e_fse;
 #endif
@@ -782,6 +805,8 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_surface) b |= GPU_CAP_TEARING;
     if (dd->has_swap_maint1) b |= GPU_CAP_PRESENT_MODE_SWITCH;
     if (dd->has_present_wait) b |= GPU_CAP_PRESENT_WAIT;
+    if (dd->queue2) b |= GPU_CAP_QUEUE2;
+    if (dd->has_low_latency && dd->ll_sem) b |= GPU_CAP_LOW_LATENCY;
     if (dd->has_colorspace) b |= GPU_CAP_HDR_SCRGB;
     if (dd->has_hdr_meta) b |= GPU_CAP_HDR_METADATA;
     if (dd->has_fault) b |= GPU_CAP_DEVICE_FAULT;
@@ -906,6 +931,8 @@ static void device_free(gpu_vk_device* dd)
             if (dd->init_ring[i].pool) dd->vk.vkDestroyCommandPool(dd->device, dd->init_ring[i].pool, NULL);
         if (dd->oneshot_pool) dd->vk.vkDestroyCommandPool(dd->device, dd->oneshot_pool, NULL);
         if (dd->timeline) dd->vk.vkDestroySemaphore(dd->device, dd->timeline, NULL);
+        if (dd->timeline2) dd->vk.vkDestroySemaphore(dd->device, dd->timeline2, NULL);
+        if (dd->ll_sem) dd->vk.vkDestroySemaphore(dd->device, dd->ll_sem, NULL);
         dd->vk.vkDestroyDevice(dd->device, NULL);
     }
     if (dd->messenger) vkDestroyDebugUtilsMessengerEXT(dd->instance, dd->messenger, NULL);
@@ -937,6 +964,7 @@ static void device_free(gpu_vk_device* dd)
     free(dd->marks);
     gpu_vk_mutex_fini(&dd->lock);
     gpu_vk_mutex_fini(&dd->qlock);
+    gpu_vk_mutex_fini(&dd->qlock2);
     gpu_vk_mutex_fini(&dd->pso_lock);
     free(dd);
 }
@@ -1012,6 +1040,10 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
         si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         si.pNext = &ti;
         if (dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &dd->timeline) != VK_SUCCESS) return 0;
+        if (dd->queue2 && dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &dd->timeline2) != VK_SUCCESS)
+            dd->queue2 = VK_NULL_HANDLE;   /* (no second timeline: one queue) */
+        if (dd->has_low_latency && dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &dd->ll_sem) != VK_SUCCESS)
+            dd->ll_sem = VK_NULL_HANDLE;   /* (no sleep: no GPU_CAP_LOW_LATENCY) */
     }
 
     /* A command pool and buffer per recorder (reset whole at each begin). */
@@ -1909,16 +1941,83 @@ void gpu_vk_rec_barriers(gpu_cmd* c, uint32_t n, const gpu_barrier* list)
  * Submitting, the timeline
  * -------------------------------------------------------------------------*/
 
+/* GPU_CAP_LOW_LATENCY: the submit tagged with the frame it works for (GPU_LATENCY_SUBMIT_ID), as Reflex asks. */
+#ifdef VK_NV_low_latency2
+#define LL_SUBMIT_ID(dd, si)                                                     \
+    VkLatencySubmissionPresentIdNV llp;                                          \
+    if ((dd)->ll_submit_id) {                                                    \
+        memset(&llp, 0, sizeof llp);                                             \
+        llp.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;          \
+        llp.presentID = (dd)->ll_submit_id;                                      \
+        (si).pNext = &llp;                                                       \
+    }
+#else
+#define LL_SUBMIT_ID(dd, si)
+#endif
+
+/* how->wait: a wait for a fence of either timeline, at the top of the work. */
+static void submit_wait(gpu_vk_device* dd, gpu_fence f, VkSemaphoreSubmitInfo* wait, uint32_t* nwait)
+{
+    if (!f) return;
+    memset(&wait[*nwait], 0, sizeof wait[*nwait]);
+    wait[*nwait].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait[*nwait].semaphore = (f & GPU_FENCE_QUEUE2) ? dd->timeline2 : dd->timeline;
+    wait[*nwait].value = f & ~GPU_FENCE_QUEUE2;
+    wait[*nwait].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    (*nwait)++;
+}
+
+/* GPU_CAP_QUEUE2's submits: their own timeline, no first layouts (the textures they touch were used on the first
+ * queue before), the fence with GPU_FENCE_QUEUE2. */
+static gpu_fence submit_q2(gpu_vk_device* dd, gpu_cmd* const* cmds, uint32_t n, const gpu_submit_desc* how)
+{
+    VkCommandBufferSubmitInfo cbi[8];
+    VkSemaphoreSubmitInfo wait[3], sig[3];
+    uint32_t nwait = 0, nsig = 0;
+    if (n > 8) return 0;
+    memset(cbi, 0, sizeof cbi);
+    for (uint32_t i = 0; i < n; i++) {
+        cbi[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbi[i].commandBuffer = cmds[i]->cb;
+    }
+    memset(wait, 0, sizeof wait);
+    memset(sig, 0, sizeof sig);
+    gpu_vk_lock(&dd->qlock2);
+    const uint64_t value = ++dd->timeline2_value;
+    gpu_vk_swap_submit_sems(dd, how, wait, &nwait, sig, &nsig);
+    submit_wait(dd, how->wait, wait, &nwait);
+    sig[nsig].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    sig[nsig].semaphore = dd->timeline2;
+    sig[nsig].value = value;
+    sig[nsig].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    nsig++;
+    VkSubmitInfo2 si;
+    memset(&si, 0, sizeof si);
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.waitSemaphoreInfoCount = nwait;
+    si.pWaitSemaphoreInfos = wait;
+    si.commandBufferInfoCount = n;
+    si.pCommandBufferInfos = cbi;
+    si.signalSemaphoreInfoCount = nsig;
+    si.pSignalSemaphoreInfos = sig;
+    LL_SUBMIT_ID(dd, si);
+    const VkResult r = dd->vk.vkQueueSubmit2(dd->queue2, 1, &si, VK_NULL_HANDLE);
+    gpu_vk_unlock(&dd->qlock2);
+    if (r != VK_SUCCESS) gpu_vk_lost_note(dd, r);
+    return value | GPU_FENCE_QUEUE2;
+}
+
 /* Every submit signals the timeline (the new textures' first layouts and
  * deferred frees go by it); a fence is handed back only when asked. The new
  * textures' first layouts run first. */
 static gpu_fence vkb_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, const gpu_submit_desc* how)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
+    if (how && how->queue == 1 && dd->queue2) return submit_q2(dd, cmds, n, how);
     VkCommandBufferSubmitInfo stack[33];
     VkCommandBufferSubmitInfo* cbi = n + 1 <= 33 ? stack
                                                  : (VkCommandBufferSubmitInfo*)malloc((n + 1) * sizeof *cbi);
-    VkSemaphoreSubmitInfo wait[2], sig[3];
+    VkSemaphoreSubmitInfo wait[3], sig[3];
     uint32_t nwait = 0, nsig = 0, k = 0;
     if (!cbi) return 0;
     gpu_vk_lock(&dd->qlock);
@@ -1936,6 +2035,7 @@ static gpu_fence vkb_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, con
     memset(wait, 0, sizeof wait);
     memset(sig, 0, sizeof sig);
     gpu_vk_swap_submit_sems(dd, how, wait, &nwait, sig, &nsig);
+    if (how) submit_wait(dd, how->wait, wait, &nwait);
     sig[nsig].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     sig[nsig].semaphore = dd->timeline;
     sig[nsig].value = value;
@@ -1950,6 +2050,7 @@ static gpu_fence vkb_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, con
     si.pCommandBufferInfos = cbi;
     si.signalSemaphoreInfoCount = nsig;
     si.pSignalSemaphoreInfos = sig;
+    LL_SUBMIT_ID(dd, si);
     const VkResult r = dd->vk.vkQueueSubmit2(dd->queue, 1, &si, VK_NULL_HANDLE);
     gpu_vk_unlock(&dd->qlock);
     if (cbi != stack) free(cbi);
@@ -2038,12 +2139,18 @@ static uint64_t vkb_fence_completed(gpu_device* d)
 static int vkb_fence_wait(gpu_device* d, gpu_fence f, uint32_t timeout_ms)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
-    if (vkb_fence_completed(d) >= f) return 0;
+    const int q2 = (f & GPU_FENCE_QUEUE2) != 0;
+    if (q2) {
+        if (!dd->timeline2 || dd->lost) return 0;
+        f &= ~GPU_FENCE_QUEUE2;
+    } else if (vkb_fence_completed(d) >= f) {
+        return 0;
+    }
     VkSemaphoreWaitInfo wi;
     memset(&wi, 0, sizeof wi);
     wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     wi.semaphoreCount = 1;
-    wi.pSemaphores = &dd->timeline;
+    wi.pSemaphores = q2 ? &dd->timeline2 : &dd->timeline;
     wi.pValues = &f;
     const VkResult r = dd->vk.vkWaitSemaphores(dd->device, &wi, (uint64_t)timeout_ms * 1000000ull);
     if (r == VK_SUCCESS) return 0;
@@ -2059,6 +2166,13 @@ static void vkb_wait_idle(gpu_device* d)
     const gpu_fence f = vkb_signal(d);
     while (vkb_fence_wait(d, f, 2000))
         if (dd->lost) break;
+    if (dd->queue2) {   /* (GPU_CAP_QUEUE2: its work as well) */
+        gpu_vk_lock(&dd->qlock2);
+        const uint64_t v2 = dd->timeline2_value;
+        gpu_vk_unlock(&dd->qlock2);
+        while (v2 && vkb_fence_wait(d, v2 | GPU_FENCE_QUEUE2, 2000))
+            if (dd->lost) break;
+    }
     gpu_vk_defer_collect(dd, 0);
     if (dd->gt_ok)
         for (uint32_t i = 0; i < dd->nslots; i++) gt_read(dd, &dd->slot[i]);
@@ -2272,6 +2386,8 @@ static void* vkb_native(gpu_device* d, uint32_t kind, uint64_t handle)
 #define vkb_swap_stats           gpu_vk_swap_stats
 #define vkb_swap_hdr             gpu_vk_swap_hdr
 #define vkb_swap_hdr_offered     gpu_vk_swap_hdr_offered
+#define vkb_swap_latency         gpu_vk_swap_latency
+#define vkb_swap_images          gpu_vk_swap_images
 
 #define VKB_VT_INIT(name, form, ret, params, args) vkb_##name,
 static const gpu_vt k_vk_vt = { GPU_VT_FUNCS(VKB_VT_INIT) };
@@ -2290,6 +2406,7 @@ gpu_device* gpu_vk_create(const gpu_device_desc* desc)
     if (!dd) return NULL;
     gpu_vk_mutex_init(&dd->lock);
     gpu_vk_mutex_init(&dd->qlock);
+    gpu_vk_mutex_init(&dd->qlock2);
     gpu_vk_mutex_init(&dd->pso_lock);
     dd->base.vt = &k_vk_vt;
     dd->flags = desc->flags;

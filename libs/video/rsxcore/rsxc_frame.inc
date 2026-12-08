@@ -1447,6 +1447,8 @@ static void rf_tail(RfJob* const j)
       }
       if (j->present && knob_present() && !s_session_locked && !window_hidden())   /* skipped for an offscreen-only batch */
           swap_present(1);
+      else if (j->present)
+          fg_unshown();   /* (RSX_FG_UNSHOWN, a diagnostic: frames made with nothing shown) */
       QueryPerformanceCounter(&_pq1);
       if (j->present) frame_log(_pq0.QuadPart, _pq1.QuadPart);
       if (j->present && !j->threaded) pso_lib_tick();   /* (a threaded batch: rf_handoff) */

@@ -140,6 +140,7 @@ static struct {
     int           up;                  /* NGX was started (the Vulkan half can start for frame generation alone) */
 #if defined(DLSS_VK)
     DlssExtFn     dext;
+    unsigned      avail;               /* what NGX said can run (DES_DLSS_VK_SR / _FG): frame generation's too */
 #endif
     DlssApiFn     api;
     DlssInitFn    init;
@@ -312,6 +313,7 @@ static int dlss_load_work(void* dev)
             }
     }
     const unsigned av = s_dl.init(inst, pd, vdev, (void*)(uintptr_t)vkGetInstanceProcAddr, gdpa, s_dl.wdir, s_dl.wdata);
+    s_dl.avail = av;
     if (av) s_dl.up = 1;
     if (!(av & DES_DLSS_VK_SR)) {
         printf("[DLAA] DLSS is not available here: %s: TAA instead\n", s_dl.why());
@@ -470,6 +472,9 @@ static void dlss_bg_start(void)
     void* const dev = gpu_native(s_rc_dev, GPU_NATIVE_DEVICE, 0);
     if (!dev) return;
     int dl = rc_be_dlss && aa_mode() == 5 && !s_dl.load;
+#if defined(RC_FG_VK)
+    if (rc_be_dlss && ps3_env_int("RSX_FG", 0) >= 2 && !s_dl.load) dl = 1;   /* (DLSS frame generation starts NGX too) */
+#endif
     int sl = 0;
 #if defined(RC_FG_D3D12)
     sl = rc_be_ffx && fg_engine() == 2 && !s_sl.mod && !s_fgsw.sl_dead;
