@@ -921,26 +921,6 @@ static void dlss_shutdown(void)
     if (s_dl.load == 1) s_dl.load = 0;
 }
 
-#if defined(RC_UP_NAME)
-/* For a menu, through rsxc_up_why (rsx_out.c), which asks the renderer that runs (each one's copy is
- * rsxc_up_why_<backend>): why the upscaler RSX_AA names (4 FSR 3.1, 5 DLSS) is not running, as UP_WHY_* (rsxc_up.inc):
- * 0 when it is, when none is named, or before it was first asked for (TAA runs in its place while it is not). */
-int RC_UP_NAME(rsxc_up_why)(void);
-int RC_UP_NAME(rsxc_up_why)(void)
-{
-    const int m = aa_mode();
-    if (m != 4 && m != 5) return UP_WHY_NONE;
-    if (m == 4 ? !rc_be_ffx : !rc_be_dlss) return UP_WHY_BACKEND;
-    return m == 4 ? s_up_why_fsr : s_up_why_dlss;
-}
-#endif
-
-#if defined(RC_UP_D3D12)
-/* The words for a code, plain, to read after "<engine> is not running: " ("" for none). (The port declares it under
- * _WIN32; one copy, the D3D12 renderer's: the words are the same for every renderer.) */
-const char* rsxc_up_why_text(int why) { return upr_why_text(why); }   /* (rsxc_up_rules.h) */
-#endif
-
 #else  /* a Mac, or no FSR backend */
 
 static void dlss_shutdown(void) {}
@@ -957,4 +937,26 @@ static int dlss_run(const SceneCam* sc, u32 par, const float* jit, const float* 
     return rc_be_dlss && 0;   /* (NVIDIA's DLSS: D3D12, and Vulkan on Windows and Linux) */
 }
 
+#endif
+
+#if defined(RC_UP_NAME)
+/* For a menu, through rsxc_up_why (rsx_out.c), which asks the renderer that runs (each one's copy is
+ * rsxc_up_why_<backend>): why the upscaler RSX_AA names (4 FSR 3.1, 5 DLSS) is not running, as UP_WHY_* (rsxc_up.inc):
+ * 0 when it is, when none is named, or before it was first asked for (TAA runs in its place while it is not). On every
+ * platform: a Mac's Vulkan answers UP_WHY_BACKEND for DLSS. */
+int RC_UP_NAME(rsxc_up_why)(void);
+int RC_UP_NAME(rsxc_up_why)(void)
+{
+    const int m = aa_mode();
+    if (m != 4 && m != 5) return UP_WHY_NONE;
+    if (m == 4 ? !rc_be_ffx : !rc_be_dlss) return UP_WHY_BACKEND;
+    return m == 4 ? s_up_why_fsr : s_up_why_dlss;
+}
+#endif
+
+#if defined(RC_UP_D3D12) || (defined(RC_UP_NAME) && !defined(_WIN32))
+/* The words for a code, plain, to read after "<engine> is not running: " ("" for none). One copy, as the words are the
+ * same for every renderer: the D3D12 renderer's on Windows, the Vulkan renderer's elsewhere (no D3D12 one there). */
+const char* rsxc_up_why_text(int why);
+const char* rsxc_up_why_text(int why) { return upr_why_text(why); }   /* (rsxc_up_rules.h) */
 #endif

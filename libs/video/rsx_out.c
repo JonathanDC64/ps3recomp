@@ -183,15 +183,23 @@ int rsx_out_crash_note(char* line, size_t cap)
 #endif
 }
 
+/* The Upscaler row's reason and its footer: each renderer keeps its own (rsxc_up_why_<backend> in rsxc_dlss.inc,
+ * rsxc_up_drawing_<backend> in rsxc_up.inc), and the menu hears from the one that runs. Before a route is picked, the
+ * default's (D3D12's on Windows, Vulkan's elsewhere); on the routes without one (the legacy renderer, null): D3D12's on
+ * Windows, as before, and "none" elsewhere (nothing drew there). */
 #if defined(_WIN32)
-/* The Upscaler row's reason and its footer (the port declares them under _WIN32): each renderer keeps its own
- * (rsxc_up_why_<backend> in rsxc_dlss.inc, rsxc_up_drawing_<backend> in rsxc_up.inc), and the menu hears from the one
- * that runs (D3D12's before a route is picked, and on the routes without one: nothing drew there). */
 int rsxc_up_why_d3d12(void);
 int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+#endif
 #if defined(PS3RECOMP_RSX_HAL_VULKAN)
 int rsxc_up_why_vk(void);
 int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+/* Vulkan's answers: its route, or no route yet where it is the default. */
+static int up_asks_vk(void)
+{
+    const long r = s_route;
+    return r == ROUTE_VULKAN || (ROUTE_DEFAULT == ROUTE_VULKAN && r == ROUTE_NONE);
+}
 #endif
 int rsxc_up_why(void);
 int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
@@ -199,24 +207,37 @@ int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsi
 int rsxc_up_why(void)
 {
 #if defined(PS3RECOMP_RSX_HAL_VULKAN)
-    if (s_route == ROUTE_VULKAN) return rsxc_up_why_vk();
+    if (up_asks_vk()) return rsxc_up_why_vk();
 #endif
+#if defined(_WIN32)
     return rsxc_up_why_d3d12();
+#else
+    return 0;   /* (UP_WHY_NONE) */
+#endif
 }
 
 int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
 {
 #if defined(PS3RECOMP_RSX_HAL_VULKAN)
-    if (s_route == ROUTE_VULKAN) return rsxc_up_drawing_vk(rw, rh, ow, oh, pct);
+    if (up_asks_vk()) return rsxc_up_drawing_vk(rw, rh, ow, oh, pct);
 #endif
+#if defined(_WIN32)
     return rsxc_up_drawing_d3d12(rw, rh, ow, oh, pct);
-}
+#else
+    if (rw) *rw = 0u;
+    if (rh) *rh = 0u;
+    if (ow) *ow = 0u;
+    if (oh) *oh = 0u;
+    if (pct) *pct = 0u;
+    return 0;
 #endif
+}
 
 /* Frame generation's counters, amount and reason, for the menu and the frame counter: as the Upscaler row's above,
  * each renderer keeps its own (rsxc_fg_*_d3d12 in rsxc_fg.inc, rsxc_fg_*_vk in rsxc_fgvk.inc) and these ask the one
- * that runs. Vulkan makes frames on Windows and Linux only (rsxc_vk.c's RC_FG_VK); elsewhere they answer "none". */
-#if defined(PS3RECOMP_RSX_HAL_VULKAN) && (defined(_WIN32) || defined(__linux__))
+ * that runs. Vulkan makes frames on every platform (rsxc_vk.c's RC_FG_VK: FSR's everywhere, DLSS's on Windows and
+ * Linux); the routes without frame generation answer "none". */
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
 #define RSX_OUT_FG_VK 1
 #endif
 #if defined(_WIN32)

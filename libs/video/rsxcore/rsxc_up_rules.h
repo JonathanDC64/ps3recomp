@@ -118,7 +118,7 @@ static inline const char* fg_why_text(int why)
 static inline const char* upr_why_text(int why)
 {
     switch (why) {
-    case UP_WHY_BACKEND: return "it needs the D3D12 renderer";
+    case UP_WHY_BACKEND: return "it needs an NVIDIA card, on Windows or Linux";
     case UP_WHY_FILES:   return "its files are missing";
     case UP_WHY_RUNTIME: return "the Microsoft Visual C++ runtime it needs is missing";
     case UP_WHY_GPU:     return "this graphics card cannot run it (it needs an NVIDIA RTX card)";
@@ -145,7 +145,8 @@ typedef struct UprIn {
     int fg;           /* FG_MAKER_*: RSX_FG's engine (0 Off) */
     int fg_mult;      /* RSX_FG_MULT: 0 Auto, else the fixed amount */
     int hdr_blocks;   /* HDR output keeps this engine from making frames (fg_hdr_blocks), not just on */
-    int d3d12;        /* the renderer is D3D12 (DLSS and frame generation run on it only; FSR 3.1 on Vulkan too) */
+    int dlss_backend; /* the renderer has NVIDIA's DLSS and its frame generation (D3D12, and Vulkan on Windows and
+                       * Linux; not a Mac). FSR 3.1's upscaler and frame generation run on every renderer. */
     int up_fail;      /* UP_WHY_* the named upscaler's load or start left (files, runtime, GPU, driver, start); 0 none */
     int fg_gpu;       /* the GPU can run the frame generation engine (DLSS's: an RTX 40 or newer; FSR's: any) */
     int fg_files;     /* its files are there */
@@ -175,20 +176,20 @@ static inline UprOut upr_decide(const UprIn* in)
     const int aa = upr_aa(in->aa);
     o.aa_run = aa;
     if (aa == UPR_AA_FSR || aa == UPR_AA_DLSS) {
-        if (aa == UPR_AA_DLSS && !in->d3d12) o.up_why = UP_WHY_BACKEND;
+        if (aa == UPR_AA_DLSS && !in->dlss_backend) o.up_why = UP_WHY_BACKEND;
         else if (in->up_fail > UP_WHY_NONE && in->up_fail <= UP_WHY_START) o.up_why = in->up_fail;
         if (o.up_why) o.aa_run = UPR_AA_TAA;
     }
     o.upscale = in->scale_pct > 0 && in->scale_pct < 100 && o.aa_run >= UPR_AA_TAA;
     o.scale_pct = 100;
     if (o.upscale) {
-        o.scale_pct = upr_pct(in->scale_pct < 25 ? 25 : in->scale_pct, aa, in->d3d12);
+        o.scale_pct = upr_pct(in->scale_pct < 25 ? 25 : in->scale_pct, aa, in->dlss_backend);
     }
     o.dlaa = o.aa_run == UPR_AA_DLSS && !o.upscale;
 
     const int maker = in->fg == FG_MAKER_FSR || in->fg == FG_MAKER_DLSS ? in->fg : FG_MAKER_NONE;
     if (maker == FG_MAKER_NONE) return o;
-    if (!in->d3d12 || !in->fg_gpu || !in->fg_files || in->fg_fail) {
+    if ((maker == FG_MAKER_DLSS && !in->dlss_backend) || !in->fg_gpu || !in->fg_files || in->fg_fail) {
         o.fg_why = FG_WHY_ENGINE;
         return o;
     }
@@ -207,7 +208,8 @@ static inline UprOut upr_decide(const UprIn* in)
 }
 
 /* For a menu's notes, before the game runs (rsxc_up_rule_fg_why): the rules for these choices alone, with the engine taken
- * as ready, the renderer D3D12 and a fixed 2x (so the display does not matter): FG_WHY_NONE, FG_WHY_HDR or FG_WHY_NO_AA.
+ * as ready on a renderer that has it and a fixed 2x (so the display does not matter): FG_WHY_NONE, FG_WHY_HDR or
+ * FG_WHY_NO_AA.
  * hdr_blocks as in fg_why_pick (the caller says whether HDR output would block this engine). */
 static inline int upr_fg_rule(int maker, int aa, int hdr_blocks)
 {
@@ -217,7 +219,7 @@ static inline int upr_fg_rule(int maker, int aa, int hdr_blocks)
     in.fg = maker;
     in.fg_mult = 2;
     in.hdr_blocks = hdr_blocks;
-    in.d3d12 = in.fg_gpu = in.fg_files = 1;
+    in.dlss_backend = in.fg_gpu = in.fg_files = 1;
     return upr_decide(&in).fg_why;
 }
 
