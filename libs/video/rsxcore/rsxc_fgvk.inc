@@ -1,5 +1,6 @@
-/* rsxc_fgvk.inc: RSX_FG on the Vulkan renderer (RC_FG_VK, Windows and Linux). Included after rsxc_dlss.inc (it uses
- * DLSS's bridge, s_dl); the entry points are rsxc_fg.inc's (that file's stubs stand aside for these).
+/* rsxc_fgvk.inc: RSX_FG on the Vulkan renderer (RC_FG_VK: FSR's on every platform, DLSS's on Windows and Linux).
+ * Included after rsxc_dlss.inc (it uses DLSS's bridge, s_dl, where DLSS_VK is set); the entry points are rsxc_fg.inc's
+ * (that file's stubs stand aside for these).
  *
  * The engines make frames without a swap chain of their own: the window's swap chain stays the renderer's, and the
  * pacing is ours. DLSS frame generation (RSX_FG=2) through the bridge's Vulkan half (des_dlssg_vk_*, one made frame
@@ -48,8 +49,14 @@
 #define FGV_SLOT0 (2 * FRAME_COUNT)     /* the pacer's first command recorder */
 enum { FGV_NONE, FGV_FSR, FGV_DLSS };
 
+/* DLSS frame generation's calls (the bridge's Vulkan half: rsxc_dlss.inc's DLSS_VK, Windows and Linux). A Mac has no
+ * DLSS: there RSX_FG=2 makes no frames (fgv_dlss_ready says why once) and its paths below are compiled out. */
 typedef int  (*FgvCreateFn)(void*, unsigned, unsigned, unsigned);
+#if defined(DLSS_VK)
 typedef int  (*FgvEvalFn)(const DesDlssgVkEval*);
+#else
+typedef int  (*FgvEvalFn)(const void*);
+#endif
 typedef void (*FgvReleaseFn)(void);
 
 static struct {
@@ -98,7 +105,9 @@ static struct {
     u32            pool_src;
     /* this frame's inputs (fg_ran) */
     int            in;                 /* the next present has inputs */
+#if defined(DLSS_VK)
     DesDlssgVkEval ev;                 /* filled but for cmd, backbuffer, out, hudless and the rectangle */
+#endif
     float          pm[16], pmi[16];
     int            pvalid;
     u32            prw, prh;
@@ -292,6 +301,16 @@ static void mvs_note(u32 w, u32 h, int reset, int vel) { (void)w; (void)h; (void
 static int mvs_novel(void) { return 0; }
 
 /* ---- DLSS frame generation's calls: the bridge DLSS loads, NGX started with frame generation available ---- */
+#if !defined(DLSS_VK)
+static int fgv_dlss_ready(void)
+{
+    if (!s_fgv.dead) {
+        s_fgv.dead = 1;
+        printf("[FG] DLSS frame generation needs an NVIDIA card, on Windows or Linux: no frames made\n");
+    }
+    return 0;
+}
+#else
 static int fgv_dlss_ready(void)
 {
     if (s_fgv.eval) return 1;
@@ -339,6 +358,7 @@ static int fgv_dlss_ready(void)
     printf("[FG] DLSS frame generation on Vulkan: ready (2x, paced by the renderer)\n");
     return 1;
 }
+#endif
 
 /* ---- FSR frame generation's: AMD's files, as the upscaler loads them, with frame generation's library ---- */
 static int fgv_fsr_ready(void)
@@ -660,6 +680,9 @@ static int fgv_images(void)
 /* DLSS's feature for the picture's size (its rectangle in the window: NGX takes the subrects at the size the
  * feature was made for, 0xBAD00005 otherwise) and the window's format, made on its own list (submitted and waited
  * for, as NGX asks). */
+#if !defined(DLSS_VK)
+static int fgv_feature(u32 w, u32 h) { (void)w; (void)h; return 0; }
+#else
 static int fgv_feature(u32 w, u32 h)
 {
     const unsigned fmt = (unsigned)(uintptr_t)gpu_native(s_rc_dev, GPU_NATIVE_FORMAT, s_fgv.w[0].id);
@@ -691,6 +714,7 @@ static int fgv_feature(u32 w, u32 h)
     s_fgv.pvalid = 0;   /* (a new feature has no history) */
     return 1;
 }
+#endif
 
 static void fgv_m4mul(float* o, const float* a, const float* b)
 {
@@ -704,11 +728,13 @@ static void fgv_m4mul(float* o, const float* a, const float* b)
     memcpy(o, t, sizeof t);
 }
 
+#if defined(DLSS_VK)
 static void fgv_m4t(float* o, const float* a)   /* (as NGX takes them, the D3D12 path's Streamline form: the transpose) */
 {
     for (int r = 0; r < 4; r++)
         for (int c = 0; c < 4; c++) o[c * 4 + r] = a[r * 4 + c];
 }
+#endif
 
 static void fgv_m4id(float* o)
 {
@@ -734,10 +760,12 @@ static void fgv_inputs(const SceneCam* sc, const float* jo, int reset, int split
     double inv[16];
     if (!mv_inv4(v2c, inv)) return;
     for (int i = 0; i < 16; i++) c2v[i] = (float)inv[i];
+#if defined(DLSS_VK)
     DesDlssgVkEval* const e = &s_fgv.ev;
     if (s_fgv.kind == FGV_DLSS &&
         (!dlss_vk_image(&e->depth, s_fgv.dtex, w, h) || !dlss_vk_image(&e->motion, s_taa.tex[0], w, h)))
         return;
+#endif
     const int64_t now = fgv_us();
     const int gap = fg_gap(s_fgv.in_us, now);
     s_fgv.in_us = now;
@@ -754,6 +782,7 @@ static void fgv_inputs(const SceneCam* sc, const float* jo, int reset, int split
     s_fgv.pvalid = 1;
     s_fgv.prw = w;
     s_fgv.prh = h;
+#if defined(DLSS_VK)
     e->size = sizeof *e;
     fgv_m4t(e->view_to_clip, v2c);
     fgv_m4t(e->clip_to_view, c2v);
@@ -770,6 +799,9 @@ static void fgv_inputs(const SceneCam* sc, const float* jo, int reset, int split
     e->depth_inverted = 0;
     e->hdr = s_hdr.active;
     e->reset = rs;
+#else
+    (void)c2v; (void)c2p; (void)p2c;   /* (a Mac: only FSR's below) */
+#endif
     /* FSR's, as D3D12's fg_prepare has them (jitter as the upscaler got it, vectors scaled to render pixels there) */
     s_fgv.fin.w = w;
     s_fgv.fin.h = h;
@@ -1249,6 +1281,9 @@ static int fgv_make(int show)
     taa_state(c, 0, GPU_STATE_COMMON);
     int ok, rs;
     if (dl) {
+#if !defined(DLSS_VK)
+        ok = rs = 0;   /* (not reached: fgv_feature answers 0 on a Mac) */
+#else
         DesDlssgVkEval* const e = &s_fgv.ev;
         ok = dlss_vk_image(&e->backbuffer, s_fgv.w[k], s_fgv.tw, s_fgv.th) &&
              dlss_vk_image(&e->out, s_fgv.m, s_fgv.tw, s_fgv.th);
@@ -1262,6 +1297,7 @@ static int fgv_make(int show)
             if (!ok && s_fgv.fails++ < 4) printf("[FG] DLSS frame generation did not run: %s\n", s_dl.why ? s_dl.why() : "?");
         }
         rs = e->reset;
+#endif
     } else {
         rs = s_fgv.fin.reset;
         ok = fgv_fsr_run(c, k, &vp);

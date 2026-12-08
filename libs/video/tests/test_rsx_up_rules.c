@@ -18,7 +18,7 @@ static UprIn base(int aa, int fg)
     memset(&in, 0, sizeof in);
     in.aa = aa;
     in.fg = fg;
-    in.d3d12 = 1;
+    in.dlss_backend = 1;
     in.fg_gpu = 1;
     in.fg_files = 1;
     in.fg_most = 4;
@@ -42,14 +42,18 @@ static void expect(const UprIn* in, UprOut* e)
     memset(e, 0, sizeof *e);
     const int aa = in->aa >= 1 && in->aa <= 5 ? in->aa : 0;
     const int named_up = aa == 4 || aa == 5;
-    e->up_why = !named_up ? 0 : aa == 5 && !in->d3d12 ? UP_WHY_BACKEND : in->up_fail;
+    e->up_why = !named_up ? 0 : aa == 5 && !in->dlss_backend ? UP_WHY_BACKEND : in->up_fail;
     e->aa_run = named_up && e->up_why ? 3 : aa;
     e->upscale = in->scale_pct > 0 && in->scale_pct < 100 && (e->aa_run == 3 || e->aa_run == 4 || e->aa_run == 5);
-    /* (DLSS's floor goes with the choice on D3D12, running or not: the renderer keeps the scale for TAA in its place) */
-    e->scale_pct = e->upscale ? (aa == 5 && in->d3d12 && in->scale_pct < 33 ? 33 : in->scale_pct < 25 ? 25 : in->scale_pct) : 100;
+    /* (DLSS's floor goes with the choice on a renderer that has DLSS, running or not: the renderer keeps the scale for
+     * TAA in its place) */
+    e->scale_pct = e->upscale ? (aa == 5 && in->dlss_backend && in->scale_pct < 33 ? 33 : in->scale_pct < 25 ? 25 : in->scale_pct) : 100;
     e->dlaa = e->aa_run == 5 && !e->upscale;
     if (in->fg != 1 && in->fg != 2) return;
-    if (!in->d3d12 || !in->fg_gpu || !in->fg_files || in->fg_fail) { e->fg_why = FG_WHY_ENGINE; return; }
+    if ((in->fg == 2 && !in->dlss_backend) || !in->fg_gpu || !in->fg_files || in->fg_fail) {
+        e->fg_why = FG_WHY_ENGINE;
+        return;
+    }
     if (in->hdr_blocks) { e->fg_why = FG_WHY_HDR; return; }
     int mult;
     if (in->fg_mult >= 2) {
@@ -78,7 +82,8 @@ static int same(const UprOut* a, const UprOut* b)
            a->fg_mult == b->fg_mult;
 }
 
-/* Every AA x scale x FG engine x HDR-blocks pairing, with and without D3D12, a failed upscaler, two displays and caps. */
+/* Every AA x scale x FG engine x HDR-blocks pairing, on renderers with and without DLSS, a failed upscaler, two displays
+ * and caps. */
 static int sweep(void)
 {
     static const int scales[] = {0, 20, 30, 67, 100};
@@ -92,7 +97,7 @@ static int sweep(void)
     for (unsigned si = 0; si < sizeof scales / sizeof *scales; si++)
     for (int fg = 0; fg <= 2; fg++)
     for (int hdr = 0; hdr <= 1; hdr++)
-    for (int d3d12 = 0; d3d12 <= 1; d3d12++)
+    for (int dlss_be = 0; dlss_be <= 1; dlss_be++)
     for (unsigned fi = 0; fi < sizeof fails / sizeof *fails; fi++)
     for (unsigned hi = 0; hi < sizeof hz / sizeof *hz; hi++)
     for (unsigned ci = 0; ci < sizeof caps / sizeof *caps; ci++)
@@ -102,7 +107,7 @@ static int sweep(void)
         UprIn in = base(aa, fg);
         in.scale_pct = scales[si];
         in.hdr_blocks = hdr;
-        in.d3d12 = d3d12;
+        in.dlss_backend = dlss_be;
         in.up_fail = fails[fi];
         in.refresh_mhz = hz[hi];
         in.cap_mhz = caps[ci];
@@ -117,9 +122,9 @@ static int sweep(void)
         n++;
         if (!same(&o, &e)) {
             if (bad++ < 10)
-                printf("pairing aa %d scale %d fg %d hdr %d d3d12 %d fail %d hz %d cap %d mult %d files %d: "
+                printf("pairing aa %d scale %d fg %d hdr %d dlss_be %d fail %d hz %d cap %d mult %d files %d: "
                        "got run %d why %d up %d pct %d dlaa %d fg %d/%d x%d, want run %d why %d up %d pct %d dlaa %d fg %d/%d x%d\n",
-                       aa, in.scale_pct, fg, hdr, d3d12, in.up_fail, in.refresh_mhz, in.cap_mhz, in.fg_mult, ready,
+                       aa, in.scale_pct, fg, hdr, dlss_be, in.up_fail, in.refresh_mhz, in.cap_mhz, in.fg_mult, ready,
                        o.aa_run, o.up_why, o.upscale, o.scale_pct, o.dlaa, o.fg_run, o.fg_why, o.fg_mult,
                        e.aa_run, e.up_why, e.upscale, e.scale_pct, e.dlaa, e.fg_run, e.fg_why, e.fg_mult);
         }
@@ -146,11 +151,11 @@ int main(void)
     const int aas[] = {UPR_AA_OFF, UPR_AA_FXAA, UPR_AA_SMAA, UPR_AA_TAA, UPR_AA_FSR, UPR_AA_DLSS};
 
     /* the AA engine: FSR and DLSS where they can run, TAA in their place where they cannot, and the reason (FSR runs
-     * on Vulkan too, DLSS on D3D12 only) */
+     * on every renderer, DLSS on the ones that have it: not a Mac) */
     for (int i = 0; i < 6; i++) {
         UprIn in = base(aas[i], 0);
         assert(run(&in).aa_run == aas[i] && run(&in).up_why == UP_WHY_NONE);
-        in.d3d12 = 0;
+        in.dlss_backend = 0;
         assert(run(&in).aa_run == (aas[i] == UPR_AA_DLSS ? UPR_AA_TAA : aas[i]));
         assert(run(&in).up_why == (aas[i] == UPR_AA_DLSS ? UP_WHY_BACKEND : UP_WHY_NONE));
     }
@@ -256,16 +261,30 @@ int main(void)
         assert(run(&in).fg_mult == 4);
     }
 
-    /* the engine itself: not D3D12, no GPU for it, files missing, a failed start */
+    /* the engine itself: a renderer without DLSS, no GPU for it, files missing, a failed start */
     for (int k = 0; k < 4; k++) {
         UprIn in = base(UPR_AA_DLSS, FG_MAKER_DLSS);
-        if (k == 0) in.d3d12 = 0;
+        if (k == 0) in.dlss_backend = 0;
         if (k == 1) in.fg_gpu = 0;
         if (k == 2) in.fg_files = 0;
         if (k == 3) in.fg_fail = 1;
         const UprOut o = run(&in);
         assert(o.fg_run == 0 && o.fg_why == FG_WHY_ENGINE);
         assert(!strcmp(counter(&in, &o, 60), "DLSS FG could not start"));
+    }
+    /* FSR's frame generation needs no DLSS in the renderer (a Mac's Vulkan): FSR or TAA feed it there */
+    {
+        UprIn in = base(UPR_AA_FSR, FG_MAKER_FSR);
+        in.dlss_backend = 0;
+        in.fg_mult = 2;
+        UprOut o = run(&in);
+        assert(o.fg_run == FG_MAKER_FSR && o.fg_mult == 2 && o.fg_why == FG_WHY_NONE);
+        in.aa = UPR_AA_TAA;
+        o = run(&in);
+        assert(o.fg_run == FG_MAKER_FSR && o.fg_why == FG_WHY_NONE);
+        in.aa = UPR_AA_DLSS;   /* DLSS cannot run there: TAA in its place, which FSR's frame generation takes */
+        o = run(&in);
+        assert(o.aa_run == UPR_AA_TAA && o.up_why == UP_WHY_BACKEND && o.fg_run == FG_MAKER_FSR);
     }
 
     /* the renderer's order frame by frame (fgm_why): HDR, no amount, the menu, the AA, the window, the inputs */

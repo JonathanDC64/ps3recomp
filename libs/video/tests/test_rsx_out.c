@@ -223,32 +223,36 @@ static void test_vk_pso_index_game(const char* game)
 }
 const char* rsxc_vk_start_failed(void) { return g_vk_failed; }
 
-#ifdef _WIN32
 /* Each renderer's Upscaler reason and footer (rsxc_dlss.inc, rsxc_up.inc), told apart by their answers: rsx_out.c's
- * rsxc_up_why and rsxc_up_drawing ask the one that runs. */
+ * rsxc_up_why and rsxc_up_drawing ask the one that runs. Vulkan's on every platform, D3D12's on Windows. */
 enum { UP_D3D12 = 11, UP_VK = 22 };
-int rsxc_up_why_d3d12(void);
 int rsxc_up_why_vk(void);
-int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
 int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
 int rsxc_up_why(void);
 int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
-int rsxc_up_why_d3d12(void) { return UP_D3D12; }
 int rsxc_up_why_vk(void) { return UP_VK; }
+int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+    if (rw) *rw = 1u;
+    if (rh) *rh = 1u;
+    if (ow) *ow = 1u;
+    if (oh) *oh = 1u;
+    if (pct) *pct = 1u;
+    return UP_VK;
+}
+#ifdef _WIN32
+int rsxc_up_why_d3d12(void);
+int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+int rsxc_up_why_d3d12(void) { return UP_D3D12; }
 int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
 {
     (void)rw, (void)rh, (void)ow, (void)oh, (void)pct;
     return UP_D3D12;
 }
-int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
-{
-    (void)rw, (void)rh, (void)ow, (void)oh, (void)pct;
-    return UP_VK;
-}
 #endif
 
-/* Each renderer's frame generation getters (rsxc_fg.inc, rsxc_fgvk.inc), told apart the same way: Vulkan's on Windows
- * and Linux, D3D12's on Windows; rsx_out.c's plain-named ones ask the one that runs ("none" where it has none). */
+/* Each renderer's frame generation getters (rsxc_fg.inc, rsxc_fgvk.inc), told apart the same way: Vulkan's on every
+ * platform, D3D12's on Windows; rsx_out.c's plain-named ones ask the one that runs ("none" where it has none). */
 enum { FG_D3D12 = 33, FG_VK = 44 };
 #define FG_STUBS(sfx, v)                                                                                               \
     uint64_t rsxc_fg_generated_count_##sfx(void);                                                                      \
@@ -529,12 +533,24 @@ static int run_case(const char* name)
                              : "legacy:backend_present";
     snprintf(msg, sizeof msg, "the present went to %s (%s)", pres, g_log);
     check(has(g_log, pres), msg);
+    {
+        /* The Upscaler row hears from the renderer that runs (on the routes without one: D3D12's on Windows, none
+         * elsewhere, with the sizes cleared). */
 #ifdef _WIN32
-    /* The Upscaler row hears from the renderer that runs (D3D12's on the routes without one). */
-    const int up = !strcmp(c->route, "vulkan") ? UP_VK : UP_D3D12;
-    check(rsxc_up_why() == up, "the upscaler's reason came from the renderer that runs");
-    check(rsxc_up_drawing(NULL, NULL, NULL, NULL, NULL) == up, "what drew came from the renderer that runs");
+        const int up = !strcmp(c->route, "vulkan") ? UP_VK : UP_D3D12;
+#else
+        const int up = !strcmp(c->route, "vulkan") ? UP_VK : 0;
 #endif
+        check(rsxc_up_why() == up, "the upscaler's reason came from the renderer that runs");
+        check(rsxc_up_drawing(NULL, NULL, NULL, NULL, NULL) == up, "what drew came from the renderer that runs");
+#ifndef _WIN32
+        unsigned rw = 9u, rh = 9u, ow = 9u, oh = 9u, pct = 9u;
+        const int got = rsxc_up_drawing(&rw, &rh, &ow, &oh, &pct);
+        const unsigned want = up ? 1u : 0u;
+        check(got == up && rw == want && rh == want && ow == want && oh == want && pct == want,
+              "what drew: the sizes are the renderer's, or cleared where none runs");
+#endif
+    }
     {
         /* Frame generation's getters too: Vulkan's on its route, D3D12's on the others (none off Windows). */
         const int vk = !strcmp(c->route, "vulkan");
