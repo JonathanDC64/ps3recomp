@@ -371,8 +371,12 @@ static void psj_finish(void)
  * neutral manifest leave them out), so turning ambient occlusion or motion
  * vectors on, or reaching a new area with them on, brought tens of twins in
  * one frame at 20-47 ms each, and the frame waited for all of them. The
- * twins' vertex shaders are never freed (the VS cache only grows), and each
- * job owns its pixel shader, freed on the render thread (mvb_collect).
+ * builder compiles a twin's shaders too (hlsl, and vtext for a vertex
+ * program whose motion-vector form is not made yet): on the render thread
+ * they cost 20-200 ms a program in a place not seen before. The twins'
+ * vertex shaders are never freed (the VS cache only grows: mvb_collect gives
+ * the slot its form), and each job owns its pixel shader, freed on the
+ * render thread (mvb_collect).
  * RSX_SHADOW_SOFT's variants (FXV_PCF, dr_pcfv) take the same road, their
  * text compiled there too (hlsl): with the knob turned on, every program that
  * samples a shadow map wants its variant at once (about 200 in Boletaria, up
@@ -384,8 +388,13 @@ typedef struct {
     gpu_pipeline_desc pd;
     gpu_shader ps;
     gm_rec rec;
-    char* hlsl;                         /* RSX_SHADOW_SOFT: the text to compile first (pd.ps then), else NULL */
+    char* hlsl;                         /* the pixel shader's text to compile first (pd.ps then), else NULL */
     size_t hlsl_n;
+    char* vtext;                        /* RSX_MV: the vertex program's motion-vector form to compile first (pd.vs
+                                         * then), else NULL */
+    size_t vtext_n;
+    int vslot;                          /* its VS cache slot (vtext's), else -1 */
+    gpu_shader vs;                      /* vtext compiled: the slot's from mvb_collect */
     int entry;                          /* its VPFPEntry, pending 2 until taken */
     gpu_pipeline pso;
     volatile LONG state;                /* 0 free, 1 queued, 2 building, 3 built */
@@ -405,19 +414,34 @@ static int mvb_on(void)
 static DWORD WINAPI mvb_worker(LPVOID arg)
 {
     (void)arg;
+    t_mvb_builder = 1;
     for (;;) {
         WaitForSingleObject(s_mvb_sem, INFINITE);
         for (int i = 0; i < MVB_MAX; i++) {
             MvbJob* j = &s_mvb[i];
             if (j->state != 1 || InterlockedCompareExchange(&j->state, 2, 1) != 1) continue;
-            if (j->hlsl) {   /* (a soft-edge variant: its text first; none if it fails) */
+            if (j->vtext) {   /* (a twin's vertex program without its motion-vector form yet: that first) */
+                j->vs = sc_shader(GPU_SC_VS, j->vtext, j->vtext_n, "guest_vpmv", NULL, 0);
+                free(j->vtext);
+                j->vtext = NULL;
+                j->pd.vs = j->vs;
+                if (!GPU_VALID(j->vs)) {
+                    static int said;
+                    if (said < 4 && ++said)
+                        printf("[VP] RSX_MV: slot %d's motion-vector form did not build%s%s%c", j->vslot,
+                               t_sc_msg[0] ? ": " : "", t_sc_msg, 10);
+                }
+            }
+            if (j->vslot >= 0 && !GPU_VALID(j->vs))
+                j->pso = k_rc_no_pipe;   /* (no twin) */
+            else if (j->hlsl) {   /* (a soft-edge variant or a twin: its text first; none if it fails) */
                 j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
-                free(j->hlsl);
-                j->hlsl = NULL;
                 j->pd.ps = j->ps;
                 j->pso = GPU_VALID(j->ps) ? pso_create_cached(&j->pd, &j->rec) : k_rc_no_pipe;
             } else
                 j->pso = pso_create_cached(&j->pd, &j->rec);
+            free(j->hlsl);
+            j->hlsl = NULL;
             InterlockedExchange(&j->state, 3);
             break;
         }
@@ -427,11 +451,14 @@ static DWORD WINAPI mvb_worker(LPVOID arg)
 /* vp_get_fp_pso in the pre-pass, on a twin's miss: the key goes into the
  * cache as pending in the background (2) and the pipeline to the builders.
  * 1 if queued (the caller returns none and the draw keeps its plain
- * pipeline), 0 if not (the frame's batch builds it, as before). hlsl: a
- * soft-edge variant's text, compiled by the builder (copied; pd.ps none and
- * ps none), else NULL. */
+ * pipeline), 0 if not (the frame's batch builds it, as before). hlsl: the
+ * pixel shader's text, compiled by the builder (copied; pd.ps none and ps
+ * none), else NULL. vtext: VS cache slot vslot's motion-vector form, compiled
+ * by the builder first (pd.vs none; the job takes it when queued, else it
+ * stays the caller's), else NULL. */
+static int mvb_can(void) { return s_mvb_pass && s_mvb_threads >= 0 && mvb_on(); }
 static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key,
-                   const char* hlsl)
+                   const char* hlsl, int vslot, char* vtext)
 {
     if (!s_mvb_pass || s_mvb_threads < 0 || !mvb_on()) return 0;
     if (!s_mvb_threads) {
@@ -465,12 +492,16 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
     j->rec = *rec;
     j->hlsl = text;
     j->hlsl_n = tn;
+    j->vtext = vtext;
+    j->vtext_n = vtext ? strlen(vtext) : 0;
+    j->vslot = vtext ? vslot : -1;
+    j->vs = (gpu_shader){0};
     j->entry = at;
     j->pso = k_rc_no_pipe;
     InterlockedIncrement(&s_mvb_live);
     InterlockedExchange(&j->state, 1);
     ReleaseSemaphore(s_mvb_sem, 1, NULL);
-    if (text) {
+    if (key->fxv & FXV_PCF) {
         static int said;
         if (said < 1 && ++said)
             printf("[D3D12] RSX_SHADOW_SOFT: the soft-edge variants build in the background; their draws keep "
@@ -500,6 +531,15 @@ static void mvb_collect(void)
             if (said < 16 && ++said)
                 printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
                        (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original" : "motion-vector twin", 10);
+        }
+        if (j->vslot >= 0) {   /* (the slot's motion-vector form from now: none if it failed, as mv_vs) */
+            VPVSEntry* const ve = &s_d3d.vp_vs[j->vslot];
+            ve->vsm = j->vs;
+            ve->vsm_bg = 0;
+            free(ve->vsm_code);
+            ve->vsm_code = NULL;
+            j->vs = (gpu_shader){0};
+            j->vslot = -1;
         }
         sc_shader_drop(&j->ps);
         InterlockedExchange(&j->state, 0);
@@ -661,19 +701,24 @@ static gpu_shader uvc_vs4(int i)
 /* RSX_MV: VS cache slot i's program in its motion-vector form
  * (rsxc_vs_inject_mv: b0 is the draw's bank and the next, its match's
  * constants), made from the copy of its bytes at its first twin draw and
- * never freed; none if it does not build, and the draw then has no twin. */
+ * never freed; none if it does not build, and the draw then has no twin.
+ * mv_vs_make: its text into s_mv_vs_hlsl (the render thread's). */
+static char s_mv_vs_hlsl[262144];
+static int mv_vs_make(const VPVSEntry* e)
+{
+    rsxc_vs_program vp;
+    memset(&vp, 0, sizeof vp);
+    vp.code = e->vsm_code; vp.vlen = e->vsm_len; vp.vstart = e->start * 16u; vp.hash = e->hash;
+    return rsxc_vs_text(&vp, e->fetch, s_mv_vs_hlsl, sizeof s_mv_vs_hlsl, NULL) > 0 &&
+           rsxc_vs_inject_mv(s_mv_vs_hlsl, sizeof s_mv_vs_hlsl, VP_CB_STRIDE / 16u);
+}
 static gpu_shader mv_vs(int i)
 {
     if (i < 0 || i >= s_d3d.vp_vs_n) return (gpu_shader){0};
     VPVSEntry* e = &s_d3d.vp_vs[i];
     if (GPU_VALID(e->vsm) || !e->vsm_code) return e->vsm;
-    static char hlsl[262144];
-    rsxc_vs_program vp;
-    memset(&vp, 0, sizeof vp);
-    vp.code = e->vsm_code; vp.vlen = e->vsm_len; vp.vstart = e->start * 16u; vp.hash = e->hash;
-    if (rsxc_vs_text(&vp, e->fetch, hlsl, sizeof hlsl, NULL) > 0 &&
-        rsxc_vs_inject_mv(hlsl, sizeof hlsl, VP_CB_STRIDE / 16u))
-        e->vsm = sc_shader(GPU_SC_VS, hlsl, strlen(hlsl), "guest_vpmv", NULL, 0);
+    if (mv_vs_make(e))
+        e->vsm = sc_shader(GPU_SC_VS, s_mv_vs_hlsl, strlen(s_mv_vs_hlsl), "guest_vpmv", NULL, 0);
     if (!GPU_VALID(e->vsm)) {
         static int said;
         if (said < 4 && ++said)
@@ -683,6 +728,19 @@ static gpu_shader mv_vs(int i)
     free(e->vsm_code);
     e->vsm_code = NULL;
     return e->vsm;
+}
+/* RSX_MV_BG: slot i's motion-vector form's text for the builder (mvb_add),
+ * malloc'd; NULL when it is made already, being made, or its text cannot be
+ * made (mv_vs then says so). */
+static char* mv_vs_text(int i)
+{
+    if (i < 0 || i >= s_d3d.vp_vs_n) return NULL;
+    const VPVSEntry* e = &s_d3d.vp_vs[i];
+    if (GPU_VALID(e->vsm) || !e->vsm_code || e->vsm_bg || !mv_vs_make(e)) return NULL;
+    const size_t n = strlen(s_mv_vs_hlsl);
+    char* const t = (char*)malloc(n + 1);
+    if (t) memcpy(t, s_mv_vs_hlsl, n + 1);
+    return t;
 }
 
 /* Step V5: a kind-4 draw's corners (the table rsxc_vs_inject_uvclamp reads),

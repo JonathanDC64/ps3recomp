@@ -29,6 +29,7 @@ static int vp_vs_insert(u32 hash, gpu_shader vs, int uses_c03)
     s_d3d.vp_vs[slot].vsm      = (gpu_shader){0};
     s_d3d.vp_vs[slot].vsm_code = NULL;
     s_d3d.vp_vs[slot].vsm_len  = 0;
+    s_d3d.vp_vs[slot].vsm_bg   = 0;
     return GPU_VALID(vs) ? slot : -1;
 }
 
