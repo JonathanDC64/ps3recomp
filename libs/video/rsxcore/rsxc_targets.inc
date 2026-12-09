@@ -225,6 +225,17 @@ static u32 s_fpcb_hi;
 static const rsx_state* s_vcb_st;
 static float s_vcb_z[2];
 
+/* 1 if record `slot` has its vp_fpcb block this frame: the first slot in a
+ * chunk makes or marks it (rc_arena_fit). */
+static inline int fpcb_fit(u32 slot)
+{
+    const u32 fk = slot >> VP_FPCB_CHUNK_SHIFT;
+    if (fk >= s_fpcb_hi && s_rc_fpcb.n &&
+        rc_arena_fit(&s_rc_fpcb, (u64)slot * VP_FPCB_STRIDE, VP_FPCB_STRIDE) != ~0ull)
+        s_fpcb_hi = fk + 1;
+    return fk < s_fpcb_hi;
+}
+
 /* The sprite-edge clamp's k (rsx_alphatest.w, fp_inject_uvclamp): half the
  * RSX_SCALE factor, half a guest pixel in host pixels. render_frame raises it
  * for a draw that samples the port's image (uvclamp_k_image). */
@@ -280,11 +291,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     /* FP texcoord scale (b1): 1/size for UNnormalized textures (fmt bit
      * 0x40 -- wave samples everything in texel space), 1.0 otherwise.
      * The first draw in a vp_fpcb chunk makes or marks it (rc_arena_fit). */
-    const u32 fk = slot >> VP_FPCB_CHUNK_SHIFT;
-    if (fk >= s_fpcb_hi && s_rc_fpcb.n &&
-        rc_arena_fit(&s_rc_fpcb, (u64)slot * VP_FPCB_STRIDE, VP_FPCB_STRIDE) != ~0ull)
-        s_fpcb_hi = fk + 1;
-    if (fk < s_fpcb_hi) {
+    if (fpcb_fit(slot)) {
         float* ts = (float*)fpcb_ptr(slot, (u32)s_d3d.vp_parity);
         for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
             float sx = 1.0f, sy = 1.0f;

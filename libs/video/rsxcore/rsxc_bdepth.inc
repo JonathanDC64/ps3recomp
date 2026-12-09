@@ -29,20 +29,33 @@
  * only with Sharp hair on). Unset: the first later draw of any program that
  * samples it.
  *
- * The copies share their original's constant blocks, so an occlusion query
- * matched by those blocks counts both (only the sun probe counts, and a
- * strand of hair in front of the sun counts twice).
- *
  * Which draws: blended, depth test on, depth writes off, alpha test on, and
  * a fragment program the same batch drew before as a solid surface (blend
  * off, depth writes on; s_solid_fp, rsxc_mv.inc). Smoke, sparks and glow are
  * drawn by blended programs only and are left alone: smoke that wrote depth
  * would leave the scenery behind it unblurred.
  *
+ * RSX_BLEND_DEPTH_ALPHA=<0..255> (live, default 128): a copy writes depth only
+ * where the soft draw's alpha is above this, so only where it covers more of
+ * what is behind it than it lets through. A map's programs serve solid walls
+ * and see-through cards alike, so a faint card (a beam of light, dust) drawn
+ * with one passed the test above; with the title's own alpha test (above 0)
+ * its faintest texels gave their depth, and what stood behind the card took
+ * its distance in the depth of field's mask. Hair is drawn in one blended
+ * pass whose program the body's solid parts share, so the mesh cannot tell
+ * them apart (measured: no soft draw's mesh was drawn solid); the strands'
+ * alpha can. 0, or a title test that asks as much: the title's own test.
+ *
  * The copies take the original's constant blocks (cb_slot, vcb_slot), so a
- * copy sits at a record index whose own blocks are not used. Copies go before
- * the draw that samples the surface: the trigger is moved up by their number
- * once it is recorded, the last record of the batch as before.
+ * copy sits at a record index whose own blocks are not used; one that asks
+ * more alpha than the title gets its own b1 block (cb_slot), a copy of the
+ * original's with the alpha test raised, at a record index the reader leaves
+ * free (bd_copy_alpha). An occlusion query counts a copy as the original
+ * when it shares its block (only the sun probe counts, and a strand of hair
+ * in front of the sun counts twice), as the reader when it has its own.
+ * Copies go before the draw that samples the surface: the trigger is moved
+ * up by their number once it is recorded, the last record of the batch as
+ * before.
  * -----------------------------------------------------------------------*/
 #define BD_Q  256   /* soft draws waiting for their copies */
 #define BD_FP_MAX 8 /* RSX_BLEND_DEPTH_FP's programs */
@@ -58,6 +71,13 @@ static int bd_on(void)
     static int on = 0;
     PS3_KNOB(on, ps3_env_int("RSX_BLEND_DEPTH", 0) != 0);
     return on;
+}
+
+static int bd_alpha(void)
+{
+    static int a = 128;
+    PS3_KNOB(a, ps3_env_int("RSX_BLEND_DEPTH_ALPHA", 128));
+    return a < 0 ? 0 : a > 255 ? 255 : a;
 }
 
 /* A new batch (render_frame resets the records). */
@@ -100,9 +120,34 @@ static int bd_samples(const D3D12DrawRecord* dr, u32 z)
     return 0;
 }
 
+/* Copy c's alpha test to RSX_BLEND_DEPTH_ALPHA when that asks more than the
+ * title's "above ref": its own b1 block at record index `slot` (free: see
+ * bd_copy), the original's with the test raised. Left on the original's
+ * block when the title's test asks as much, is another test, or a block
+ * cannot be had. */
+static void bd_copy_alpha(D3D12DrawRecord* c, u32 slot)
+{
+    const u32 want = (u32)bd_alpha(), func = (c->alpha_ctl >> 8) & 0xFFu;
+    if (want <= (c->alpha_ctl & 0xFFu) || (func != 4u && func != 6u)) return;   /* (GREATER, GEQUAL) */
+    const u32 par = (u32)s_d3d.vp_parity;
+    if (c->cb_slot >= MAX_DRAWS || slot >= MAX_DRAWS ||
+        (c->cb_slot >> VP_FPCB_CHUNK_SHIFT) >= s_fpcb_hi || !fpcb_fit(slot)) return;
+    u8* b = fpcb_ptr(slot, par);
+    memcpy(b, fpcb_ptr(c->cb_slot, par), VP_FPCB_STRIDE);
+    float* at = (float*)b + FPCB_ALPHA * 4;
+    at[1] = (float)want / 255.0f;
+    at[2] = 4.0f;   /* GREATER */
+    s_fpk_n[slot] = s_fpk_n[c->cb_slot];
+    late_note(slot, c);
+    c->alpha_ctl = (c->alpha_ctl & ~0xFFFFu) | (4u << 8) | want;
+    c->cb_slot = slot;
+}
+
 /* The copies of the waiting draws, before the record being recorded (index
  * draw_count, not counted yet). A clear of their surface since the first of
- * them drops them: their depth would land on the cleared buffer. */
+ * them drops them: their depth would land on the cleared buffer. The reader
+ * keeps its block (cb_slot i) and the next record takes i + n + 1, so
+ * records i + 1 .. i + n have none: copy k may take i + 1 + k. */
 static void bd_copy(void)
 {
     static int lg = -1;
@@ -122,6 +167,7 @@ static void bd_copy(void)
         c->cmask = 0;           /* (a depth-only pass: rsxc_pipeline honours a 0 mask) */
         c->depth |= 2u;
         c->mv = c->mv_key = 0;
+        bd_copy_alpha(c, i + 1u + k);
     }
     s_d3d.draw_count += n;
     PS3_KNOB(lg, ps3_env_int("RSX_BLEND_DEPTH_LOG", 0));
@@ -147,6 +193,23 @@ static void bd_note(D3D12DrawRecord* dr)
     if (!dr->blend && (dr->depth & 3u) == 3u) { solid_fp_note(dr); return; }
     if (!dr->blend || (dr->depth & 3u) != 1u || !((dr->alpha_ctl >> 16) & 1u) || !dr->zfmt) return;
     if (!solid_fp_has(dr->fp_addr)) return;
+    {
+        /* RSX_BLEND_DEPTH_LOG=2: each kind of soft draw (program, blend, alpha test), once */
+        static int lg = -1;
+        PS3_KNOB(lg, ps3_env_int("RSX_BLEND_DEPTH_LOG", 0));
+        static u32 seen[64][3];
+        static int ns;
+        int f = lg < 2 || ns == 64;
+        for (int j = 0; j < ns && !f; j++)
+            f = seen[j][0] == dr->fp_addr && seen[j][1] == dr->blend_key && seen[j][2] == dr->alpha_ctl;
+        if (!f) {
+            seen[ns][0] = dr->fp_addr; seen[ns][1] = dr->blend_key; seen[ns][2] = dr->alpha_ctl;
+            ns++;
+            fprintf(stderr, "[BLEND_DEPTH] soft draw: fp %X blend %X alpha test %X, %u vertices, vp %d (op %u)%c",
+                    dr->fp_addr, dr->blend_key, dr->alpha_ctl, dr->vertex_count, (int)dr->vs_idx,
+                    s_d3d.draw_count, 10);
+        }
+    }
     if (s_bd.nq && dr->zeta != s_bd.zeta) s_bd.nq = 0;   /* (another surface: the old ones' reader never came) */
     if (s_bd.nq == BD_Q) return;
     s_bd.zeta = dr->zeta;
