@@ -302,6 +302,13 @@ static void rf_vp_pass(RfJob* const j)
              * frame's half of vp_vb, or of vf_buf (also every fetch draw's). */
             for (u32 d = 0; d < j->n && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &draws[d];
+#ifdef RC_FG_VK
+                if (!(d & 7)) {   /* (the pacer's held frame, when it is due: the replay can take most of a frame) */
+                    s_fgv_tick_from = 5;
+                    fg_tick();
+                    s_fgv_tick_from = 0;
+                }
+#endif
                 if (!dr->is_vp) continue;
                 /* The pass binds its own pipeline. Then the VP pass's state
                  * goes back: its root signature, which drops every root

@@ -1169,6 +1169,8 @@ static void fg_present_end(void);               /* ... and after it */
 static void fg_resizing(void);              /* swap_resize: before ResizeBuffers or SetFullscreenState */
 static void fg_resized(void);               /* swap_resize: the buffers have a new size */
 static void fg_tick(void);                  /* rc_overlay_tick, between frames: the pacer's frame due now (RC_FG_VK) */
+static int  fg_wait_gpu(gpu_fence f, uint32_t ms);   /* gpu_fence_wait for batch_wait: RC_FG_VK shows its held
+                                                      * frame from inside it, when it falls due there */
 static void fg_unshown(void);               /* a frame that is not presented (RSX_FG_UNSHOWN, RC_FG_VK) */
 #ifndef RC_FG_SLOTS
 #define RC_FG_SLOTS 0                       /* command recorders of RSX_FG's own (RC_FG_VK's pacer) */

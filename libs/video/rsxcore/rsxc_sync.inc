@@ -122,7 +122,7 @@ static void batch_wait(u32 par)
 {
     if (batch_done(par)) return;
     const double t0 = perf_now();
-    const int late = gpu_fence_wait(s_rc_dev, s_batch_fence[par], 2000);
+    const int late = fg_wait_gpu(s_batch_fence[par], 2000);
     rc_wait_note(RC_WAIT_GPU, t0);
     if (late)
         printf("[rsx] batch wait STUCK 2s: want %llu got %llu removed=0x%08lX\n",
