@@ -71,8 +71,28 @@ static float* decode_all(u32 ch, s32 loops, u32* samples)
     return pcm;
 }
 
+/* A header whose chunk sizes come near 4 GB (a broken or hostile mod file) is refused, and quickly: in 32 bits
+ * the walk's `o += 8 + size` wrapped back onto the same chunk and never ended. */
+static void bad_chunk_sizes(void)
+{
+    static const char* kinds[] = { "junk", "SBst", "fact" };
+    static const u32 sizes[] = { 0xFFFFFFF8u, 0xFFFFFFF0u, 0xFFFFFFFFu };
+    for (int k = 0; k < 3; k++)
+        for (int s = 0; s < 3; s++) {
+            u8 f[64] = { 0 };
+            memcpy(f, "RIFF", 4); memcpy(f + 8, "WAVE", 4);
+            memcpy(f + 12, kinds[k], 4);
+            f[16] = (u8)sizes[s]; f[17] = (u8)(sizes[s] >> 8); f[18] = (u8)(sizes[s] >> 16); f[19] = (u8)(sizes[s] >> 24);
+            f[20] = 1;   /* (SBst's version) */
+            AtracTrackInfo t;
+            assert(atrac_parse_riff(f, sizeof f, &t) != 0);
+        }
+    printf("bad chunk sizes: refused\n");
+}
+
 int main(int argc, char** argv)
 {
+    bad_chunk_sizes();
     if (argc < 2) { fprintf(stderr, "usage: %s track.at3 [out.wav]\n", argv[0]); return 2; }
     vm_base = calloc(1, MEM);
     FILE* f = fopen(argv[1], "rb");
