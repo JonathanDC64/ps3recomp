@@ -2601,6 +2601,7 @@ static void fg_stop(void)
 }
 
 static void fg_tick(void) {}      /* (AMD's swap chain and Streamline's pace the made frames themselves) */
+static int fg_wait_gpu(gpu_fence f, uint32_t ms) { return gpu_fence_wait(s_rc_dev, f, ms); }
 static void fg_unshown(void) {}
 
 #elif !defined(RC_FG_VK)   /* (RC_FG_VK: rsxc_fgvk.inc) */
@@ -2635,6 +2636,7 @@ static void fg_resizing(void) {}
 static void fg_resized(void) {}
 static void fg_switch(void) {}
 static void fg_tick(void) {}
+static int fg_wait_gpu(gpu_fence f, uint32_t ms) { return gpu_fence_wait(s_rc_dev, f, ms); }
 static void fg_unshown(void) {}
 
 #endif

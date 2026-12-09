@@ -167,6 +167,11 @@ static struct {
     /* counts (RSX_FG_LOG) */
     u32            frames, made, late, ticked, fails, lines, xdrop;
     int64_t        lag_sum, lag_max;   /* how long after its time the tick showed a held frame */
+    /* (RSX_FG_LOG: the last look at the held frame, and the game frames that came with one past its time) */
+    int64_t        look_us, miss_since, miss_past;
+    int            look_from;
+    u32            miss_n, miss_from[4], tick_n[6];
+    u64            w_gpu, w_acq, w_pres;
     int            said_aa, said_img, said_hdr, said_hl, said_files, said_cfg, said_prep;
     u32            shots, shot_n;
 } s_fgv;
@@ -1221,6 +1226,8 @@ static int fgv_tick(void)   /* (1 when a held frame was shown) */
 {
     if (!s_fgv.pend) return 0;   /* (set while anything is held: the made frames in X are before W) */
     const int64_t now = fgv_us();
+    s_fgv.look_us = now;
+    s_fgv.look_from = s_fgv_tick_from;
     if (now < s_fgv.due_us) return 0;
     if (s_rf_tid && GetCurrentThreadId() == s_rf_tid) return 0;   /* (RSX_RF_THREAD: a draw on the replay; the FIFO thread's tick shows it) */
     rf_join();   /* (RSX_RF_THREAD: the image and the slots are the replay's) */
@@ -1233,11 +1240,39 @@ static int fgv_tick(void)   /* (1 when a held frame was shown) */
     const int64_t lag = now - s_fgv.due_us;
     s_fgv.lag_sum += lag;
     if (lag > s_fgv.lag_max) s_fgv.lag_max = lag;
+    s_fgv.tick_n[s_fgv_tick_from % 6]++;
     const int shown = fgv_show_held(-1);
     fgv_trace_tick(lag, fgv_us() - now);
     return shown;
 }
 static void fg_tick(void) { (void)fgv_tick(); }
+
+/* batch_wait's wait for the GPU, with the held frame shown at its time from inside it. A frame the GPU holds up
+ * spends most of its time here, where no draw or idle tick comes, and Reflex's sleep (which shows them otherwise)
+ * can end long before they fall due. batch_wait runs mid-frame (where the draws tick) or after the present and the next image's
+ * acquire (where the idle tick does), never between the frame's blit and its present. As gpu_fence_wait: 0 once
+ * the GPU passed f. */
+static int fg_wait_gpu(gpu_fence f, uint32_t ms)
+{
+    for (int k = 0; k < 4 && s_fgv.pend; k++) {   /* (the held frames of one game frame at most) */
+        if (s_rf_tid && GetCurrentThreadId() == s_rf_tid) break;   /* (the replay thread's: the FIFO thread shows them) */
+        int64_t d = s_fgv.due_us - fgv_us();
+        if (d >= (int64_t)ms * 1000) break;
+        if (d > 1500) {   /* (the wait's own wake-up is coarse: the last 0.5 to 1.5 ms polled) */
+            const uint32_t w = (uint32_t)((d - 500) / 1000);
+            if (!gpu_fence_wait(s_rc_dev, f, w)) return 0;   /* (the GPU first) */
+        }
+        while ((d = s_fgv.due_us - fgv_us()) > 0) {
+            if (!gpu_fence_wait(s_rc_dev, f, 0)) return 0;
+            YieldProcessor();
+        }
+        s_fgv_tick_from = 4;
+        const int shown = fgv_tick();
+        s_fgv_tick_from = 0;
+        if (!shown) break;   /* (not shown: let go, or not this thread's) */
+    }
+    return gpu_fence_wait(s_rc_dev, f, ms);
+}
 
 /* Until t (fgv_us's clock): the thread's high-resolution timer for all but the last 1.5 ms, then a spin (fgm_pace's). */
 static int64_t fgv_wait(int64_t t)
@@ -1338,6 +1373,10 @@ static void fgv_rf_sleep(void)
             if (!gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_WAIT, (uint64_t)t, 0, NULL)) break;
         }
     }
+    if (s_fgv.pend) {   /* (RSX_FG_LOG: the sleep's end is the last look it took) */
+        s_fgv.look_us = fgv_us();
+        s_fgv.look_from = 3;
+    }
     fgv_rf_mark(GPU_LATENCY_SIM_START);
 }
 
@@ -1359,6 +1398,7 @@ static void fgv_pace(void)
                 break;
             }
             s_fgv.ticked++;
+            s_fgv.tick_n[2]++;
             const int64_t lag = now - s_fgv.due_us;
             s_fgv.lag_sum += lag;
             if (lag > s_fgv.lag_max) s_fgv.lag_max = lag;
@@ -1610,6 +1650,12 @@ static void fg_present_begin(int game_frame)
     fgv_rf_mark(GPU_LATENCY_PRESENT_START);
     s_fgv.shown_total++;   /* (every game frame is shown: now, or held for the tick) */
     const int64_t now = fgv_us();
+    if (s_fgv.pend && now >= s_fgv.due_us) {   /* (RSX_FG_LOG: held past its time, and no tick came to show it) */
+        s_fgv.miss_n++;
+        s_fgv.miss_since += now - s_fgv.look_us;
+        s_fgv.miss_past += now - s_fgv.due_us;
+        s_fgv.miss_from[s_fgv.look_from & 3]++;
+    }
     if (s_fgv.game_us && now - s_fgv.game_us < FG_GAP_US) {
         const double d = (double)(now - s_fgv.game_us);
         s_fgv.gap_us = s_fgv.gap_us > 0.0 ? s_fgv.gap_us + (d - s_fgv.gap_us) * 0.125 : d;
@@ -1682,6 +1728,25 @@ static void fg_present_begin(int game_frame)
                "%.2f at most), early (a game frame came first) %u, game frame spacing %.2f ms%s%s\n", s_fgv.frames, s_fgv.made,
                s_fgv.ticked, s_fgv.ticked ? s_fgv.lag_sum / 1000.0 / s_fgv.ticked : 0.0, s_fgv.lag_max / 1000.0, s_fgv.late,
                s_fgv.gap_us / 1000.0, xd, rf);
+        {   /* (the held frames no tick came for: when the last look was, from where; the thread's waits a game frame) */
+            const rsx_waits* const w = rc_waits_mine();
+            const double fr = (double)s_fgv.frames, mn = s_fgv.miss_n ? (double)s_fgv.miss_n : 1.0;
+            printf("[FG] shown by the tick from idle %u, draw %u, hold %u, GPU wait %u, replay %u; held past their time "
+                   "at the next game frame %u (the last look %.2f ms before it, %.2f ms past their time; from idle %u, "
+                   "draw %u, hold %u, Reflex's sleep end %u); the thread's waits a game frame: GPU %.2f ms, acquire "
+                   "%.2f, present %.2f\n", s_fgv.tick_n[0], s_fgv.tick_n[1], s_fgv.tick_n[2], s_fgv.tick_n[4],
+                   s_fgv.tick_n[5], s_fgv.miss_n, s_fgv.miss_since / 1000.0 / mn,
+                   s_fgv.miss_past / 1000.0 / mn, s_fgv.miss_from[0], s_fgv.miss_from[1], s_fgv.miss_from[2],
+                   s_fgv.miss_from[3], (double)(w->gpu_us - s_fgv.w_gpu) / 1000.0 / fr,
+                   (double)(w->acquire_us - s_fgv.w_acq) / 1000.0 / fr, (double)(w->present_us - s_fgv.w_pres) / 1000.0 / fr);
+            memset(s_fgv.tick_n, 0, sizeof s_fgv.tick_n);
+            s_fgv.w_gpu = w->gpu_us;
+            s_fgv.w_acq = w->acquire_us;
+            s_fgv.w_pres = w->present_us;
+            s_fgv.miss_n = 0;
+            s_fgv.miss_since = s_fgv.miss_past = 0;
+            memset(s_fgv.miss_from, 0, sizeof s_fgv.miss_from);
+        }
         s_fgv.rf_miss = 0;
         s_fgv.xdrop = 0;
         s_fgv.frames = s_fgv.made = s_fgv.ticked = s_fgv.late = 0;
