@@ -98,13 +98,58 @@ static u32 mv_mesh_key2(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim
     return h ? h : 1u;
 }
 
-/* RSX_MV_BLEND (live; 1, the default; 0: as before, blended draws have no velocity): a blended draw of
- * a mesh that was in the last scene too has its twin when it blends by its own alpha (source alpha,
- * one minus source alpha, added): the velocity target takes the draw's velocity where its alpha is
- * half or more (fp_inject_mv), as a hair card or a cloth in front of the sky or the ground takes the
- * character's motion, not the background's. A draw with another blend (a sum, a product: fire, glow,
- * fog) and one with no match (new in view, a particle with a place in the arrays of its own) stay as
- * they were. In Demon's Souls the player's armour and clothes alone are 15-19 such draws a scene. */
+/* The fragment programs the batch has drawn as a solid surface so far (blend off, depth test and
+ * depth writes on; noted by bd_note for every recorded draw). A title draws hair and similar edges
+ * in two passes, the solid part and then the soft part blended with the same program; effects
+ * (smoke, fog, glow, sparks) are drawn by blended programs only. So a blended draw of a program in
+ * this set is the soft pass of an edge: RSX_MV_BLEND's twins and RSX_BLEND_DEPTH's copies
+ * (rsxc_bdepth.inc) take only those. An open-addressed set, emptied for each batch (bd_reset). */
+#define SOLID_FP_SLOTS 1024u
+static u32 s_solid_fp[SOLID_FP_SLOTS];
+static u32 s_solid_n;
+
+static void solid_fp_reset(void)
+{
+    if (s_solid_n) memset(s_solid_fp, 0, sizeof s_solid_fp);
+    s_solid_n = 0;
+}
+
+static inline u32 solid_fp_slot(u32 fp) { return (fp * 2654435761u) >> 22; }   /* (10 bits: SOLID_FP_SLOTS) */
+
+static int solid_fp_has(u32 fp)
+{
+    if (!fp) return 0;
+    for (u32 i = solid_fp_slot(fp), n = 0; n < SOLID_FP_SLOTS && s_solid_fp[i]; i = (i + 1u) & (SOLID_FP_SLOTS - 1u), n++)
+        if (s_solid_fp[i] == fp) return 1;
+    return 0;
+}
+
+static void solid_fp_note(const D3D12DrawRecord* dr)
+{
+    if (dr->is_clear || !dr->fp_addr || dr->blend || (dr->depth & 3u) != 3u) return;
+    if (s_solid_n >= SOLID_FP_SLOTS * 3u / 4u) return;   /* (full enough: later ones are not noted) */
+    u32 i = solid_fp_slot(dr->fp_addr);
+    while (s_solid_fp[i]) {
+        if (s_solid_fp[i] == dr->fp_addr) return;
+        i = (i + 1u) & (SOLID_FP_SLOTS - 1u);
+    }
+    s_solid_fp[i] = dr->fp_addr;
+    s_solid_n++;
+}
+
+/* RSX_MV_BLEND (live; 1, the default; 0: as before, blended draws have no velocity): the soft pass
+ * of an edge (a blended draw whose program the batch drew solid before, s_solid_fp) of a mesh that
+ * was in the last scene too has its twin when it blends by its own alpha (source alpha, one minus
+ * source alpha, added): the velocity target takes the draw's velocity where its alpha is half or
+ * more (fp_inject_mv), as a hair card or a cloth in front of the sky or the ground takes the
+ * character's motion, not the background's. In Demon's Souls the player's armour and clothes alone
+ * are 15-19 such draws a scene. A draw with another blend (a sum, a product: fire, glow), one with
+ * no match (new in view, a particle with a place in the arrays of its own) and a blended draw of a
+ * program never drawn solid (effects) stay as they were. An effect draws the same mesh at other
+ * places from scene to scene, and its draws took one another's places as their last ones (one 2.6 m
+ * from the camera, the player standing still, matched a place 3.3 m off each scene). RSX_MV_BLEND=2
+ * (a diagnostic): every blended draw that blends by its own alpha, as before. RSX_MV_BLEND_LOG says
+ * which of its blended movers are soft passes. */
 static int mv_blend_on(void)
 {
     static int v = -1;
@@ -116,7 +161,7 @@ static int mv_blend_ok(const D3D12DrawRecord* dr)
 {
     const u32 k = dr->blend_key;
     return dr->blend && (k & 1u) && ((k >> 1) & 0x1Fu) == GPU_BLEND_SRC_ALPHA && ((k >> 6) & 0x1Fu) == GPU_BLEND_INV_SRC_ALPHA &&
-           ((k >> 21) & 7u) == GPU_BLEND_OP_ADD;
+           ((k >> 21) & 7u) == GPU_BLEND_OP_ADD && (mv_blend_on() == 2 || solid_fp_has(dr->fp_addr));
 }
 
 static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed)
@@ -129,13 +174,15 @@ static u32 mv_mesh_key(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim,
  * (which mv_mesh_key leaves without a twin), how many a scene have a match in the last scene
  * and how many of those moved by themselves (the match's place off where the camera's step
  * puts it by 2 cm or more); every n scenes a line, and the movers by (vertex program, fragment
- * program, blend, depth write) with how many a scene and how far they moved. */
+ * program, blend, depth write) with how many a scene and how far they moved; a blended group is
+ * "soft pass" when its program was drawn solid before in the batch (RSX_MV_BLEND gives those a
+ * twin), "effect" otherwise. */
 #define MVBL_MAX 768u
 typedef struct { u32 key, first, vs, fp, bk, dz; float t[3]; } MvblDraw;
 static struct {
     MvblDraw d[2][MVBL_MAX]; u32 n[2], cur;
     u32 scenes, cand, hit, mov, moving_far;
-    struct { u32 vs, fp, bk, dz, n; double res, dist; } g[64]; u32 ng;
+    struct { u32 vs, fp, bk, dz, sp, n; double res, dist; } g[64]; u32 ng;
 } s_mvbl;
 
 static void mvbl_note(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 first, int indexed)
@@ -167,12 +214,14 @@ static void mvbl_note(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, 
     if (res < 0.02f || res >= MV_JUMP) return;
     s_mvbl.mov++;
     const float dist = sqrtf(m.t[0] * m.t[0] + m.t[1] * m.t[1] + m.t[2] * m.t[2]);
+    const u32 kind = dr->blend ? (solid_fp_has(m.fp) ? 2u : 1u) : 0u;   /* (0 opaque, 1 effect, 2 soft pass) */
     u32 i = 0;
-    while (i < s_mvbl.ng && !(s_mvbl.g[i].vs == m.vs && s_mvbl.g[i].fp == m.fp && s_mvbl.g[i].bk == m.bk && s_mvbl.g[i].dz == m.dz)) i++;
+    while (i < s_mvbl.ng && !(s_mvbl.g[i].vs == m.vs && s_mvbl.g[i].fp == m.fp && s_mvbl.g[i].bk == m.bk && s_mvbl.g[i].dz == m.dz &&
+                              s_mvbl.g[i].sp == kind)) i++;
     if (i == s_mvbl.ng) {
         if (i == 64) return;
         s_mvbl.ng++;
-        s_mvbl.g[i].vs = m.vs; s_mvbl.g[i].fp = m.fp; s_mvbl.g[i].bk = m.bk; s_mvbl.g[i].dz = m.dz;
+        s_mvbl.g[i].vs = m.vs; s_mvbl.g[i].fp = m.fp; s_mvbl.g[i].bk = m.bk; s_mvbl.g[i].dz = m.dz; s_mvbl.g[i].sp = kind;
         s_mvbl.g[i].n = 0; s_mvbl.g[i].res = s_mvbl.g[i].dist = 0.0;
     }
     s_mvbl.g[i].n++; s_mvbl.g[i].res += res; s_mvbl.g[i].dist += dist;
@@ -192,8 +241,9 @@ static void mvbl_scene(void)
     fprintf(stderr, "[MVB] %u scenes: %.1f blended or opaque candidate draws a scene, %.1f matched, %.1f of them moved on their own%c",
             s_mvbl.scenes, s_mvbl.cand / n, s_mvbl.hit / n, s_mvbl.mov / n, 10);
     for (u32 i = 0; i < s_mvbl.ng; i++)
-        fprintf(stderr, "[MVB]   vs %d fp 0x%X blend 0x%X depth %u: %.2f a scene, moved %.3f m, %.1f m from the camera%c",
-                (int)s_mvbl.g[i].vs, s_mvbl.g[i].fp, s_mvbl.g[i].bk, s_mvbl.g[i].dz, s_mvbl.g[i].n / n,
+        fprintf(stderr, "[MVB]   vs %d fp 0x%X blend 0x%X depth %u%s: %.2f a scene, moved %.3f m, %.1f m from the camera%c",
+                (int)s_mvbl.g[i].vs, s_mvbl.g[i].fp, s_mvbl.g[i].bk, s_mvbl.g[i].dz,
+                s_mvbl.g[i].sp == 2u ? " soft pass" : s_mvbl.g[i].sp == 1u ? " effect" : "", s_mvbl.g[i].n / n,
                 s_mvbl.g[i].res / s_mvbl.g[i].n, s_mvbl.g[i].dist / s_mvbl.g[i].n, 10);
     s_mvbl.scenes = s_mvbl.cand = s_mvbl.hit = s_mvbl.mov = 0;
     s_mvbl.ng = 0;
