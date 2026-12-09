@@ -421,6 +421,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
     const u32 bank = s_vcb_last;
     char* dst = (char*)vpcb_ptr(bank, (u32)s_d3d.vp_parity);
     memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+    cs_bank_note(bank, st);   /* (RSX_CS: c0-c3 and the z lane in CPU memory) */
     /* VP_MVP=<N>: the constant bank as the shader will see it, for the first N
      * draws. A snapshot taken from a stale rsx_state looks exactly like a broken
      * vertex program from the outside -- both give zero fragments. */
@@ -521,6 +522,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
         c[0]=1.358f; c[5]=2.414f; c[11]=1.0f;
         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
         vpx[2] = 1.0f; vpx[6] = 0.0f;
+        cs_bank_drop(bank);
     }
     /* RSX_MV: the twin's half, the last scene's constants (or its own), in
      * the next number. */
