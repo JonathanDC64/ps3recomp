@@ -34,6 +34,15 @@
  *     frames' jitter). A history texel counts only at the view depth it
  *     should have there (RSX_AO_TOL, 0.08 of it, + 0.05): no history across
  *     edges, nor after a camera cut, a size change or a batch without AO.
+ *     What it brings is then held to this frame's AO about the pixel (pass
+ *     1's 4x4 tile at the pixel's view depth: its mean, give or take
+ *     RSX_AO_CLAMP (1) of its standard deviations; 0: not held). Without
+ *     that, a shadow on a place that stays put (the floor under a walking
+ *     character) followed its caster late and stayed behind it, fading over
+ *     the frames: a report saw a series of trailing shadows. Walking (720p,
+ *     120 fps), the share of the screen whose AO was darker than this
+ *     frame's by more than 0.05 went from 0.46% to 0.04% (0.00% with no
+ *     history at all); standing still the flicker stayed the same.
  *     mv_m is RSX_MV's: the camera of its batch's first candidate draw and
  *     of the batch before. So the history is used only when that camera is
  *     the scene's (scene_pick's c0-c3, byte for byte) this batch and at AO's
@@ -57,8 +66,14 @@
  * temporal pass), RSX_AO_QUALITY (1 Low: half size, 2 x 8 samples; 2 Medium:
  * half, 3 x 8; 3 High: full, 2 x 8; 4 Ultra: full, 3 x 8; unset or 0: half
  * on an integrated GPU, full otherwise, as RSX_AO_HALF; RSX_AO_HALF, _SLICES
- * and _STEPS override it), RSX_AO_VIEW (1: the AO alone; 2: the AO before the box and
- * the looks), RSX_AO_LOG (1, the default: a line when the choice changes,
+ * and _STEPS override it), RSX_AO_CLAMP (1), RSX_AO_VIEW (1: the AO alone;
+ * 2: the AO before the box and the looks; 3: the temporal pass's AO against
+ * this frame's mean about the pixel, 4: the history it brought, before
+ * RSX_AO_CLAMP, against the same: black where darker by more than 0.05, grey
+ * (0.15) where lighter by more, white (0.5) within; 5: the history's age,
+ * black 1 frame, grey under half of RSX_AO_FRAMES, white half or more. Steps,
+ * not shades: the game's own passes after AO change any shade),
+ * RSX_AO_LOG (1, the default: a line when the choice changes,
  * up to AO_LOG_MAX; 2: every batch; 0: none).
  *
  * RSX_MV on (which AO's temporal pass turns on) draws a draw whose fragment
@@ -122,7 +137,7 @@ static struct {
     /* the knobs (ao_knobs) */
     unsigned     kgen;
     int          kloaded;
-    float        radius, thick, strength, floor_, fade0, fade1, guard0, guard1, maxpx, tol;
+    float        radius, thick, strength, floor_, fade0, fade1, guard0, guard1, maxpx, tol, hold;
     int          mode, slices, steps, view, half, temporal, nmax;
 } s_ao;
 
@@ -158,6 +173,7 @@ static void ao_knobs(void)
     s_ao.floor_   = ao_envf("RSX_AO_FLOOR", 0.2f);
     s_ao.maxpx    = ao_envf("RSX_AO_MAXPX", 0.25f);
     s_ao.tol      = ao_envf("RSX_AO_TOL", 0.08f);
+    s_ao.hold     = ao_envf("RSX_AO_CLAMP", 1.0f);
     ao_envf2("RSX_AO_FADE", &s_ao.fade0, &s_ao.fade1, 12.0f, 35.0f);
     s_ao.view     = ps3_env_int("RSX_AO_VIEW", 0);
     s_ao.temporal = knob_ao_temporal() != 0;
@@ -191,6 +207,7 @@ static void ao_knobs(void)
     if (s_ao.nmax < 1) s_ao.nmax = 1;
     if (s_ao.nmax > 64) s_ao.nmax = 64;
     if (s_ao.tol < 0.0f) s_ao.tol = 0.0f;
+    if (s_ao.hold < 0.0f) s_ao.hold = 0.0f;
     if (s_ao.fade1 <= s_ao.fade0) s_ao.fade1 = s_ao.fade0 + 1.0f;
     if (s_ao.guard1 <= s_ao.guard0) s_ao.guard1 = s_ao.guard0 + 0.01f;
 }
@@ -220,9 +237,11 @@ static void ao_before_fp_load(void)
  * Pass 2's: a0-a3 the rows taking (NDC x, NDC y, stored depth, 1) to the last
  * frame's clip place (its jitter in); a4 (-, -, scale, flags: 1 history, 2
  * velocity); a5 T's size, the AO size; a6 the jitter's change in UV (last -
- * this), the most frames, the depth tolerance.
+ * this), the most frames, the depth tolerance; a7 RSX_AO_CLAMP, RSX_AO_VIEW
+ * when 3-5 (else 0; w then carries what the view shows).
  * Pass 3's: a0 strength, floor, fade near, far; a1 guard lo, hi, view, scale;
- * a2 the view depth's (zk0, zk1: zk0 / (zk1 - d)), T's size. */
+ * a2 the view depth's (zk0, zk1: zk0 / (zk1 - d)), T's size; a3.x 1 when
+ * tx1 is pass 2's. */
 static const char rsx_ao_src[] =
     "cbuffer K : register(b0) { float4 a0, a1, a2, a3, a4, a5, a6, a7; };\n"
     "Texture2D<float> dep : register(t0);\n"
@@ -358,7 +377,22 @@ static const char rsx_ao_src[] =
     "        }\n"
     "    if (ws < 0.25) return float4(cur, 1.0, 0.0);\n"
     "    n = min(n / ws + 1.0, a6.z);\n"
-    "    return float4(lerp(ao / ws, cur.x, 1.0 / n), cur.y, n, 0.0);\n"
+    "    if (a7.x <= 0.0 && a7.y <= 0.0) return float4(lerp(ao / ws, cur.x, 1.0 / n), cur.y, n, 0.0);\n"
+    "    // this frame's AO about the pixel: pass 1's 4x4 tile (each of its 16 places once) at its depth\n"
+    "    float m1 = 0.0, m2 = 0.0, mw = 0.0;\n"
+    "    [unroll] for (int oy = -2; oy <= 1; oy++)\n"
+    "        [unroll] for (int ox = -2; ox <= 1; ox++) {\n"
+    "            const float2 s = tx1.Load(int3(clamp(hp + int2(ox, oy), 0, hmx), 0)).xy;\n"
+    "            const float w = (s.y > 0.0 && abs(s.y - cur.y) < 0.05 * cur.y + 0.05) ? 1.0 : 0.0;\n"
+    "            m1 += s.x * w; m2 += s.x * s.x * w; mw += w;\n"
+    "        }\n"
+    "    m1 /= mw;\n"
+    "    const float sd = sqrt(max(m2 / mw - m1 * m1, 0.0));\n"
+    "    const float h0 = ao / ws;\n"
+    "    const float h = a7.x > 0.0 ? clamp(h0, m1 - a7.x * sd, m1 + a7.x * sd) : h0;\n"
+    "    const float o = lerp(h, cur.x, 1.0 / n);\n"
+    "    const float dw = a7.y > 4.5 ? (n - 1.0) / max(a6.z - 1.0, 1.0) * 0.25 : a7.y > 3.5 ? h0 - m1 : a7.y > 2.5 ? o - m1 : 0.0;\n"
+    "    return float4(o, cur.y, n, dw);\n"
     "}\n"
     "// Pass 3: tx1 the AO (pass 1 or 2), tx2 T's copy.\n"
     "float4 ps_apply(float4 fpos : SV_Position) : SV_Target\n"
@@ -367,11 +401,23 @@ static const char rsx_ao_src[] =
     "    const float4 c = tx2.Load(int3(px, 0));\n"
     "    const int sh = a1.w > 1.5 ? 1 : 0;\n"
     "    const int2 hp = px >> sh, hmx = ((int2(a2.zw) + sh) >> sh) - 1;\n"
-    "    if (a1.z > 1.5) return float4(tx1.Load(int3(min(hp, hmx), 0)).xxx * 0.5, c.a);\n"
+    "    if (a1.z > 1.5 && a1.z < 2.5) return float4(tx1.Load(int3(min(hp, hmx), 0)).xxx * 0.5, c.a);\n"
     "    const float d = dep.Load(int3(px, 0));\n"
     "    const float den = a2.y - d;\n"
     "    const float vz = (d >= 1.0 || den <= 0.0) ? 0.0 : a2.x / den;\n"
     "    if (vz <= 1e-3) return a1.z > 0.5 ? float4(0.5, 0.5, 0.5, c.a) : c;\n"
+    "    if (a1.z > 2.5) {\n"
+    "        float l = 0.0, lw = 0.0;\n"
+    "        [unroll] for (int y = -2; y <= 1; y++)\n"
+    "            [unroll] for (int x = -2; x <= 1; x++) {\n"
+    "                const float4 s = tx1.Load(int3(clamp(hp + int2(x, y), 0, hmx), 0));\n"
+    "                const float w = (s.y > 0.0 && abs(s.y - vz) < 0.05 * vz + 0.05) ? 1.0 : 0.0;\n"
+    "                l += s.w * w; lw += w;\n"
+    "            }\n"
+    "        l = lw > 0.0 ? l / lw * a3.x : 0.0;\n"
+    "        const float v = a1.z > 4.5 ? (l < 0.02 ? 0.0 : l < 0.125 ? 0.15 : 0.5) : (l < -0.05 ? 0.0 : l > 0.05 ? 0.15 : 0.5);\n"
+    "        return float4(v.xxx, c.a);\n"
+    "    }\n"
     "    float sum = 0.0, ws = 0.0;\n"
     "    [unroll] for (int y = -2; y <= 1; y++)\n"
     "        [unroll] for (int x = -2; x <= 1; x++) {\n"
@@ -663,6 +709,7 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
         k[20] = (float)r->hw; k[21] = (float)r->hh; k[22] = (float)aw; k[23] = (float)ah;
         k[24] = (s_ao.jprev[0] - jit[0]) / (float)r->hw; k[25] = (s_ao.jprev[1] - jit[1]) / (float)r->hh;
         k[26] = (float)s_ao.nmax; k[27] = s_ao.tol;
+        k[28] = s_ao.hold; k[29] = s_ao.view >= 3 && s_ao.view <= 5 ? (float)s_ao.view : 0.0f;
         if (vel) mvt_state(c, GPU_STATE_PIXEL_SHADER_RESOURCE);
         ao_state(c, s_ao.hist[prev], &s_ao.hist_st[prev], GPU_STATE_PIXEL_SHADER_RESOURCE);
         ao_state(c, s_ao.hist[cur], &s_ao.hist_st[cur], GPU_STATE_RENDER_TARGET);
@@ -674,6 +721,7 @@ static int ao_run(const SceneCam* sc, u32 par, const float* jit, const float* mv
     k[0] = s_ao.strength; k[1] = s_ao.floor_; k[2] = s_ao.fade0; k[3] = s_ao.fade1;
     k[4] = s_ao.guard0; k[5] = s_ao.guard1; k[6] = (float)s_ao.view; k[7] = (float)(1u << sh);
     k[8] = sc->zk[0]; k[9] = sc->zk[1]; k[10] = (float)r->hw; k[11] = (float)r->hh;
+    k[12] = tmp ? 1.0f : 0.0f;
     off_rt_transition(sc->t, GPU_STATE_RENDER_TARGET);
     ao_draw(c, r->rtv, r->hw, r->hh, s_ao.apply[r->dxgi == GPU_FORMAT_R16G16B16A16_FLOAT], at + 8, k);
     zeta_transition(sc->z, zst);
