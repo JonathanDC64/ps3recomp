@@ -116,11 +116,48 @@ static u32 sc_note(const rsx_state* st)
     return s_sc_rec.n[p];
 }
 
+/* RSX_CS (rsxc_cs.inc): each new bank's c0-c3 and viewport z lane, kept in
+ * CPU memory as sc_note keeps the cameras. cs_begin reads them for the shadow
+ * pass's draws. The bank itself is the write-combined upload heap, uncached
+ * for the CPU: reading the shadow pass's banks there cost about 2.8 ms a
+ * frame on D3D12. An entry counts only when its stamp is its frame half's
+ * (cs_bank_get); otherwise cs_begin reads the bank, as before. Made at
+ * contact shadows' first bank. */
+typedef struct { float c[16]; float zs, zo; u32 stamp; } CsBank;
+static struct { CsBank* e[2]; u32 stamp[2]; } s_cs_bank;   /* per frame half (vp_parity) */
+static void cs_bank_note(u32 bank, const rsx_state* st)
+{
+    if (!knob_cs() || bank >= VP_CB_BANKS) return;
+    const u32 p = (u32)s_d3d.vp_parity & 1u;
+    if (!s_cs_bank.e[p] && !(s_cs_bank.e[p] = (CsBank*)calloc(VP_CB_BANKS, sizeof(CsBank)))) return;
+    CsBank* e = &s_cs_bank.e[p][bank];
+    memcpy(e->c, &st->vertex_constants[0][0], sizeof e->c);
+    e->zs = st->viewport_scale[2] != 0.0f ? st->viewport_scale[2] : 1.0f;   /* (as the bank's z lane) */
+    e->zo = st->viewport_scale[2] != 0.0f ? st->viewport_offset[2] : 0.0f;
+    e->stamp = s_cs_bank.stamp[p];
+}
+/* A bank changed after its note (the debug projection fallback): read it. */
+static void cs_bank_drop(u32 bank)
+{
+    const u32 p = (u32)s_d3d.vp_parity & 1u;
+    if (s_cs_bank.e[p] && bank < VP_CB_BANKS) s_cs_bank.e[p][bank].stamp = 0;
+}
+/* Bank `bank` of frame half `par` as noted, or NULL (read the bank). */
+static const CsBank* cs_bank_get(u32 bank, u32 par)
+{
+    const u32 p = par & 1u;
+    if (!s_cs_bank.e[p] || bank >= VP_CB_BANKS) return NULL;
+    const CsBank* e = &s_cs_bank.e[p][bank];
+    return e->stamp && e->stamp == s_cs_bank.stamp[p] ? e : NULL;
+}
+
 /* The frame's records end (parity flipped): the next batch's list starts empty. */
 static void sc_frame_next(void)
 {
-    s_sc_rec.n[(u32)s_d3d.vp_parity & 1u] = 0;
+    const u32 p = (u32)s_d3d.vp_parity & 1u;
+    s_sc_rec.n[p] = 0;
     s_vcb_cam = 0;
+    if (!++s_cs_bank.stamp[p]) s_cs_bank.stamp[p] = 1;   /* (this half's noted banks are stale; 0 is never a stamp) */
 }
 
 static double sc_dot3(const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }

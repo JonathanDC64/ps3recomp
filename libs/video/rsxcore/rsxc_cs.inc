@@ -392,10 +392,19 @@ static void cs_begin(const D3D12DrawRecord* draws, u32 ndraws, const SceneCam* s
             if (nv == CS_SEEN) continue;
             nm[nv++] = 0;
         }
-        const u8* b = vpcb_ptr(dr->vcb_slot, par);
+        /* c0-c3 and the z lane: from the CPU's copy (cs_bank_note), not the
+         * bank, whose upload memory is uncached for the CPU (about 2.8 ms a
+         * frame on D3D12 for the shadow pass's draws). */
         float c[16], vz[8];
-        memcpy(c, b, sizeof c);
-        memcpy(vz, b + RSX_MAX_VERTEX_CONSTANTS * 16, sizeof vz);
+        const CsBank* kb = cs_bank_get(dr->vcb_slot, par);
+        if (kb) {
+            memcpy(c, kb->c, sizeof c);
+            vz[2] = kb->zs; vz[6] = kb->zo;
+        } else {
+            const u8* b = vpcb_ptr(dr->vcb_slot, par);
+            memcpy(c, b, sizeof c);
+            memcpy(vz, b + RSX_MAX_VERTEX_CONSTANTS * 16, sizeof vz);
+        }
         CsCell t;
         for (int r = 0; r < 4; r++)
             for (int j = 0; j < 4; j++) t.m[r * 4 + j] = c[j * 4 + r];
