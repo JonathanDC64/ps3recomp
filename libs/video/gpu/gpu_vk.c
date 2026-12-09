@@ -1654,6 +1654,36 @@ static uint32_t mip_size(uint32_t v, uint32_t mip)
     return v ? v : 1u;
 }
 
+/* A copy's extent cut to both images (D3D12's copies are only ever asked inside them; Vulkan's swap chain can be
+ * made again at the window's new size at an acquire, before the renderer's resize, so a copy between a window-sized
+ * image and the window's image can meet two sizes, and one past an edge loses the device). Said once; 0 when nothing
+ * is left to copy. */
+static int copy_fits(VkExtent3D* e, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, uint32_t dx, uint32_t dy,
+                     uint32_t dw, uint32_t dh)
+{
+    const uint32_t w0 = e->width, h0 = e->height;
+    uint32_t w = w0, h = h0;
+    if (sx >= sw || dx >= dw) w = 0;
+    else {
+        if (w > sw - sx) w = sw - sx;
+        if (w > dw - dx) w = dw - dx;
+    }
+    if (sy >= sh || dy >= dh) h = 0;
+    else {
+        if (h > sh - sy) h = sh - sy;
+        if (h > dh - dy) h = dh - dy;
+    }
+    if (w != w0 || h != h0) {
+        static int said;
+        if (!said++)
+            printf("[VK] a copy past an image's edge (%ux%u from %ux%u into %ux%u) was cut to fit\n", w0, h0, sw, sh,
+                   dw, dh);
+        e->width = w;
+        e->height = h;
+    }
+    return w && h;
+}
+
 void gpu_vk_rec_copy_texture(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, uint32_t x, uint32_t y, uint32_t z,
                              gpu_texture src, uint32_t src_sub, const gpu_box* box)
 {
@@ -1693,6 +1723,9 @@ void gpu_vk_rec_copy_texture(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, uint
     r.dstOffset.x = (int32_t)x;
     r.dstOffset.y = (int32_t)y;
     r.dstOffset.z = (int32_t)z;
+    if (!copy_fits(&r.extent, (uint32_t)r.srcOffset.x, (uint32_t)r.srcOffset.y, mip_size(st->width, smip),
+                   mip_size(st->height, smip), x, y, mip_size(dt->width, dmip), mip_size(dt->height, dmip)))
+        return;
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
     ci.srcImage = st->image;
@@ -1710,9 +1743,11 @@ void gpu_vk_rec_copy_whole(gpu_cmd* c, gpu_texture dst, gpu_texture src)
 {
     const uint32_t di = GPU_HANDLE_INDEX(dst.id), si = GPU_HANDLE_INDEX(src.id);
     const gpu_vk_tex* const st = &c->tex[si];
+    const gpu_vk_tex* const dt = &c->tex[di];
     VkImageCopy2 r[16];
     VkCopyImageInfo2 ci;
     uint32_t n = st->mips < 16 ? st->mips : 16u;
+    if (n > dt->mips) n = dt->mips;   /* (both the same in every copy asked: cut to both, as copy_fits) */
     gpu_vk_tex_touch(c, di);
     gpu_vk_tex_touch(c, si);
     memset(r, 0, sizeof r);
@@ -1720,11 +1755,14 @@ void gpu_vk_rec_copy_whole(gpu_cmd* c, gpu_texture dst, gpu_texture src)
         r[m].sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
         r[m].srcSubresource.aspectMask = st->aspect;
         r[m].srcSubresource.mipLevel = m;
-        r[m].srcSubresource.layerCount = st->layers;
+        r[m].srcSubresource.layerCount = st->layers < dt->layers ? st->layers : dt->layers;
         r[m].dstSubresource = r[m].srcSubresource;
         r[m].extent.width = mip_size(st->width, m);
         r[m].extent.height = mip_size(st->height, m);
         r[m].extent.depth = 1;
+        if (!copy_fits(&r[m].extent, 0, 0, mip_size(st->width, m), mip_size(st->height, m), 0, 0,
+                       mip_size(dt->width, m), mip_size(dt->height, m)))
+            return;
     }
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
