@@ -15,10 +15,19 @@
  * first: the same vertices, constants, textures and alpha test, no colour, no
  * blend, depth writes on. The colours of the soft draws and of every draw
  * between them and the copies are the title's; only the depth the later
- * passes read changes. Every later reader of that depth sees the edges: the
- * depth of field mask, and soft particles drawn after them. (Writing depth in
- * the soft draws themselves would change how the layers of hair and the
- * particles drawn after them cover each other.)
+ * passes read changes. (Writing depth in the soft draws themselves would
+ * change how the layers of hair and the particles drawn after them cover each
+ * other.)
+ *
+ * RSX_BLEND_DEPTH_FP=<hex fp>[,...] (live; the port names Demon's Souls's
+ * depth of field mask, 0xB41501): the copies go before the first later draw
+ * of one of these programs that samples the surface, so the readers before
+ * it see the depth the title wrote. Demon's Souls's light shafts (0x01584081)
+ * and two more of its effects read the scene depth after the hair and before
+ * the mask; with the copies before them they read the edges' depth too, which
+ * the title never gives them (a report: the tutorial's light shafts showed
+ * only with Sharp hair on). Unset: the first later draw of any program that
+ * samples it.
  *
  * The copies share their original's constant blocks, so an occlusion query
  * matched by those blocks counts both (only the sun probe counts, and a
@@ -26,20 +35,18 @@
  *
  * Which draws: blended, depth test on, depth writes off, alpha test on, and
  * a fragment program the same batch drew before as a solid surface (blend
- * off, depth writes on). Smoke, sparks and glow are drawn by blended programs
- * only and are left alone: smoke that wrote depth would leave the scenery
- * behind it unblurred.
+ * off, depth writes on; s_solid_fp, rsxc_mv.inc). Smoke, sparks and glow are
+ * drawn by blended programs only and are left alone: smoke that wrote depth
+ * would leave the scenery behind it unblurred.
  *
  * The copies take the original's constant blocks (cb_slot, vcb_slot), so a
  * copy sits at a record index whose own blocks are not used. Copies go before
  * the draw that samples the surface: the trigger is moved up by their number
  * once it is recorded, the last record of the batch as before.
  * -----------------------------------------------------------------------*/
-#define BD_FP 64    /* solid programs noted per batch */
 #define BD_Q  256   /* soft draws waiting for their copies */
+#define BD_FP_MAX 8 /* RSX_BLEND_DEPTH_FP's programs */
 static struct {
-    u32 fp[BD_FP];
-    int nfp;
     u32 q[BD_Q];    /* their record indices */
     int nq;
     u32 zeta;       /* their depth surface */
@@ -56,14 +63,32 @@ static int bd_on(void)
 /* A new batch (render_frame resets the records). */
 static void bd_reset(void)
 {
-    s_bd.nfp = 0;
     s_bd.nq = 0;
+    solid_fp_reset();
 }
 
-static int bd_solid(u32 fp)
+/* 1 if program fp's draws get the copies before them (RSX_BLEND_DEPTH_FP;
+ * unset: every program's). */
+static int bd_reader(u32 fp)
 {
-    for (int i = 0; i < s_bd.nfp; i++)
-        if (s_bd.fp[i] == fp) return 1;
+    static u32 s_fp[BD_FP_MAX];
+    static int n;
+    static unsigned gen;
+    if (gen != ps3_env_gen) {
+        gen = ps3_env_gen;
+        n = 0;
+        const char* e = getenv("RSX_BLEND_DEPTH_FP");
+        while (e && *e && n < BD_FP_MAX) {
+            char* end = NULL;
+            const unsigned long v = strtoul(e, &end, 16);
+            if (end == e) break;
+            if (v) s_fp[n++] = (u32)v;
+            e = end;
+            while (*e == ',' || *e == ' ') e++;
+        }
+    }
+    if (!n) return 1;
+    for (int i = 0; i < n; i++) if (s_fp[i] == fp) return 1;
     return 0;
 }
 
@@ -108,20 +133,20 @@ static void bd_copy(void)
 }
 
 /* Each VP draw, recorded but not counted yet (dr = draws[draw_count]). The
- * caller counts draws[draw_count] after this, and does not use dr again. */
+ * caller counts draws[draw_count] after this, and does not use dr again.
+ * Notes the batch's solid programs (s_solid_fp) with the knob off too:
+ * RSX_MV_BLEND reads them. */
 static void bd_note(D3D12DrawRecord* dr)
 {
-    if (!bd_on() || dr->is_clear || !dr->fp_addr) return;
-    if (s_bd.nq && bd_samples(dr, s_bd.zeta)) {
+    if (dr->is_clear || !dr->fp_addr) return;
+    if (!bd_on()) { solid_fp_note(dr); return; }
+    if (s_bd.nq && bd_samples(dr, s_bd.zeta) && bd_reader(dr->fp_addr)) {
         bd_copy();
         dr = &s_d3d.draws[s_d3d.draw_count];   /* (it may have moved up) */
     }
-    if (!dr->blend && (dr->depth & 3u) == 3u) {
-        if (s_bd.nfp < BD_FP && !bd_solid(dr->fp_addr)) s_bd.fp[s_bd.nfp++] = dr->fp_addr;
-        return;
-    }
+    if (!dr->blend && (dr->depth & 3u) == 3u) { solid_fp_note(dr); return; }
     if (!dr->blend || (dr->depth & 3u) != 1u || !((dr->alpha_ctl >> 16) & 1u) || !dr->zfmt) return;
-    if (!bd_solid(dr->fp_addr)) return;
+    if (!solid_fp_has(dr->fp_addr)) return;
     if (s_bd.nq && dr->zeta != s_bd.zeta) s_bd.nq = 0;   /* (another surface: the old ones' reader never came) */
     if (s_bd.nq == BD_Q) return;
     s_bd.zeta = dr->zeta;
