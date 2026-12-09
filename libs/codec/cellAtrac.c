@@ -123,7 +123,7 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
             has_loop = 1;
             lstart = le32(c + 8 + 36 + 8);
             lend = le32(c + 8 + 36 + 12);
-        } else if (!memcmp(c, "SBst", 4) && cs >= 9 && o + 8 + cs <= bytes && le32(c + 8) == 1) {
+        } else if (!memcmp(c, "SBst", 4) && cs >= 9 && (uint64_t)o + 8 + cs <= bytes && le32(c + 8) == 1) {
             const u8* path = c + 16;
             if (!memchr(path, 0, cs - 8) || !le32(c + 12)) return (int)CELL_ATRAC_ERROR_ILLEGAL_DATA;
             t->standin_frames = le32(c + 12);
@@ -132,6 +132,9 @@ int atrac_parse_riff(const u8* f, u32 bytes, AtracTrackInfo* t)
             t->data_off = o + 8;
             t->data_bytes = cs;
         }
+        /* (A chunk that runs past the file ends the walk: in 32 bits a size near 4 GB, as a mod's file can hold,
+         * would wrap `o` back onto this chunk or before it, and the walk would never end.) */
+        if (!t->data_off && (uint64_t)o + 8 + cs > bytes) break;
         o += 8 + cs;
     }
     if (!t->data_off || !t->block_align || t->channels < 1 || t->channels > 2)
