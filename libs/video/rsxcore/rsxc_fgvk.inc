@@ -142,6 +142,7 @@ static struct {
     gpu_fence      mfence;             /* the made frames' last submit (the second queue's shows wait for it) */
     gpu_fence      wq2[FGV_W];         /* the second queue's last read of W[i] (GPU_CAP_QUEUE2) */
     gpu_fence      xq2[FGV_X];         /* ... and of X[i] */
+    gpu_fence      q2last;             /* the second queue's last submit */
     /* NVIDIA Reflex (GPU_CAP_LOW_LATENCY, while DLSS frame generation runs): its mode and frame limit as set, the
      * frame's present id (the game frame's own present: the made frame's) and the markers given for it, the frames
      * whose present came under another id */
@@ -657,6 +658,14 @@ static int fgv_q2(void)
     return k && s_rc_dev && (s_rc_dev->caps.bits & GPU_CAP_QUEUE2);
 }
 
+/* NVIDIA Reflex on Vulkan: the pacer's shows of held frames are no game frame's work. Their submits untagged (own),
+ * the game frame's id again after. */
+static void fgv_rf_own(int own)
+{
+    if (s_fgv.rf_on && s_fgv.rf_id)
+        gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_SUBMIT_ID, own ? 0 : s_fgv.rf_id, 0, NULL);
+}
+
 /* W[i] about to be written on the first queue: the second queue's copy from it done (long done, as a rule). */
 static void fgv_w_free(int i)
 {
@@ -1101,6 +1110,10 @@ static int fgv_show_held(int save)
         s_fgv.pend = 0;
     }
     if ((j < 0 && p < 0) || j >= s_fgv.xn || !s_rc_have_image) return 0;
+    fgv_take_image();   /* (after the game frame's present none is held until the next frame's acquire, which comes
+                         * after Reflex's sleep: a show there used the presented image, and its present failed. The
+                         * one held otherwise) */
+    if (!s_rc_have_image) return 0;
     const gpu_texture src = j >= 0 ? s_fgv.x[j] : s_fgv.w[p];
     gpu_state* const srcst = j >= 0 ? &s_fgv.xst[j] : &s_fgv.wst[p];
     const int64_t a0 = fgv_us();
@@ -1126,8 +1139,10 @@ static int fgv_show_held(int save)
     if (bars) gpu_cmd_copy_texture(c, S, 0, s_fgv.xb.left, s_fgv.xb.top, 0, src, 0, &s_fgv.xb);
     else gpu_cmd_copy_texture_whole(c, S, src);
     fgv_tex(c, S, &sst, GPU_STATE_PRESENT);
+    fgv_rf_own(1);
     if (q2) {
         const gpu_fence f = fgv_submit_on(c, 1, s_fgv.mfence);
+        s_fgv.q2last = f;
         if (j >= 0) s_fgv.xq2[j] = f;
         if (p >= 0 && (j < 0 || bars)) s_fgv.wq2[p] = f;
     } else {
@@ -1143,6 +1158,7 @@ static int fgv_show_held(int save)
     const int64_t a1 = fgv_us();
     const double t0 = perf_now();
     gpu_swap_present(s_rc_dev, s_rc_swap, iv, fl);
+    fgv_rf_own(0);
     rc_wait_note(RC_WAIT_PRESENT, t0);
     LARGE_INTEGER q;
     QueryPerformanceCounter(&q);
@@ -1280,6 +1296,14 @@ static void fgv_rf_apply(void)
     if (!s_fgv.rf_on)
         printf("[FG] NVIDIA Reflex on Vulkan: %s%s\n", mode == 2 ? "on with boost" : "on",
                knob <= 0 ? " (Off in the settings: on while DLSS frame generation runs, as on D3D12)" : "");
+    /* The second queue's shows (the made frames, the held game frame) are none of Reflex's frames: once a device.
+     * RSX_FG_VK_OOB=0 (a diagnostic) leaves them counted. */
+    static int oob = -1;
+    static gpu_device* oob_dev;
+    PS3_KNOB(oob, ps3_env_int("RSX_FG_VK_OOB", 1));
+    if (oob > 0 && fgv_q2() && oob_dev != s_rc_dev &&
+        !gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_OUT_OF_BAND, 0, 0, NULL))
+        oob_dev = s_rc_dev;
     s_fgv.rf_on = 1;
     s_fgv.rf_mode = mode;
     s_fgv.rf_us = us;
@@ -1410,8 +1434,11 @@ static int fgv_make_more(void)
         if (GPU_VALID(s_fgv.hl)) fgv_tex(c, s_fgv.hl, &s_fgv.hlst, GPU_STATE_COMMON);
         fgv_tex(c, s_fgv.dtex, s_fgv.dsp, GPU_STATE_COMMON);
         taa_state(c, 0, GPU_STATE_COMMON);
+        gpu_fence xw = 0;   /* (X's shows on the second queue from the frame before: this submit waits for them on the
+                             * GPU, through the second queue's last submit, which comes after them) */
         for (int i = 0; i < n - 1; i++) {
-            fgv_x_free(i);
+            if (s_fgv.xq2[i]) xw = s_fgv.q2last;
+            s_fgv.xq2[i] = 0;
             fgv_tex(c, s_fgv.x[i], &s_fgv.xst[i], GPU_STATE_UNORDERED_ACCESS);
         }
         DesDlssgVkEval e = s_fgv.ev;   /* (the first call's, but for the output and the index) */
@@ -1431,6 +1458,7 @@ static int fgv_make_more(void)
         gpu_submit_desc how;
         memset(&how, 0, sizeof how);
         how.flags = GPU_SUBMIT_SIGNAL;   /* (not the window's image: no acquire to wait for, no present to hold) */
+        how.wait = xw;
         s_fgv.sf[s_fgv.si] = gpu_submit(s_rc_dev, &c, 1, &how);
         s_fgv.mfence = s_fgv.sf[s_fgv.si];   /* (the second queue's shows of X and W wait for these) */
         if (got < n - 1) s_fgv.pvalid = 0;
@@ -1636,6 +1664,8 @@ static void fg_present_begin(int game_frame)
     }
     if (s_fgv.rf_frame) {   /* (the present the id was kept for: another came first, a held frame shown late) */
         uint64_t next = 0;
+        /* (the frame's id even when fewer presents came than counted on, made frames dropped: the ids skip) */
+        gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_PRESENT_ID, s_fgv.rf_id, 0, NULL);
         if (!gpu_swap_latency(s_rc_dev, s_rc_swap, GPU_LATENCY_NEXT_ID, 0, 0, &next) && next != s_fgv.rf_id) s_fgv.rf_miss++;
     }
     if (lg > 0 && s_fgv.frames >= 600 && s_fgv.lines < 200) {
