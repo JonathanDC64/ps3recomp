@@ -73,6 +73,7 @@ extern "C" {
 #define GPU_VK_MAX_SWAPS      8u
 #define GPU_VK_MAX_CMD_SLOTS  16u
 #define GPU_VK_MAX_IMAGES     8u      /* a swap chain's */
+#define GPU_VK_PRESENT_FENCES 16u     /* a swap chain's presents' fences (a ring: a present waits for the one 16 before) */
 #define GPU_VK_MAX_SETS       (1u + GPU_MAX_SLOTS)
 #define GPU_VK_MAX_DYN        GPU_MAX_SLOTS
 #define GPU_VK_MAX_PENDING    64   /* barriers held for one vkCmdPipelineBarrier2 */
@@ -405,14 +406,15 @@ typedef struct gpu_vk_swap {
     VkSemaphore      acquire_sem[GPU_VK_MAX_IMAGES + 1];
     VkSemaphore      image_sem[GPU_VK_MAX_IMAGES];    /* the acquire semaphore each image's acquire used */
     VkSemaphore      done_sem[GPU_VK_MAX_IMAGES];     /* rendering done, for the present */
-    VkFence          present_fence[GPU_VK_MAX_IMAGES];   /* swapchain_maintenance1: the present let go */
-    uint8_t          fence_pending[GPU_VK_MAX_IMAGES];
+    VkFence          present_fence[GPU_VK_PRESENT_FENCES];   /* swapchain_maintenance1: the present let go; a ring */
+    uint8_t          fence_pending[GPU_VK_PRESENT_FENCES];   /* (the ring's next: fence_next, below) */
     uint32_t         recreate;         /* out of date, or the present mode changes without maintenance1 */
     uint32_t         next_sem;
     int32_t          current;          /* the acquired image, -1 when none */
     uint32_t         waited, signalled;
     uint32_t         stats_misses;     /* swap_stats' waits for a present not yet shown (a test hook) */
     uint64_t         present_id, done_id;
+    uint64_t         present_id_kept;  /* GPU_LATENCY_PRESENT_ID: the next present's (0: the next in turn) */
     uint32_t         ll_mode, ll_us;   /* GPU_LATENCY_MODE as last set (set again on a swap chain made again) */
     int64_t          done_qpc;
     /* Step VC2: the window's surface lost (made again at the next acquire),
@@ -429,6 +431,7 @@ typedef struct gpu_vk_swap {
     uint64_t         chain_id0;
     uint32_t         gate_miss, gate_n;
     int64_t          gate_ticks;
+    uint32_t         fence_next;       /* present_fence's next */
     /* Step L1: a window with no RGBA8 images (X11's and Wayland's on Mesa
      * and NVIDIA): the swap chain is BGRA8, image[] are RGBA8 textures of
      * the backend's that the core draws into, and the present's own submit

@@ -253,7 +253,7 @@ static int excl_supported(gpu_vk_device* dd, const gpu_vk_swap* s)
  * done with their semaphores. */
 static void presents_wait(gpu_vk_device* dd, gpu_vk_swap* s)
 {
-    for (uint32_t i = 0; i < GPU_VK_MAX_IMAGES; i++)
+    for (uint32_t i = 0; i < GPU_VK_PRESENT_FENCES; i++)
         if (s->fence_pending[i]) {
             dd->vk.vkWaitForFences(dd->device, 1, &s->present_fence[i], VK_TRUE, 2000000000ull);
             s->fence_pending[i] = 0;
@@ -279,13 +279,15 @@ static void chain_drop(gpu_vk_device* dd, gpu_vk_swap* s)
     for (uint32_t i = 0; i < GPU_VK_MAX_IMAGES; i++) {
         if (s->image_sem[i]) dd->vk.vkDestroySemaphore(dd->device, s->image_sem[i], NULL);
         if (s->done_sem[i]) dd->vk.vkDestroySemaphore(dd->device, s->done_sem[i], NULL);
-        if (s->present_fence[i]) dd->vk.vkDestroyFence(dd->device, s->present_fence[i], NULL);
         s->image_sem[i] = s->done_sem[i] = VK_NULL_HANDLE;
-        s->present_fence[i] = VK_NULL_HANDLE;
-        s->fence_pending[i] = 0;
         if (s->blit_fence[i]) dd->vk.vkDestroyFence(dd->device, s->blit_fence[i], NULL);
         s->blit_fence[i] = VK_NULL_HANDLE;
         s->blit_cb[i] = VK_NULL_HANDLE;
+    }
+    for (uint32_t i = 0; i < GPU_VK_PRESENT_FENCES; i++) {
+        if (s->present_fence[i]) dd->vk.vkDestroyFence(dd->device, s->present_fence[i], NULL);
+        s->present_fence[i] = VK_NULL_HANDLE;
+        s->fence_pending[i] = 0;
     }
     if (s->blit_pool) dd->vk.vkDestroyCommandPool(dd->device, s->blit_pool, NULL);   /* (and its recorders) */
     s->blit_pool = VK_NULL_HANDLE;
@@ -556,11 +558,16 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
         } else
             s->image[i] = gpu_vk_tex_add(dd, imgs[i], VK_NULL_HANDLE, &td, GPU_VK_TEX_SWAP, 0);
         if (!GPU_VALID(s->image[i]) ||
-            dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &s->done_sem[i]) != VK_SUCCESS ||
-            (dd->has_swap_maint1 && dd->vk.vkCreateFence(dd->device, &fi, NULL, &s->present_fence[i]) != VK_SUCCESS))
+            dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &s->done_sem[i]) != VK_SUCCESS)
             return -1;
         s->image_sem[i] = VK_NULL_HANDLE;
     }
+    /* The presents' fences, a ring of their own: a fence per image made each present wait for that image's present
+     * before to let go, often not yet done (about 0.3 ms a present on NVIDIA, and frame generation presents several
+     * times a frame). The present's done_sem is the image's, free again once the image is acquired. */
+    for (uint32_t i = 0; dd->has_swap_maint1 && i < GPU_VK_PRESENT_FENCES; i++)
+        if (dd->vk.vkCreateFence(dd->device, &fi, NULL, &s->present_fence[i]) != VK_SUCCESS) return -1;
+    s->fence_next = 0;
     for (uint32_t i = 0; i <= n; i++)
         if (dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &s->acquire_sem[i]) != VK_SUCCESS) return -1;
     s->nimages = n;
@@ -878,8 +885,24 @@ int gpu_vk_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a
         return 0;
     }
     case GPU_LATENCY_NEXT_ID:
-        if (out) *out = s->present_id + 1;
+        if (out) *out = s->present_id_kept > s->present_id + 1 ? s->present_id_kept : s->present_id + 1;
         return 0;
+    case GPU_LATENCY_PRESENT_ID:
+        s->present_id_kept = a;
+        return 0;
+    case GPU_LATENCY_OUT_OF_BAND: {
+        if (!dd->queue2 || !dd->vk.vkQueueNotifyOutOfBandNV) return 1;
+        VkOutOfBandQueueTypeInfoNV ob;
+        memset(&ob, 0, sizeof ob);
+        ob.sType = VK_STRUCTURE_TYPE_OUT_OF_BAND_QUEUE_TYPE_INFO_NV;
+        gpu_vk_lock(&dd->qlock2);
+        ob.queueType = VK_OUT_OF_BAND_QUEUE_TYPE_RENDER_NV;
+        dd->vk.vkQueueNotifyOutOfBandNV(dd->queue2, &ob);
+        ob.queueType = VK_OUT_OF_BAND_QUEUE_TYPE_PRESENT_NV;
+        dd->vk.vkQueueNotifyOutOfBandNV(dd->queue2, &ob);
+        gpu_vk_unlock(&dd->qlock2);
+        return 0;
+    }
     case GPU_LATENCY_SUBMIT_ID:
         dd->ll_submit_id = a;
         return 0;
@@ -932,11 +955,12 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     VkPresentModeKHR mode = imm ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     s->want_immediate = (uint32_t)imm;
     if (interval >= 2) present_gate(dd, s, interval > 4 ? 4u : interval);   /* (step VC2: RSX_VSYNC=2-4) */
-    if (s->fence_pending[idx]) {
-        dd->vk.vkWaitForFences(dd->device, 1, &s->present_fence[idx], VK_TRUE, 2000000000ull);
-        s->fence_pending[idx] = 0;
+    const uint32_t fk = s->fence_next;   /* (the ring's: the present 16 before, long let go as a rule) */
+    if (s->fence_pending[fk]) {
+        dd->vk.vkWaitForFences(dd->device, 1, &s->present_fence[fk], VK_TRUE, 2000000000ull);
+        s->fence_pending[fk] = 0;
     }
-    if (s->present_fence[idx]) dd->vk.vkResetFences(dd->device, 1, &s->present_fence[idx]);
+    if (s->present_fence[fk]) dd->vk.vkResetFences(dd->device, 1, &s->present_fence[fk]);
     const int blit = s->shadow && !s->signalled && shadow_record(dd, s, idx);   /* (step L1) */
     /* GPU_PRESENT_QUEUE2: the present and its empty submit on the second queue (one on the first would wait for
      * everything submitted there) */
@@ -984,6 +1008,7 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     pi.pImageIndices = &idx;
     if (dd->has_present_id) {
         id = ++s->present_id;
+        if (s->present_id_kept > id) id = s->present_id = s->present_id_kept;   /* (GPU_LATENCY_PRESENT_ID) */
         memset(&pid, 0, sizeof pid);
         pid.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
         pid.swapchainCount = 1;
@@ -1002,11 +1027,12 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     } else if (mode != s->mode) {
         s->recreate = 1;   /* (the new mode from the next acquire) */
     }
-    if (s->present_fence[idx]) {
+    s->present_id_kept = 0;
+    if (s->present_fence[fk]) {
         memset(&pf, 0, sizeof pf);
         pf.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR;
         pf.swapchainCount = 1;
-        pf.pFences = &s->present_fence[idx];
+        pf.pFences = &s->present_fence[fk];
         *tail = &pf;
         tail = &pf.pNext;
     }
@@ -1016,7 +1042,10 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     s->current = -1;
     const int code = gpu_vk_present_code(r);
     if (code == GPU_PRESENTED) {
-        if (s->present_fence[idx]) s->fence_pending[idx] = 1;
+        if (s->present_fence[fk]) {
+            s->fence_pending[fk] = 1;
+            s->fence_next = (fk + 1) % GPU_VK_PRESENT_FENCES;
+        }
         if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) s->excl_held = 0;
         if (r != VK_SUCCESS) s->recreate = 1;
         return GPU_PRESENTED;

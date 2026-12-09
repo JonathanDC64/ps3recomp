@@ -659,8 +659,12 @@ enum {
     GPU_LATENCY_MARKER = 3,     /* a: GPU_LATENCY_SIM_START...; b: the frame's present id */
     GPU_LATENCY_NEXT_ID = 4,    /* *out: the present id the swap chain's next present gets */
     GPU_LATENCY_SUBMIT_ID = 5,  /* a: the present id the submits from now on work for (0: none) */
-    GPU_LATENCY_TIMES = 6       /* out[0], out[1]: the latest frame's latency (its start to the GPU's end) and GPU time,
+    GPU_LATENCY_TIMES = 6,      /* out[0], out[1]: the latest frame's latency (its start to the GPU's end) and GPU time,
                                  * in us; 1 when no frame has them yet */
+    GPU_LATENCY_PRESENT_ID = 7, /* a: the id the next present gets, when above the one before's (ids may skip): a frame's
+                                 * id kept for it while fewer presents than counted on came first; that present only */
+    GPU_LATENCY_OUT_OF_BAND = 8 /* the second queue's work and presents are none of the frames Reflex paces (frame
+                                 * generation's own); 1 without a second queue */
 };
 /* GPU_LATENCY_MARKER's markers (VkLatencyMarkerNV's values). */
 enum {
