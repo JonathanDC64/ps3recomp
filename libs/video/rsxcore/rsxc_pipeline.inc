@@ -335,6 +335,16 @@ static PxiItem gm_item(const gm_rec* r)
  * 4's), -3 the driver refused it. The shaders are the GPU layer's, made for
  * the row and freed after; gs is the uvclamp GS (never freed). A row built,
  * or there already, goes into the neutral manifest (step P3S). */
+/* RSX_PXI_TRACE=1 (diagnostic): rows built one at a time, each named before
+ * the driver sees it, so a driver crash names the row it died on. */
+static SRWLOCK s_pxi_trace_lock = SRWLOCK_INIT;
+static int pxi_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_PXI_TRACE"); on = (e && e[0] == '1') ? 1 : 0; }
+    return on;
+}
+
 static int pxi_build_one(const PxiItem* it, gpu_shader gs)
 {
     if (it->clamp && (it->clamp == 2) != (s_uvc_vs != 0)) return -2;
@@ -357,7 +367,27 @@ static int pxi_build_one(const PxiItem* it, gpu_shader gs)
         else {
             /* Only into the library (step C3c): today's releases the pipeline
              * once stored, and a draw loads it from there. */
+            const int trace = pxi_trace_on();
+            if (trace) {
+                AcquireSRWLockExclusive(&s_pxi_trace_lock);
+                printf("[D3D12] index row: building vs %016llx ps %016llx fetch %u clamp %u blend %08x nrt %u rtfmt %u cmask %x cull %u depth %08x\n",
+                       (unsigned long long)it->vs_key, (unsigned long long)it->ps_key, it->fetch, it->clamp, it->blend,
+                       it->nrt, it->rtfmt, it->cmask, it->cull, it->depth);
+#ifdef PS3RECOMP_RSX_HAL_SPV
+                {   /* the SPIR-V files (gpu/spv/<stage>_<this>.spv) */
+                    extern uint64_t gpu_spv_key(uint64_t k, const gpu_layout_desc* layout);
+                    printf("[D3D12] index row: files vs_%016llx ps_%016llx\n",
+                           (unsigned long long)gpu_spv_key(it->vs_key, NULL), (unsigned long long)gpu_spv_key(it->ps_key, NULL));
+                }
+#endif
+                fflush(stdout);
+            }
             const uint32_t how = rc_pipeline_store(&pd);
+            if (trace) {
+                printf("[D3D12] index row: done (%u)\n", how);
+                fflush(stdout);
+                ReleaseSRWLockExclusive(&s_pxi_trace_lock);
+            }
             if (how == GPU_PIPELINE_LOADED) r = 0;
             else if (how != GPU_PIPELINE_FAILED) {
                 if (how == GPU_PIPELINE_STORED) InterlockedIncrement(&s_pso_lib_new);   /* stored in the library */
