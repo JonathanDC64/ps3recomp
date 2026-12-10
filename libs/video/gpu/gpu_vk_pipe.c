@@ -804,7 +804,10 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     gpu_vk_lock(&dd->pso_lock);   /* (step VC2: PS3_PSO_LOG's figures, gpu_vk_pipe_release) */
     dd->pso_made++;
     if (made == GPU_PIPELINE_LOADED) dd->pso_hits++;
-    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) dd->pso_ns += fb.duration;
+    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) {
+        dd->pso_ns += fb.duration;
+        dd->pso_fb++;
+    }
     gpu_vk_unlock(&dd->pso_lock);
     if (flags & GPU_PIPELINE_STORE_ONLY) {
         int kept = 0;
@@ -955,8 +958,23 @@ int gpu_vk_pipeline_cache_save(gpu_device* d, const char* path)
          * whole cache (tens of MB) each time. */
         pcache_head old;
         FILE* of = fopen(path, "rb");
-        const int same = of && fread(&old, sizeof old, 1, of) == 1 && !memcmp(&old, &h, sizeof h);
-        if (of) fclose(of);
+        int got = 0, same;
+        if (of) {
+            got = fread(&old, sizeof old, 1, of) == 1;
+            fclose(of);
+        }
+        same = got && !memcmp(&old, &h, sizeof h);
+        /* Without feedback, the same length is the same pipelines: a pipeline cache only gains
+         * entries, and the Retroid Pocket 4 Pro's Mali hands back the ones it has in another
+         * order at each start (64 MB written every time). */
+        if (!same && got && old.size == h.size) {
+            uint32_t fb;
+            gpu_vk_lock(&dd->pso_lock);
+            fb = dd->pso_fb;
+            gpu_vk_unlock(&dd->pso_lock);
+            old.fnv = h.fnv;
+            same = !fb && !memcmp(&old, &h, sizeof h);
+        }
         if (same) {
             free(data);
             return 1;

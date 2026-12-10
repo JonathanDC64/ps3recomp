@@ -703,9 +703,11 @@ typedef struct gpu_vk_device {
     /* Step VC2: lost by hand (gpu_vk_lose_by_hand), not by the driver. The
      * pipelines made, those the pipeline cache had, and the driver's time
      * for them (creation feedback, ns), under pso_lock: PS3_PSO_LOG=1 prints
-     * them when the device goes. */
+     * them when the device goes. pso_fb: those the driver gave feedback
+     * for (0 on a driver without it: the cache file's save then goes by
+     * its length). */
     volatile uint32_t          lost_by_hand;
-    uint32_t                   pso_made, pso_hits;
+    uint32_t                   pso_made, pso_hits, pso_fb;
     uint64_t                   pso_ns;
 } gpu_vk_device;
 
