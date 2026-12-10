@@ -789,6 +789,19 @@ const rsx_shader_precompile_sink* rsx_shader_precompile_sink_of(int target)
 
 const rsx_shader_precompile_sink* rsx_shader_precompile_current(void) { return s_sink; }
 
+#if defined(PS3RECOMP_RSX_HAL_SPV) && defined(PS3RECOMP_RSX_HAL_VULKAN) && \
+    (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+int rsxc_vk_spv_probe(void);   /* (rsxcore/rsxc_vk.c) */
+#endif
+int rsx_shader_precompile_spv_probe(void)
+{
+#if defined(PS3RECOMP_RSX_HAL_SPV) && defined(PS3RECOMP_RSX_HAL_VULKAN) && \
+    (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+    if (s_sink == &s_sink_spv) return rsxc_vk_spv_probe();
+#endif
+    return 0;
+}
+
 int rsx_shader_precompile_use(const rsx_shader_precompile_sink* sink)
 {
     if (s_nhandles || !sink) return 0;

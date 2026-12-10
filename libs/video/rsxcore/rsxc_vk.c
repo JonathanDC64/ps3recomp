@@ -70,8 +70,8 @@
  * D3D12. RSX_SPV_DENORM=0 or 1 forces it off or on (where the device keeps
  * denormals). RSX_SPV_FLOAT_PRESERVE=0 leaves SignedZeroInfNanPreserve out
  * (an A/B knob): MoltenVK compiles a module that has it without Metal's fast
- * maths. */
-static void rc_vk_spv_options(gpu_device* d)
+ * maths. say 0: no lines (the start's probe, rsxc_vk_spv_probe). */
+static unsigned rc_vk_spv_opts(gpu_device* d, int say)
 {
     VkPhysicalDeviceVulkan12Properties p12;
     VkPhysicalDeviceVulkan13Properties p13;
@@ -84,7 +84,39 @@ static void rc_vk_spv_options(gpu_device* d)
     p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     p2.pNext = &p12;
     p12.pNext = &p13;
-    vkGetPhysicalDeviceProperties2(GPU_VK_DEV(d)->phys, &p2);
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties(GPU_VK_DEV(d)->phys, &pp);
+    if (pp.apiVersion >= VK_API_VERSION_1_3) {
+        vkGetPhysicalDeviceProperties2(GPU_VK_DEV(d)->phys, &p2);
+    } else {
+        /* A Vulkan 1.1 or 1.2 device (gpu_vk_legacy.c): no Vulkan13Properties
+         * (minSubgroupSize stays 0), and the float modes and driver id come
+         * from their own structs, chained only where the device lists them. */
+        VkPhysicalDeviceFloatControlsProperties fc;
+        VkPhysicalDeviceDriverProperties drv;
+        memset(&fc, 0, sizeof fc);
+        memset(&drv, 0, sizeof drv);
+        fc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+        drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        int has_fc = pp.apiVersion >= VK_API_VERSION_1_2, has_drv = has_fc;
+        uint32_t ne = 0;
+        vkEnumerateDeviceExtensionProperties(GPU_VK_DEV(d)->phys, NULL, &ne, NULL);
+        VkExtensionProperties* ep = ne ? (VkExtensionProperties*)malloc(ne * sizeof *ep) : NULL;
+        if (ep && vkEnumerateDeviceExtensionProperties(GPU_VK_DEV(d)->phys, NULL, &ne, ep) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < ne; ++i) {
+                if (!strcmp(ep[i].extensionName, VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME)) has_fc = 1;
+                if (!strcmp(ep[i].extensionName, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) has_drv = 1;
+            }
+        }
+        free(ep);
+        p2.pNext = NULL;
+        if (has_fc) { fc.pNext = p2.pNext; p2.pNext = &fc; }
+        if (has_drv) { drv.pNext = p2.pNext; p2.pNext = &drv; }
+        vkGetPhysicalDeviceProperties2(GPU_VK_DEV(d)->phys, &p2);
+        p12.shaderSignedZeroInfNanPreserveFloat32 = fc.shaderSignedZeroInfNanPreserveFloat32;
+        p12.shaderDenormPreserveFloat32 = fc.shaderDenormPreserveFloat32;
+        p12.driverID = drv.driverID;
+    }
     unsigned opts = GPU_SC_SPV_DEFAULT & ~(GPU_SC_SPV_FLOAT_PRESERVE | GPU_SC_SPV_DENORM_PRESERVE);
     if (p12.shaderSignedZeroInfNanPreserveFloat32 && ps3_env_int("RSX_SPV_FLOAT_PRESERVE", 1))
         opts |= GPU_SC_SPV_FLOAT_PRESERVE;
@@ -92,7 +124,7 @@ static void rc_vk_spv_options(gpu_device* d)
     const int denorm = ps3_env_int("RSX_SPV_DENORM", -1);
     if (p12.shaderDenormPreserveFloat32 && (denorm > 0 || (denorm < 0 && !aco_gcn)))
         opts |= GPU_SC_SPV_DENORM_PRESERVE;
-    else if (p12.shaderDenormPreserveFloat32 && denorm < 0)
+    else if (p12.shaderDenormPreserveFloat32 && denorm < 0 && say)
         printf("[VK] shaders without DenormPreserve: Mesa's ACO compiler before 26.2.7 miscompiles it on GCN "
                "GPUs like this one (RSX_SPV_DENORM=1 keeps it)\n");
     /* MoltenVK: no NoContraction. Its SPIRV-Cross (MoltenVK 1.4.2 pins
@@ -106,21 +138,33 @@ static void rc_vk_spv_options(gpu_device* d)
      * test depth for equality matching. RSX_SPV_NOCONTRACT=1 keeps it. */
     if (p12.driverID == VK_DRIVER_ID_MOLTENVK) {
         opts &= ~GPU_SC_SPV_NO_CONTRACT;
-        if (ps3_env_int("RSX_SPV_NOCONTRACT", -1) > 0)   /* the knob wins (gpu_sc_spv_options) */
+        if (!say) {
+        } else if (ps3_env_int("RSX_SPV_NOCONTRACT", -1) > 0) {   /* the knob wins (gpu_sc_spv_options) */
             printf("[VK] MoltenVK: shaders keep NoContraction (RSX_SPV_NOCONTRACT=1)\n");
-        else
+        } else {
             printf("[VK] MoltenVK: shaders without NoContraction (RSX_SPV_NOCONTRACT=1 keeps it)\n");
+        }
     }
     if (!(d->caps.bits & GPU_CAP_ROBUST2)) opts |= GPU_SC_SPV_FETCH_CLAMP;
-    gpu_sc_spv_set_options(opts);
+    return opts;
 }
 
 /* Step V6: the start's steps (rsxc_init.inc). */
 static int start_step(const char* step, int ok);
 
+/* rc_be_create and the start's probe (rsxc_vk_spv_probe) make their devices one at a time: the Vulkan 1.1
+ * layer (gpu_vk_legacy.c) serves one device at once. known: the spv options are set for this device. */
+static volatile LONG s_rc_vk_probe_busy;
+static int s_rc_vk_opts_known;
+static void rc_vk_probe_lock(void)
+{
+    while (InterlockedCompareExchange(&s_rc_vk_probe_busy, 1, 0) != 0) Sleep(1);
+}
+static void rc_vk_probe_unlock(void) { InterlockedExchange(&s_rc_vk_probe_busy, 0); }
+
 /* The device, once the spv target is there to give it shaders. Step V6: the
  * start's steps it tells apart: shaders (no spv target), loader (no Vulkan
- * 1.3 library), and instance, adapter and features only when
+ * 1.1 library), and instance, adapter and features only when
  * RSX_FAIL_START_AT names them (the backend's own line says which failed,
  * and init_d3d12 calls any other failure to make the device "device"). */
 static gpu_device* rc_be_create(const gpu_device_desc* dd)
@@ -130,9 +174,9 @@ static gpu_device* rc_be_create(const gpu_device_desc* dd)
         printf("[VK] this build has no SPIR-V compiler (PS3RECOMP_RSX_HAL_SPV): no Vulkan renderer\n");
         return NULL;
     }
-    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
+    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_1) {
         start_step("loader", 0);
-        printf("[VK] no Vulkan 1.3 library: no Vulkan renderer\n");
+        printf("[VK] no Vulkan 1.1 library: no Vulkan renderer\n");
         return NULL;
     }
     if (!start_step("loader", 1) || !start_step("instance", 1) || !start_step("adapter", 1) ||
@@ -147,9 +191,54 @@ static gpu_device* rc_be_create(const gpu_device_desc* dd)
      * RSX_REFLEX_VK_EXT=0 leaves it out (a diagnostic). */
     if (ps3_env_int("RSX_REFLEX_VK_EXT", 1)) dn.flags |= GPU_DEVICE_LOW_LATENCY;
 #endif
+    rc_vk_probe_lock();
     gpu_device* const d = gpu_vk_create(&dn);
-    if (d) rc_vk_spv_options(d);
+    if (d) {
+        gpu_sc_spv_set_options(rc_vk_spv_opts(d, 1));
+        s_rc_vk_opts_known = 1;
+    }
+    rc_vk_probe_unlock();
     return d;
+}
+
+/* The start's shader pass (des_prework) compiles before the renderer has a
+ * device, in this process or in setup's, and the spv files' names carry the
+ * options they were compiled with (gpu_spv_tag: the fetch clamp). So that
+ * the pass makes the files the renderer will look for, it asks first: a
+ * device made as rc_be_create makes it, its options taken, and the device
+ * destroyed. Without it a device with no robustBufferAccess2 (a phone's
+ * Mali) found none of the pass's files and compiled every pipeline as it
+ * was first drawn. Once per process; nothing when the renderer has already
+ * set them. 1 when the options are this device's. RSX_SPV_PROBE=0 leaves
+ * the pass with the defaults (as before). */
+int rsxc_vk_spv_probe(void)
+{
+    static int done = 0;
+    int ok = 0;
+    if (!ps3_env_int("RSX_SPV_PROBE", 1) || !gpu_sc_available(GPU_SC_SPV)) return 0;
+    rc_vk_probe_lock();
+    if (s_rc_vk_opts_known) {
+        ok = 1;
+    } else if (!done) {
+        done = 1;
+        if (volkInitialize() == VK_SUCCESS && volkGetInstanceVersion() >= VK_API_VERSION_1_1) {
+            gpu_device_desc dn;
+            memset(&dn, 0, sizeof dn);
+            if (getenv("CELLMARK_IGPU")) dn.flags |= GPU_DEVICE_LOW_POWER;   /* (as init_d3d12's) */
+            gpu_device* const d = gpu_vk_create(&dn);
+            if (d) {
+                const unsigned opts = rc_vk_spv_opts(d, 0);
+                gpu_destroy(d);
+                gpu_sc_spv_set_options(opts);
+                s_rc_vk_opts_known = 1;
+                ok = 1;
+                printf("[VK] shader options for the start's pass: %u (fetch clamp %s)\n", opts,
+                       (opts & GPU_SC_SPV_FETCH_CLAMP) ? "on" : "off");
+            }
+        }
+    }
+    rc_vk_probe_unlock();
+    return ok;
 }
 
 /* A window to present into. */
