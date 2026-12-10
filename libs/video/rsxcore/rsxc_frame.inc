@@ -457,6 +457,23 @@ static void rf_vp_pass(RfJob* const j)
                 if (wz >= 0 && !(dr->depth & 2u) && !(dr->clr_flags & 3u))
                     for (int _u = 0; _u < RSX_FP_UNITS; _u++)
                         if (dr->tex_z[_u] == wz) { wro = 1; break; }
+                /* RSX_ZRO_KEEP (live; 1 on Android, else 0): a draw on the depth surface bound
+                 * read-only that neither writes depth nor clears stays in that pass, read-only
+                 * (it tests depth as before; the core writes no stencil). Demon's Souls'
+                 * effects went back and forth between the two, 30-odd passes a frame on the
+                 * scene target; a tiled GPU stores and loads both targets at each one. On the
+                 * Retroid Pocket 4 Pro (Mali-G77) the game's frames went from 22.7 a second to
+                 * 26.6 where it starts in Boletaria. */
+                {   static int keep = -1;
+#if defined(__ANDROID__)
+                    PS3_KNOB(keep, ps3_env_int("RSX_ZRO_KEEP", 1));
+#else
+                    PS3_KNOB(keep, ps3_env_int("RSX_ZRO_KEEP", 0));
+#endif
+                    if (keep && !wro && cur_zro && wz >= 0 && wz == cur_z && !(dr->depth & 2u) &&
+                        !(dr->clr_flags & 3u))
+                        wro = 1;
+                }
                 /* RSX_UI_RES: a draw into T' (the HUD) whose depth surface is
                  * the scene's, at the render scale, binds the shared buffer,
                  * which covers the display buffers' size (depth_buffer_fit). */
