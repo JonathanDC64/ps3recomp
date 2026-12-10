@@ -1169,6 +1169,14 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
             mask |= GPU_CAP_HOST_IMPORT;
             printf("[VK] Intel's Windows driver: no host memory import (the write-back stores on the CPU)\n");
         }
+        /* ARM's Mali driver on the 1.1 path (r32, Vulkan 1.1) crashes in its
+         * shader compiler on the sprite-edge clamp's geometry shader pipelines;
+         * the clamp's vertex-shader form is used instead (as on a Mac).
+         * RSX_VK_GS=1 keeps geometry shaders on this driver (a test). */
+        if (dd->vk11 && dd->props.vendorID == 0x13B5u && !(mask & GPU_CAP_GS) && !env_u32("RSX_VK_GS", 0)) {
+            mask |= GPU_CAP_GS;
+            printf("[VK] ARM's driver: no geometry shaders (the sprite-edge clamp in the vertex shader)\n");
+        }
         /* As the D3D12 backend's adapter line: testers' logs name the GPU,
          * even when the device is not made. */
         {
