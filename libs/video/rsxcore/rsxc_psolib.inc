@@ -772,14 +772,23 @@ static void pso_count_print(const char* when)
  * then the pipeline index's. Each builds only what the library does not
  * have by then. The warm-up starts with the index's, after the neutral
  * manifest's. */
+static int s_pso_hold_wide;   /* the start's hold (pso_hold): the game waits, so the builds take more threads */
+/* Threads for each of the start's builds: a quarter of the processors (1 to 4), as the game runs beside them; while
+ * the hold waits for them, all but two (1 to 6). */
+static int pso_build_threads(void)
+{
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    const int n = (int)si.dwNumberOfProcessors;
+    const int nt = s_pso_hold_wide ? n - 2 : n / 4, most = s_pso_hold_wide ? 6 : 4;
+    return nt < 1 ? 1 : nt > most ? most : nt;
+}
+static void pso_hold(void);
 static void pso_builds_step(void)
 {
     if (!s_pso_pre_started && GPU_VALID(s_d3d.vp_layout)) {
         s_pso_pre_started = 1;
         if (s_pso_man_read > s_pso_lib_have && ps3_env_int("PS3_PSO_PREBUILD", 1)) {
-            SYSTEM_INFO si; GetSystemInfo(&si);
-            int nt = (int)si.dwNumberOfProcessors / 4;
-            if (nt < 1) nt = 1; if (nt > 4) nt = 4;
+            const int nt = pso_build_threads();
             s_pso_pre_t0 = perf_now();
             s_pso_pre_live = nt;
             for (int t = 0; t < nt; t++) {
@@ -799,6 +808,7 @@ static void pso_lib_tick(void)
       static LONG seen = -1;
       const LONG t = s_rc_pipe_loaded + s_rc_pipe_made + s_rc_pipe_store_only;
       if (lg && t != seen) { seen = t; pso_count_print("so far"); } }
+    pso_hold();
     if (!s_pso_lib_on) return;
     pso_builds_step();
     pso_index_tick();

@@ -486,6 +486,11 @@ void plat_android_start(void);
  * when frames run late. The first call makes the session for the calling thread, with a target of 1/PS3_HINT_FPS s
  * (30 when not set). PS3_PERF_HINT=0 turns it off. */
 void plat_android_frame_hint(uint64_t frame_ns, uint64_t gpu_ns);
+/* The start's hold (the renderer's pso_hold): its first present waits while the start builds the graphics pipelines,
+ * and the app's progress screen reads how far it is. state: 0 not reached yet, 1 building (done of total), 2 over (or
+ * no hold). Set from the render thread, read from any. */
+void plat_android_hold_set(int state, unsigned done, unsigned total);
+int plat_android_hold_get(unsigned* done, unsigned* total);
 #endif
 
 #ifdef __cplusplus

@@ -291,6 +291,26 @@ void plat_android_frame_hint(uint64_t frame_ns, uint64_t gpu_ns)
     APerformanceHint_reportActualWorkDuration(s_hint, total);
 }
 
+/* ---- The start's hold (plat.h) ------------------------------------------- */
+
+static int s_hold_state;
+static unsigned s_hold_done, s_hold_total;
+
+void plat_android_hold_set(int state, unsigned done, unsigned total)
+{
+    __atomic_store_n(&s_hold_done, done, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_hold_total, total, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_hold_state, state, __ATOMIC_RELEASE);
+}
+
+int plat_android_hold_get(unsigned* done, unsigned* total)
+{
+    const int state = __atomic_load_n(&s_hold_state, __ATOMIC_ACQUIRE);
+    if (done) *done = __atomic_load_n(&s_hold_done, __ATOMIC_RELAXED);
+    if (total) *total = __atomic_load_n(&s_hold_total, __ATOMIC_RELAXED);
+    return state;
+}
+
 /* ---- The program's thread ----------------------------------------------- */
 
 typedef struct { int (*body)(int, char**); int argc; char** argv; int result; } body_args;

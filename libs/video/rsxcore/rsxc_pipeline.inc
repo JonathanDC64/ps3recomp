@@ -435,9 +435,7 @@ static gpu_shader pxi_gs_for(int any_gs_row)
 /* Threads for a start's build (as the manifest's). */
 static int pxi_threads(void)
 {
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    const int nt = (int)si.dwNumberOfProcessors / 4;
-    return nt < 1 ? 1 : nt > 4 ? 4 : nt;
+    return pso_build_threads();
 }
 
 /* pso_lib_tick: the build, once the pass has handed over the list; on as many
@@ -520,6 +518,58 @@ static void pso_builds_finish(void)
             break;
         Sleep(1);
     }
+}
+
+#if defined(__ANDROID__)
+#include "../../../runtime/platform/plat.h"   /* plat_android_hold_set */
+#endif
+/* PS3_PSO_HOLD (1 by default on Android, 0 elsewhere): the first present waits until the start's builds
+ * (pso_builds_step) are done, on all but two of the processors (pso_build_threads), while the app shows how far they
+ * are (plat_android_hold_set). On a phone a draw that makes its pipeline costs the GPU thread about 1.5 ms. Without
+ * the hold, the start's builds on a quarter of the processors ran on into the first area: 97 s on 2 threads at a first
+ * start, with 32 draws waiting 44-369 ms on pipelines. The game has drawn nothing worth seeing at its first present.
+ * The quit (s_pso_pre_abort) ends the hold. */
+static void pso_hold(void)
+{
+    static int held;
+    if (held) return;
+    held = 1;
+#if defined(__ANDROID__)
+    const int knob = ps3_env_int("PS3_PSO_HOLD", 1);
+#else
+    const int knob = ps3_env_int("PS3_PSO_HOLD", 0);
+#endif
+    if (knob && s_pso_lib_on && GPU_VALID(s_d3d.vp_layout)) {
+        const double t0 = perf_now();
+        s_pso_hold_wide = 1;
+        const int threads = pso_build_threads();
+        const u32 n0 = s_pso_man_read > s_pso_lib_have ? s_pso_man_read - s_pso_lib_have : 0;
+        const u32 n1 = s_gm_read - s_gm_have;
+        u32 done = 0, total = 0;
+        for (;;) {
+            pso_builds_step();
+            const u32 n2 = s_pxb_ready ? s_pxb_n : 0;
+            const u32 d0 = (u32)s_pso_pre_next < n0 ? (u32)s_pso_pre_next : n0;
+            const u32 d1 = (u32)(s_gmb_built + s_gmb_had + s_gmb_failed);
+            const u32 d2 = (u32)(s_pxb_built + s_pxb_had + s_pxb_failed);
+            total = n0 + n1 + n2;
+            done = d0 + (d1 < n1 ? d1 : n1) + (d2 < n2 ? d2 : n2);
+#if defined(__ANDROID__)
+            plat_android_hold_set(1, done, total);
+#endif
+            if (s_pso_pre_abort ||
+                (!s_pso_pre_live && s_gmb_started && !s_gmb_live && (!s_pxb_ready || (s_pxb_started && !s_pxb_live)) &&
+                 !s_pso_warm_live))
+                break;
+            Sleep(20);
+        }
+        s_pso_hold_wide = 0;
+        printf("[D3D12] the start's builds held the first present %.0f ms (%u of %u, %d threads)\n",
+               1000.0 * (perf_now() - t0), done, total, threads);
+    }
+#if defined(__ANDROID__)
+    plat_android_hold_set(2, 0, 0);
+#endif
 }
 
 /* Compiled guest-FP pipeline for a draw (VS by cache slot + the FP at fp_addr). */
