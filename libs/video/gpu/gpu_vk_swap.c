@@ -395,13 +395,19 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
         if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
     }
 #if defined(__ANDROID__)
-    /* The swap chain is made unrotated (preTransform below), so its size is the window's in the panel's own
-     * orientation: a driver that reports the window turned 90 or 270 degrees gives the size turned too (docs/200). */
-    if (ext.width != 0xFFFFFFFFu && (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
-                                                              VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR))) {
-        const uint32_t w = ext.width;
-        ext.width = ext.height;
-        ext.height = w;
+    /* The swap chain is made unrotated (preTransform below), so its images are the window's way round. Drivers differ
+     * in which way round they report the size of a turned window (a phone whose panel is upright, held sideways), so
+     * the window says: landscape images for a landscape window (docs/200). */
+    {
+        int ww = 0, wh = 0;
+        if (s->window) SDL_GetWindowSizeInPixels((SDL_Window*)s->window, &ww, &wh);
+        const VkExtent2D seen = ext;
+        if (ww > 0 && wh > 0 && ((ww > wh) != (ext.width > ext.height)) && ext.width != ext.height) {
+            ext.width = seen.height;
+            ext.height = seen.width;
+        }
+        printf("[VK] swap chain %ux%u: the surface says %ux%u turned 0x%x, the window is %dx%d\n", ext.width,
+               ext.height, seen.width, seen.height, (unsigned)caps.currentTransform, ww, wh);
     }
 #endif
     if (!ext.width || !ext.height) {   /* (minimized) */
