@@ -490,6 +490,12 @@ struct gpu_cmd {
      * and whether cmd_end wrote the last. */
     VkQueryPool                  gt_pool;
     uint32_t                     gt_n, gt_pass, gt_done;
+    /* RSX_PASS_LOG=N (diagnostic, off by default): this recording's passes
+     * are printed (it is one of recordings N to N+2), the pass_begins so far
+     * and the draws and vertices (instances counted) since the last. */
+    uint32_t                     pl_on, pl_pass, pl_draws;
+    uint64_t                     pl_verts;
+    uint32_t                     pl_n[8];   /* pipelines, viewports, scissors, queries, vertex buffers, depth writes, topologies, tables */
     VkCommandBuffer              cb;
     const struct VolkDeviceTable* vk;
     struct gpu_vk_device*        dd;

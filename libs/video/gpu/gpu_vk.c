@@ -1519,6 +1519,19 @@ static gpu_cmd* vkb_cmd_begin(gpu_device* d, uint32_t slot)
         dd->vk.vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c->gt_pool, 0);
         c->gt_n = 1;
     }
+    {   /* RSX_PASS_LOG=N: recordings N to N+2 print each pass's targets and draws (gpu_vk_pass_open). */
+        static int at = -1;
+        static uint32_t rec;
+        if (at < 0) {
+            const char* e = getenv("RSX_PASS_LOG");
+            at = e && *e ? atoi(e) : 0;
+        }
+        c->pl_on = at > 0 && ++rec >= (uint32_t)at && rec < (uint32_t)at + 3;
+        c->pl_pass = c->pl_draws = 0;
+        c->pl_verts = 0;
+        memset(c->pl_n, 0, sizeof c->pl_n);
+        if (c->pl_on) fprintf(stderr, "[pass-log] recording %u\n", rec);
+    }
     rec_fresh(dd, c, 1);
     return c;
 }
@@ -1729,6 +1742,14 @@ void gpu_vk_pass_open(gpu_cmd* c)
         if (v->height < h) h = v->height;
     }
     pass_order(c, used, nused);
+    if (c->pl_on) {   /* RSX_PASS_LOG: the targets, their formats (gpu_format) and which are cleared */
+        uint32_t f[5] = {0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < 4 && i < c->pass.nrt; i++)
+            if (GPU_VALID(c->pass.rt[i])) f[i] = (uint32_t)c->tex[c->view[GPU_HANDLE_INDEX(c->pass.rt[i].id)].tex].format;
+        if (GPU_VALID(c->pass.ds)) f[4] = (uint32_t)c->tex[c->view[GPU_HANDLE_INDEX(c->pass.ds.id)].tex].format;
+        fprintf(stderr, "[pass-log] pass %u open %ux%u rt %u/%u/%u/%u ds %u clear 0x%x ro %u draws so far %u\n",
+                c->pl_pass, w, h, f[0], f[1], f[2], f[3], f[4], c->pend_clr, c->ro_depth, c->pl_draws);
+    }
     memset(&ri, 0, sizeof ri);
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     ri.renderArea.extent.width = w;
