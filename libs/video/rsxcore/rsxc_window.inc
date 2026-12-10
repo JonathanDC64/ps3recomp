@@ -756,8 +756,10 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
     }
 #endif
 #if defined(__ANDROID__)
-    /* The whole screen, with the status and navigation bars hidden (SDL's immersive mode) (docs/200). */
+    /* The whole screen, with the status and navigation bars hidden (SDL's immersive mode) (docs/200). Landscape
+     * only, either way up: SDL lets a resizable window take any orientation, the manifest's notwithstanding. */
     const SDL_WindowFlags whole = SDL_WINDOW_FULLSCREEN;
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #else
     const SDL_WindowFlags whole = 0;
 #endif
