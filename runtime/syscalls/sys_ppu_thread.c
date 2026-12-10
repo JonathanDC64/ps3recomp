@@ -101,7 +101,7 @@ static int ppu_host_raise_level(int32_t prio, const char* name)
  * the first one is logged. 1 if the thread went up. */
 static int ppu_host_raise_self(int level)
 {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)   /* (Android: the shim's setpriority, below) */
     if (!SDL_SetLinuxThreadPriority((Sint64)syscall(SYS_gettid), level > 1 ? -10 : -5)) {
         static int told;
         if (!told) {

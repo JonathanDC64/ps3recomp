@@ -755,12 +755,22 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
         if (own) SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, own);
     }
 #endif
+#if defined(__ANDROID__)
+    /* The whole screen, with the status and navigation bars hidden (SDL's immersive mode) (docs/200). */
+    const SDL_WindowFlags whole = SDL_WINDOW_FULLSCREEN;
+#else
+    const SDL_WindowFlags whole = 0;
+#endif
     SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", cw, ch,
-                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized);
+                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized |
+                                         whole);
     if (w) {
         SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         SDL_SetWindowMinimumSize(w, 640, 360);   /* below that an overlay's text overlaps */
+#if !defined(__ANDROID__)
+        /* (Not on Android: there it opens the on-screen keyboard over the game.) */
         SDL_StartTextInput(w);   /* (SDL3: text input is off until asked for, per window) */
+#endif
     }
     rsx_window_icon_sdl(w);   /* the game's own icon (rsx_window_icon.h) */
     return w;

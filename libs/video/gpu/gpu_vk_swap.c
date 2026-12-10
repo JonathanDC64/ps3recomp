@@ -44,6 +44,8 @@ const char* const* gpu_vk_surface_extensions(void)
     static const char* const k[] = {"VK_KHR_win32_surface", NULL};
 #elif defined(__APPLE__)
     static const char* const k[] = {"VK_EXT_metal_surface", NULL};   /* (SDL's, on a Mac) */
+#elif defined(__ANDROID__)
+    static const char* const k[] = {"VK_KHR_android_surface", NULL};   /* (SDL's, on a phone) */
 #else
     static const char* const k[] = {"VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface", NULL};
 #endif
@@ -392,6 +394,16 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
         if (ext.width > caps.maxImageExtent.width) ext.width = caps.maxImageExtent.width;
         if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
     }
+#if defined(__ANDROID__)
+    /* The swap chain is made unrotated (preTransform below), so its size is the window's in the panel's own
+     * orientation: a driver that reports the window turned 90 or 270 degrees gives the size turned too (docs/200). */
+    if (ext.width != 0xFFFFFFFFu && (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                                              VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR))) {
+        const uint32_t w = ext.width;
+        ext.width = ext.height;
+        ext.height = w;
+    }
+#endif
     if (!ext.width || !ext.height) {   /* (minimized) */
         /* The old one goes too (its images went with chain_drop), so no
          * acquire is made on it. */
@@ -450,7 +462,13 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     ci.imageUsage = caps.supportedUsageFlags & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#if defined(__ANDROID__)
+    /* Identity, so the compositor turns the picture: with the device's own transform it comes out turned 90 degrees
+     * (docs/200). */
+    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#else
     ci.preTransform = caps.currentTransform;
+#endif
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                             ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                             : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha &
@@ -730,6 +748,20 @@ int gpu_vk_swap_resize(gpu_device* d, gpu_swapchain sc, uint32_t width, uint32_t
     return chain_again(dd, s) < 0 ? -1 : 0;   /* (minimized: the images come at an acquire once it is shown) */
 }
 
+/* A VK_SUBOPTIMAL_KHR that only says the swap chain is not turned the panel's way. Android's says so at every acquire
+ * and present while the phone is held sideways, as the chain is made unrotated on purpose (chain_make's preTransform);
+ * making it again would not change that. A new window size still comes as VK_ERROR_OUT_OF_DATE_KHR (docs/200). */
+static int suboptimal_is_transform(const gpu_vk_device* dd, const gpu_vk_swap* s)
+{
+    (void)dd;
+    (void)s;
+#if defined(__ANDROID__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
@@ -749,7 +781,7 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
         uint32_t idx = 0;
         const VkResult r = dd->vk.vkAcquireNextImageKHR(dd->device, s->sc, 2000000000ull, sem, VK_NULL_HANDLE, &idx);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-            if (r == VK_SUBOPTIMAL_KHR) s->recreate = 1;
+            if (r == VK_SUBOPTIMAL_KHR && !suboptimal_is_transform(dd, s)) s->recreate = 1;
             /* The image's last acquire semaphore is free again (its waits
              * are done: the image came back). */
             s->acquire_sem[--s->next_sem] = VK_NULL_HANDLE;
@@ -1047,7 +1079,7 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
             s->fence_next = (fk + 1) % GPU_VK_PRESENT_FENCES;
         }
         if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) s->excl_held = 0;
-        if (r != VK_SUCCESS) s->recreate = 1;
+        if (r != VK_SUCCESS && !(r == VK_SUBOPTIMAL_KHR && suboptimal_is_transform(dd, s))) s->recreate = 1;
         return GPU_PRESENTED;
     }
     gpu_vk_lost_note(dd, r);

@@ -25,6 +25,22 @@
 #else
 #include <ucontext.h>
 
+#if defined(__ANDROID__)
+/* bionic has no getcontext, makecontext or swapcontext (docs/200). A call says so in the log and ends the
+ * process, so it can never be taken for a working switch. (The game imports no cellFiber function.) */
+static int cell_fiber_android_fail(const char* what)
+{
+    fprintf(stderr, "[cellFiber] %s is not available on Android\n", what);
+    fflush(stderr);
+    abort();
+    return -1;
+}
+#define getcontext(c)       cell_fiber_android_fail("getcontext")
+#define setcontext(c)       cell_fiber_android_fail("setcontext")
+#define swapcontext(a, b)   cell_fiber_android_fail("swapcontext")
+#define makecontext(...)    ((void)cell_fiber_android_fail("makecontext"))
+#endif
+
 #if defined(__APPLE__)
 /* getcontext() points uc_mcontext at ucontext_t's own __mcontext_data member
  * and writes uc_mcsize (816) bytes there. That member is declared only when

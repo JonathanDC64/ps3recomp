@@ -455,8 +455,30 @@ static inline long plat_main_thread_id(void) { return 0; }
 int plat_main(int (*body)(int, char**), int argc, char** argv);
 int plat_on_first_thread(void (*fn)(void*), void* arg);
 #else
+#if defined(__ANDROID__)
+/* SDL_main runs on a Java thread with a small stack: plat_main (plat_android.c) runs the body on a thread with a big
+ * one and waits for it; nothing serves the first thread. */
+int plat_main(int (*body)(int, char**), int argc, char** argv);
+#else
 static inline int plat_main(int (*body)(int, char**), int argc, char** argv) { return body(argc, argv); }
+#endif
 static inline int plat_on_first_thread(void (*fn)(void*), void* arg) { (void)fn; (void)arg; return 0; }
+#endif
+
+/* ---- Android (plat_android.c, docs/200) ---------------------------------- */
+
+/* An app has no exe folder, and no stdout. The Java side names its folders in the environment before SDL_main
+ * (SDL's nativeSetenv): DES_ANDROID_FILES, the app's private folder (the game's module, the shader and pipeline
+ * caches), and DES_ANDROID_HOME, the folder the player sees (logs, saves, the knob file). Each returns NULL when the
+ * variable is not set. plat_android_start is what SDL_main does first: the two folders from SDL when the variables
+ * are not set (an arm64 build under ARM translation does not see the Java side's environment), the log (fds 1 and 2
+ * to logcat and <home>/logs/des.log), the knobs in <home>/knobs.txt, then defaults for PS3_SAVEDATA_ROOT,
+ * PS3_HDD0_ROOT, PS3_HDD1_ROOT, PS3_SHADER_CACHE, PS3_GAME_MODULE and PS3_EDAT_PLAIN, each only when it is not set. */
+#if defined(__ANDROID__)
+const char* plat_android_files(void);
+const char* plat_android_home(void);
+void plat_android_log_start(void);
+void plat_android_start(void);
 #endif
 
 #ifdef __cplusplus

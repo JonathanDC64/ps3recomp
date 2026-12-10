@@ -36,6 +36,17 @@ typedef int jmp_buf[_JBLEN];
 
 int _setjmp(jmp_buf) __attribute__((returns_twice));
 void longjmp(jmp_buf, int) __attribute__((noreturn));
+#elif defined(__ANDROID__)
+/* bionic's (docs/200): words, as its <setjmp.h> sizes them. */
+#ifdef __aarch64__
+#define _JBLEN 32
+#else
+#define _JBLEN 11
+#endif
+typedef long jmp_buf[_JBLEN];
+
+int _setjmp(jmp_buf) __attribute__((returns_twice));
+void longjmp(jmp_buf, int) __attribute__((noreturn));
 #else
 /* glibc's, x86-64: the registers, then whether a signal mask was saved and the
  * mask (a sigset_t, 1024 bits). _setjmp saves none. */

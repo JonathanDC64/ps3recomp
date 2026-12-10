@@ -365,7 +365,7 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
  * frame clock instead of no clock at all. A Mac built with the portable
  * renderer goes through its route switch too (rsx_out.c has it there with the
  * Vulkan backend alone). */
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL))
+#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || ((defined(__APPLE__) || defined(__ANDROID__)) && defined(PS3RECOMP_RSX_HAL))
 #if defined(PS3RECOMP_RSX_HAL)
 /* Built with the portable renderer: the route switch picks the new path (its
  * D3D12 the default on Windows) or the legacy renderer at run time
@@ -2133,7 +2133,7 @@ extern "C" volatile long g_rsx_prof_toggle;
 extern "C" void rsx_prof_begin(const char* prefix);
 extern "C" int  rsx_prof_end(char* digest, size_t cap);
 extern "C" void rsx_prof_title(const char* note);
-#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || defined(__APPLE__))
+#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || defined(__APPLE__) || defined(__ANDROID__))
 /* Built with the portable renderer: the session is the picked renderer's. */
 #  define rsx_prof_begin rsx_out_prof_begin
 #  define rsx_prof_end   rsx_out_prof_end
@@ -2701,6 +2701,26 @@ static void start_test_stops(void)
  * plat_main). */
 static int boot_main(int argc, char** argv);
 int main(int argc, char** argv) { return plat_main(boot_main, argc, argv); }
+static int boot_main(int argc, char** argv)
+#elif defined(__ANDROID__)
+/* The host is libmain.so: SDL's Java glue calls SDL_main on a Java thread (docs/200). The log and the folders'
+ * defaults come first; the game's ELF is DES_ANDROID_ELF when no argument names one; then the body goes to a thread
+ * with a big stack (plat.h, plat_main). */
+static int boot_main(int argc, char** argv);
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv)
+{
+    plat_android_start();
+    static char* args[3];
+    const char* elf = getenv("DES_ANDROID_ELF");
+    if (argc <= 1 && elf && *elf) {
+        args[0] = argc > 0 ? argv[0] : (char*)"libmain.so";
+        args[1] = (char*)elf;
+        args[2] = NULL;
+        argc = 2;
+        argv = args;
+    }
+    return plat_main(boot_main, argc, argv);
+}
 static int boot_main(int argc, char** argv)
 #else
 int main(int argc, char** argv)

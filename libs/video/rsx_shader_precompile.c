@@ -72,7 +72,7 @@ void rsx_d3d12_pso_index_ready(uint64_t hash);
  * the route switch has no renderer to take them. */
 /* (the route switch is built where rsx_out.c is: Windows, vkd3d, and a Mac
  * with the Vulkan backend) */
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL_VULKAN))
+#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || ((defined(__APPLE__) || defined(__ANDROID__)) && defined(PS3RECOMP_RSX_HAL_VULKAN))
 #define PRECOMPILE_ROUTE_SWITCH 1
 #endif
 #if defined(PRECOMPILE_ROUTE_SWITCH)
