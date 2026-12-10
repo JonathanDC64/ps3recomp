@@ -130,11 +130,15 @@ static int dir_exists(const char* path)
 }
 
 /* Content may not exist on first boot. Query its nearest existing ancestor
- * so installation checks use the destination volume, without creating data. */
+ * so installation checks use the destination volume, without creating data.
+ * The root is resolved first: the unresolved fallback is relative, so it
+ * measured the process's working directory, which on Android is "/" (the
+ * system partition, a few MB free) and not the folder the data goes in. */
 static s32 content_free_kb(void)
 {
     char path[CELL_GAME_PATH_MAX];
-    snprintf(path, sizeof(path), "%s", s_content_path[0] ? s_content_path : ".");
+    const char* root = content_root();
+    snprintf(path, sizeof(path), "%s", root[0] ? root : ".");
     for (;;) {
 #ifdef _WIN32
         ULARGE_INTEGER available;
