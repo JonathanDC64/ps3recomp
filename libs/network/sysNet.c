@@ -50,6 +50,7 @@
 #include "ps3emu/ps3_knob.h"
 #include "../../runtime/ppu/ppu_context.h"
 #include "../../runtime/ppu/ppu_memory.h"
+#include "../../runtime/memory/vm.h"   /* vm_touch_guarded */
 #include "../../include/ps3emu/nid.h"
 #include "np_psnr.h"   /* np_psnr_p2p_port, NAT traversal on the P2P socket */
 #include "ps3emu/ps3_net.h"   /* ps3_net_resolve (PS3_NET_HOSTS), ps3_net_locked_offline */
@@ -933,6 +934,7 @@ static void trace(const char* op, int32_t s, int n, const struct sockaddr_in* a)
 
 int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flags)
 {
+    vm_touch_guarded(EA(buf), len);   /* (a kernel copy fails on a guarded page) */
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
     if (p2p_dgram_bound(s)) {
@@ -948,6 +950,7 @@ int32_t sys_net_bnet_send(int32_t s, const void* buf, uint32_t len, int32_t flag
 int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t flags,
                             const sys_net_sockaddr* to, uint32_t tolen)
 {
+    vm_touch_guarded(EA(buf), len);   /* (a kernel copy fails on a guarded page) */
     (void)tolen;
     struct sockaddr_in a;
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
@@ -969,6 +972,7 @@ int32_t sys_net_bnet_sendto(int32_t s, const void* buf, uint32_t len, int32_t fl
 
 int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 {
+    vm_touch_guarded(EA(buf), len);   /* (a kernel copy fails on a guarded page) */
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     if (ps3_net_locked_offline()) return fail(SYS_NET_ENETDOWN);
     if (p2p_dgram_bound(s)) return p2p_recv_dgram(s, EA(buf), len, flags, 0, 0);
@@ -981,6 +985,7 @@ int32_t sys_net_bnet_recv(int32_t s, void* buf, uint32_t len, int32_t flags)
 int32_t sys_net_bnet_recvfrom(int32_t s, void* buf, uint32_t len, int32_t flags,
                               sys_net_sockaddr* from, uint32_t* fromlen)
 {
+    vm_touch_guarded(EA(buf), len);   /* (a kernel copy fails on a guarded page) */
     struct sockaddr_in a;
     socklen_t alen;
     int n;
