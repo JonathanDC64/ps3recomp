@@ -88,6 +88,19 @@ static int tex_guest_written(u32 off, u32 nbytes)
     return 0;
 }
 
+/* A GPU that cannot sample BC1-3 (no GPU_CAP_BC, a phone's Mali): the BC textures are decoded to RGBA8 as
+ * they upload (rsx_bc_decode.h) and made in RGBA8. A GPU with the cap never gets here. */
+static int rsx_bc_sw(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        if (!s_rc_dev) return 0;   /* (not up yet: ask again) */
+        v = (s_rc_dev->caps.bits & GPU_CAP_BC) ? 0 : 1;
+        if (v) printf("[RSX] no BC textures on this GPU: BC1-3 decoded to RGBA8 on upload\n");
+    }
+    return v;
+}
+
 /* The format of a decoded guest texture (rsx_texture_layout's class). The
  * upload creates the resource with it and the SRV views it with it. */
 static gpu_format rsx_texfmt_format(rsx_texfmt f)
@@ -95,9 +108,9 @@ static gpu_format rsx_texfmt_format(rsx_texfmt f)
     switch (f) {
     case RSX_TEXFMT_R8G8B8A8:      return GPU_FORMAT_R8G8B8A8_UNORM;
     case RSX_TEXFMT_R8G8:          return GPU_FORMAT_R8G8_UNORM;
-    case RSX_TEXFMT_BC1:           return GPU_FORMAT_BC1_UNORM;
-    case RSX_TEXFMT_BC2:           return GPU_FORMAT_BC2_UNORM;
-    case RSX_TEXFMT_BC3:           return GPU_FORMAT_BC3_UNORM;
+    case RSX_TEXFMT_BC1:           return rsx_bc_sw() ? GPU_FORMAT_R8G8B8A8_UNORM : GPU_FORMAT_BC1_UNORM;
+    case RSX_TEXFMT_BC2:           return rsx_bc_sw() ? GPU_FORMAT_R8G8B8A8_UNORM : GPU_FORMAT_BC2_UNORM;
+    case RSX_TEXFMT_BC3:           return rsx_bc_sw() ? GPU_FORMAT_R8G8B8A8_UNORM : GPU_FORMAT_BC3_UNORM;
     case RSX_TEXFMT_R16:           return GPU_FORMAT_R16_UNORM;
     case RSX_TEXFMT_R16G16:        return GPU_FORMAT_R16G16_UNORM;
     case RSX_TEXFMT_R16G16F:       return GPU_FORMAT_R16G16_FLOAT;
@@ -581,6 +594,10 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     if (im->format == RSX_TEXTURE_OVERRIDE_BC1) { gf = GPU_FORMAT_BC1_UNORM; block = 8; }
     else if (im->format == RSX_TEXTURE_OVERRIDE_BC2) { gf = GPU_FORMAT_BC2_UNORM; block = 16; }
     else if (im->format == RSX_TEXTURE_OVERRIDE_BC3) { gf = GPU_FORMAT_BC3_UNORM; block = 16; }
+    /* No BC on this GPU: the blocks are decoded into RGBA8 rows as they are copied */
+    const int sw = block && rsx_bc_sw();
+    const int bckind = block == 8 ? 1 : im->format == RSX_TEXTURE_OVERRIDE_BC2 ? 2 : 3;
+    if (sw) gf = GPU_FORMAT_R8G8B8A8_UNORM;
     u32 lv = im->levels;
     { u32 most = 1;
       for (u32 s = im->width > im->height ? im->width : im->height; s > 1; s >>= 1) most++;
@@ -602,8 +619,9 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     u32 pitch[16], row[16], rows[16];
     u64 total = 0;
     for (u32 l = 0, lw = im->width, lh = im->height; l < lv; l++) {
-        row[l] = block ? ((lw + 3u) / 4u) * block : lw * 4u;
-        rows[l] = block ? (lh + 3u) / 4u : lh;
+        /* (decoded: RGBA8 rows of texels; else the image's own rows of blocks) */
+        row[l] = block && !sw ? ((lw + 3u) / 4u) * block : lw * 4u;
+        rows[l] = block && !sw ? (lh + 3u) / 4u : lh;
         at[l] = (total + 511u) & ~511ull;
         pitch[l] = (row[l] + 255u) & ~255u;
         total = at[l] + (u64)pitch[l] * rows[l];
@@ -618,10 +636,16 @@ static int vp_upload_override(int slot, u32 key_off, u32 off, u32 w, u32 h, u32 
     fp.format = gf;
     fp.depth = 1;
     for (u32 l = 0, lw = im->width, lh = im->height; l < lv; l++) {
-        for (u32 y = 0; y < rows[l]; y++, src += row[l])
-            memcpy(mapped + at[l] + (u64)y * pitch[l], src, row[l]);
-        fp.width = block ? (lw + 3u) & ~3u : lw;    /* (BC: whole blocks, as a copyable footprint has them; */
-        fp.height = block ? (lh + 3u) & ~3u : lh;   /*  a pack's chain goes down to 1x1) */
+        if (sw) {
+            const u32 brow = ((lw + 3u) / 4u) * block;
+            rsx_bc_decode_image(bckind, src, brow, lw, lh, mapped + at[l], pitch[l]);
+            src += (u64)brow * ((lh + 3u) / 4u);
+        } else {
+            for (u32 y = 0; y < rows[l]; y++, src += row[l])
+                memcpy(mapped + at[l] + (u64)y * pitch[l], src, row[l]);
+        }
+        fp.width = block && !sw ? (lw + 3u) & ~3u : lw;    /* (BC: whole blocks, as a copyable footprint has them; */
+        fp.height = block && !sw ? (lh + 3u) & ~3u : lh;   /*  a pack's chain goes down to 1x1) */
         fp.row_pitch = pitch[l];
         fp.offset = up_at + at[l];
         gpu_cmd_copy_buf_to_tex(s_rc_cmd, t->tex, l, 0, 0, 0, up, &fp);
@@ -920,19 +944,21 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     /* The upload buffer's rows hold the DECODED image, so they are sized from
      * dst_row_bytes -- w * bpp is the source row, which is narrower for any
      * format rsx_texture_decode unpacks. */
-    u32 pitch = (tl.dst_row_bytes + 255) & ~255u;
+    /* (No BC on this GPU, bcsw: the blocks are decoded to RGBA8, so the rows are texels.) */
+    const int bcsw = dxt && rsx_bc_sw();
+    u32 pitch = ((bcsw ? w * 4u : tl.dst_row_bytes) + 255) & ~255u;
     /* Where each level goes in a face's part of the upload buffer: level 0
      * first, as before, and each level after it at a 512-byte boundary, which
      * a placed footprint's offset must be on. One level: face_dst is the old
      * face stride. */
     u64 lvl_at[RSX_MAX_TEXTURE_LEVELS];
     u32 lvl_pitch[RSX_MAX_TEXTURE_LEVELS];
-    u64 face_dst = (u64)pitch * (dxt ? blkrows : h);
+    u64 face_dst = (u64)pitch * (dxt && !bcsw ? blkrows : h);
     lvl_at[0] = 0; lvl_pitch[0] = pitch;
     for (u32 l = 1; l < nlv; l++) {
         lvl_at[l] = (face_dst + 511u) & ~511ull;
-        lvl_pitch[l] = (lvl[l].tl.dst_row_bytes + 255u) & ~255u;
-        face_dst = lvl_at[l] + (u64)lvl_pitch[l] * lvl[l].tl.rows;
+        lvl_pitch[l] = ((bcsw ? lvl[l].w * 4u : lvl[l].tl.dst_row_bytes) + 255u) & ~255u;
+        face_dst = lvl_at[l] + (u64)lvl_pitch[l] * (bcsw ? lvl[l].h : lvl[l].tl.rows);
     }
     if (nlv > 1) face_dst = (face_dst + 511u) & ~511ull;
     int fresh = 0;
@@ -1014,11 +1040,19 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     /* Pixel conversion -- deswizzle, channel order, block copy -- is RSX
      * semantics and lives in rsx_texture_layout.c, so a second backend gets
      * it by calling this rather than porting the loops again. */
+    if (bcsw) {
+        const int kind = tl.fmt == RSX_TEXFMT_BC1 ? 1 : tl.fmt == RSX_TEXFMT_BC2 ? 2 : 3;
+        rsx_bc_decode_image(kind, vm_base + off, tl.row_bytes, w, h, (u8*)mapped, pitch);
+        for (u32 l = 1; l < nlv; l++)
+            rsx_bc_decode_image(kind, vm_base + off + lvl[l].offset, lvl[l].tl.row_bytes, lvl[l].w, lvl[l].h,
+                                (u8*)mapped + lvl_at[l], lvl_pitch[l]);
+    } else {
     rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
                        rsx_texture_argb_is_rgba());
     for (u32 l = 1; l < nlv; l++)   /* the levels below, each packed after the last */
         rsx_texture_decode((u8*)mapped + lvl_at[l], lvl_pitch[l], vm_base + off + lvl[l].offset,
                            lvl[l].w, lvl[l].h, &lvl[l].tl, rsx_texture_argb_is_rgba());
+    }
 
     /* The diagnostics below only apply to the linear 8-bit case (Bink video
      * planes); they used to sit inside that branch of the conversion. */

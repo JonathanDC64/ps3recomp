@@ -855,6 +855,15 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_rsx_texture_pack PRIVATE -UNDEBUG)
     endif()
     add_test(NAME rsx_texture_pack COMMAND test_rsx_texture_pack)
+    # BC1-3 blocks decoded to RGBA8 for a GPU without BC (rsx_bc_decode.c): known-answer blocks.
+    add_executable(test_rsx_bc_decode libs/video/tests/test_rsx_bc_decode.c libs/video/rsx_bc_decode.c)
+    target_include_directories(test_rsx_bc_decode PRIVATE libs/video)
+    if(MSVC)
+        target_compile_options(test_rsx_bc_decode PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_bc_decode PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_bc_decode COMMAND test_rsx_bc_decode)
     # UPnP port mapping (net_upnp.c, which the test includes) with no router needed: the address check, the
     # gates, one short search. With PS3RECOMP_UPNP off it checks the stub.
     add_executable(test_net_upnp libs/network/tests/test_net_upnp.c ${MINIUPNPC_SOURCES})

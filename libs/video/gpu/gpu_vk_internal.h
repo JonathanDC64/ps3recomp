@@ -591,6 +591,7 @@ typedef struct gpu_vk_device {
     uint32_t                   validation;      /* the validation layer is on (RSX_VK_VALIDATION=1) */
     uint32_t                   has_surface, has_host_reset, has_dual_src;
     uint32_t                   has_portability;   /* VK_KHR_portability_subset (a Mac's MoltenVK, KosmicKrisp) */
+    uint32_t                   vk11;   /* a Vulkan 1.1 device, or RSX_VK_LEGACY=1: gpu_vk_legacy.c's table */
     uint32_t                   has_low_latency;   /* VK_NV_low_latency2 (GPU_DEVICE_LOW_LATENCY) */
     uint32_t                   has_ngx;   /* NVIDIA's DLSS extensions and features (GPU_DEVICE_NGX) */
     const char*                dev_ext[48];   /* the device's extensions (GPU_NATIVE_EXTENSION) */
@@ -798,6 +799,14 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
 int          gpu_vk_pipeline_cache_load(gpu_device* d, const char* path);
 int          gpu_vk_pipeline_cache_save(gpu_device* d, const char* path);
 void         gpu_vk_pipe_release(gpu_vk_device* dd);
+
+/* ---- gpu_vk_legacy.c ----
+ * A Vulkan 1.1 device (dd->vk11): the table's 1.2 and 1.3 entries the
+ * renderer calls are replaced with ones made of 1.1 and its extensions
+ * (render passes for dynamic rendering, pipeline variants for the dynamic
+ * states 1.1 lacks, sync1 for synchronization2). install: 0 when it cannot. */
+int          gpu_vk_legacy_install(gpu_vk_device* dd);
+void         gpu_vk_legacy_release(gpu_vk_device* dd);
 
 /* ---- gpu_vk_swap.c ---- */
 gpu_swapchain gpu_vk_swap_create(gpu_device* d, const gpu_swapchain_desc* desc);
