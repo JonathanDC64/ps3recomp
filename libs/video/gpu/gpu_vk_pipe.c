@@ -950,6 +950,18 @@ int gpu_vk_pipeline_cache_save(gpu_device* d, const char* path)
     memcpy(h.uuid, dd->props.pipelineCacheUUID, VK_UUID_SIZE);
     h.size = size;
     h.fnv = gpu_vk_fnv(GPU_VK_FNV_BASIS, data, size);
+    {   /* The file holds these bytes already (same header: length and sum): not written again. A driver without
+         * creation feedback (the 1.1 path's Mali) has every pipeline counted new, so a start would save its
+         * whole cache (tens of MB) each time. */
+        pcache_head old;
+        FILE* of = fopen(path, "rb");
+        const int same = of && fread(&old, sizeof old, 1, of) == 1 && !memcmp(&old, &h, sizeof h);
+        if (of) fclose(of);
+        if (same) {
+            free(data);
+            return 1;
+        }
+    }
     /* (step P3S: named by the process and thread, so two saving at once,
      * two games or the save thread and the shutdown, never share one) */
     char tmp[1024];
