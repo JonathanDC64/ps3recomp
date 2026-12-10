@@ -826,6 +826,18 @@ static int video_start(void)
 
 typedef struct { u32 w, h; const char* title; HANDLE ready; } window_thread_args;
 
+/* The next event, waiting for one. On Android SDL's wait has nothing to block on and checks for events without a
+ * pause, a whole core for nothing (and a hotter phone): there it looks every 2 ms (docs/200). */
+static bool win_wait_event(SDL_Event* e)
+{
+#if defined(__ANDROID__)
+    while (!SDL_PollEvent(e)) SDL_Delay(2);
+    return true;
+#else
+    return SDL_WaitEvent(e);
+#endif
+}
+
 static DWORD WINAPI window_thread(LPVOID p)
 {
     window_thread_args* a = (window_thread_args*)p;
@@ -859,7 +871,7 @@ static DWORD WINAPI window_thread(LPVOID p)
      * sees each event first, as its messages (win_overlay_event); a close it
      * takes is not one. */
     SDL_Event e;
-    while (SDL_WaitEvent(&e)) {
+    while (win_wait_event(&e)) {
         if (e.type == SDL_EVENT_QUIT) {
             s_d3d.window_closed = 1;
         } else if (s_sdl_mail && e.type == s_sdl_mail) {
