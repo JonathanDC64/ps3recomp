@@ -557,9 +557,14 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     pthread_mutex_lock(&q->lock);
 
     if (timeout_us == 0) {
+        /* Count the blocked receiver, as the Windows branch does: the SPURS
+         * task-completion post (spurs_notify_task_completion) only goes to a
+         * queue with a waiter, so without this it never fired here. */
+        q->waiters++;
         while (q->count == 0 && q->active && !q->cancelled) {
             pthread_cond_wait(&q->not_empty, &q->lock);
         }
+        if (q->waiters > 0) q->waiters--;
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
