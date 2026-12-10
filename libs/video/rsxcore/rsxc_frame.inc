@@ -1458,6 +1458,9 @@ static void rf_tail(RfJob* const j)
           fg_unshown();   /* (RSX_FG_UNSHOWN, a diagnostic: frames made with nothing shown) */
       QueryPerformanceCounter(&_pq1);
       if (j->present) frame_log(_pq0.QuadPart, _pq1.QuadPart);
+#if defined(__ANDROID__)
+      if (j->present) frame_hint(_pq0.QuadPart);
+#endif
       if (j->present && !j->threaded) pso_lib_tick();   /* (a threaded batch: rf_handoff) */
       RSX_MARK("present", j->present, 0); }
     RF_CP(9); rf_slow_report();

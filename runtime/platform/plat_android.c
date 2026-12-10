@@ -4,7 +4,8 @@
  * SDL's Java glue loads the host as libmain.so and calls its SDL_main on a Java thread with a small stack, with no
  * stdout and no stderr, and no exe to take a folder from. This file has the three things that follow: plat_main
  * (the program's body on a thread with a big stack, as the Mac does), the log (fds 1 and 2 into logcat and a file),
- * and the folders and paths the Java side hands over in the environment (plat.h lists them). Empty off Android.
+ * and the folders and paths the Java side hands over in the environment (plat.h lists them). Then the performance
+ * hint, which tells the phone each frame's time. Empty off Android.
  */
 #if defined(__ANDROID__)
 
@@ -12,6 +13,8 @@
 
 #include <SDL3/SDL_system.h>
 #include <android/log.h>
+#include <android/performance_hint.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -19,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "Soulbrandt"
@@ -94,6 +98,9 @@ static void android_env_defaults(void)
     }
     const char* root = env_dir("PS3_VFS_ROOT");
     if (root && !env_dir("PS3_EDAT_PLAIN")) setenv("PS3_EDAT_PLAIN", root, 0);
+    /* The GPU's time for the performance hint: two timestamps a recording. */
+    const char* hint = getenv("PS3_PERF_HINT");
+    if (!(hint && strcmp(hint, "0") == 0)) setenv("RSX_GPU_TIMES", "1", 0);
 }
 
 /* ---- The log ------------------------------------------------------------ */
@@ -207,6 +214,81 @@ void plat_android_start(void)
     plat_android_log_start();
     android_read_knobs();
     android_env_defaults();
+}
+
+/* ---- The performance hint (plat.h) -------------------------------------- */
+
+/* The session is made for the API 33 the app needs; the call that also gives the GPU's time is API 35, found by
+ * name so an older phone still gets the frame's time. */
+static APerformanceHintSession* s_hint;
+static int s_hint_state;   /* 0 not tried yet, 1 on, -1 off */
+static struct {
+    AWorkDuration* (*create)(void);
+    void (*release)(AWorkDuration*);
+    void (*start)(AWorkDuration*, int64_t);
+    void (*total)(AWorkDuration*, int64_t);
+    void (*cpu)(AWorkDuration*, int64_t);
+    void (*gpu)(AWorkDuration*, int64_t);
+    int (*report2)(APerformanceHintSession*, AWorkDuration*);
+} s_wd;
+
+static int64_t mono_ns(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+static int hint_open(void)
+{
+    const char* off = getenv("PS3_PERF_HINT");
+    if (off && strcmp(off, "0") == 0) return 0;
+    const char* f = getenv("PS3_HINT_FPS");
+    int fps = f && *f ? atoi(f) : 30;
+    if (fps < 10 || fps > 240) fps = 30;
+    const int64_t target = 1000000000LL / fps;
+    APerformanceHintManager* m = APerformanceHint_getManager();
+    int32_t tid = (int32_t)gettid();
+    s_hint = m ? APerformanceHint_createSession(m, &tid, 1, target) : NULL;
+    if (!s_hint) {
+        printf("[android] performance hint: this phone has none\n");
+        return 0;
+    }
+    void* lib = dlopen("libandroid.so", RTLD_NOW);
+    if (lib) {
+        *(void**)&s_wd.create = dlsym(lib, "AWorkDuration_create");
+        *(void**)&s_wd.release = dlsym(lib, "AWorkDuration_release");
+        *(void**)&s_wd.start = dlsym(lib, "AWorkDuration_setWorkPeriodStartTimestampNanos");
+        *(void**)&s_wd.total = dlsym(lib, "AWorkDuration_setActualTotalDurationNanos");
+        *(void**)&s_wd.cpu = dlsym(lib, "AWorkDuration_setActualCpuDurationNanos");
+        *(void**)&s_wd.gpu = dlsym(lib, "AWorkDuration_setActualGpuDurationNanos");
+        *(void**)&s_wd.report2 = dlsym(lib, "APerformanceHint_reportActualWorkDuration2");
+        if (!s_wd.create || !s_wd.release || !s_wd.start || !s_wd.total || !s_wd.cpu || !s_wd.gpu || !s_wd.report2)
+            memset(&s_wd, 0, sizeof s_wd);
+    }
+    printf("[android] performance hint on: a frame's target %.1f ms, render thread %d%s\n", (double)target / 1e6,
+           (int)tid, s_wd.report2 ? ", with the GPU's time" : "");
+    return 1;
+}
+
+void plat_android_frame_hint(uint64_t frame_ns, uint64_t gpu_ns)
+{
+    if (s_hint_state < 0) return;
+    if (!s_hint_state) s_hint_state = hint_open() ? 1 : -1;
+    if (s_hint_state < 0 || !frame_ns) return;
+    /* (a load's frame counts as one second: the clocks it asks for go no higher) */
+    const int64_t total = frame_ns > 1000000000ULL ? 1000000000LL : (int64_t)frame_ns;
+    if (s_wd.report2 && gpu_ns) {
+        AWorkDuration* w = s_wd.create();
+        s_wd.start(w, mono_ns() - total);
+        s_wd.total(w, total);
+        s_wd.cpu(w, total);
+        s_wd.gpu(w, gpu_ns > 1000000000ULL ? 1000000000LL : (int64_t)gpu_ns);
+        s_wd.report2(s_hint, w);
+        s_wd.release(w);
+        return;
+    }
+    APerformanceHint_reportActualWorkDuration(s_hint, total);
 }
 
 /* ---- The program's thread ----------------------------------------------- */

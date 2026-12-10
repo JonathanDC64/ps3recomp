@@ -533,6 +533,25 @@ static void frame_log(long long q0, long long q1)
     { static int n = 0; if (++n % 64 == 0) fflush(f); }
 }
 
+#if defined(__ANDROID__)
+#include "../../../runtime/platform/plat.h"   /* plat_android_frame_hint */
+/* Android's performance hint (plat_android_frame_hint), at each present: the time since the last one, and the
+ * GPU's time in the recordings read since then (RSX_GPU_TIMES, on by default there; the reads run a few batches
+ * late, which a hint does not mind). */
+static void frame_hint(long long q0)
+{
+    static long long prev = 0, freq = 0;
+    static u64 gpu_prev = 0;
+    if (!freq) { LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); freq = fr.QuadPart; }
+    const u64 g = gpu_gpu_ns(s_rc_dev, NULL);
+    const u64 gpu = g >= gpu_prev ? g - gpu_prev : 0;
+    gpu_prev = g;
+    const u64 ns = prev && q0 > prev ? (u64)((double)(q0 - prev) * 1e9 / (double)freq) : 0;
+    prev = q0;
+    plat_android_frame_hint(ns, gpu);
+}
+#endif
+
 /* RSX_SCALE changed (the port's Settings window sets it while the game runs):
  * at the start of a batch, with the GPU idle and the last write-back stored,
  * everything sized from it is dropped and made again at the new size. Colour

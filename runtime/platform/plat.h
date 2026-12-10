@@ -479,6 +479,13 @@ const char* plat_android_files(void);
 const char* plat_android_home(void);
 void plat_android_log_start(void);
 void plat_android_start(void);
+/* Android's performance hint, once a present, from the render thread: frame_ns the time since the last present,
+ * gpu_ns the GPU's time in the recordings read since then (RSX_GPU_TIMES; 0 when none). A phone's clocks follow its
+ * guess of the load, and a game that waits on its GPU each frame looks half idle to it: 1-1 ran with the GPU at 342
+ * of 1200 MHz and missed every other frame. With the frames' times against their target, the phone raises the clocks
+ * when frames run late. The first call makes the session for the calling thread, with a target of 1/PS3_HINT_FPS s
+ * (30 when not set). PS3_PERF_HINT=0 turns it off. */
+void plat_android_frame_hint(uint64_t frame_ns, uint64_t gpu_ns);
 #endif
 
 #ifdef __cplusplus
