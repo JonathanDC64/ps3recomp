@@ -362,10 +362,16 @@ static void vpj_run(LONG j)
         memcpy(&J->out[i * 16], tmp, sizeof tmp);
     }
 }
+/* `next` is read with acquire: vpj_sync zeroes `pub` before `next`, so a worker that
+ * sees the new `next` sees the new `pub` too. On ARM plain loads may pass each other:
+ * a worker read a zeroed `next` with the old `pub`, claimed job 0 of the batch just
+ * finished, and its count went to the next batch (whose job 0 nobody took: the FIFO
+ * thread waited in vpj_sync for good, or the draw kept old vertices). x86 kept the
+ * order by itself. */
 static LONG vpj_claim(void)
 {
     for (;;) {
-        const LONG n = s_vpj_next;
+        const LONG n = ReadAcquire(&s_vpj_next);
         if (n >= s_vpj_pub) return -1;
         if (InterlockedCompareExchange(&s_vpj_next, n + 1, n) == n) return n;
     }
