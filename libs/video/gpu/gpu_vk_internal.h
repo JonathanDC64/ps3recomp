@@ -420,6 +420,10 @@ typedef struct gpu_vk_swap {
     /* Step VC2: the window's surface lost (made again at the next acquire),
      * and given up on (it could not be: GPU_PRESENT_SURFACE_LOST). */
     uint32_t         surface_lost, surface_dead;
+#if defined(__ANDROID__)
+    void*            android_window;   /* the ANativeWindow the surface was made from (a new one after the background) */
+    uint32_t         android_away;     /* in the background: no window to make a surface from */
+#endif
     /* Step VC2: intervals 2-4 held by present_wait (present_gate). The
      * display's refresh period and a vblank it was seen at, in now_ticks
      * units (0: not known); when the last present was queued; a wait that

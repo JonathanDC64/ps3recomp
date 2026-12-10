@@ -635,6 +635,15 @@ static void SDLCALL surface_make_there(void* p)
 }
 #endif
 
+#if defined(__ANDROID__)
+/* The phone's window under SDL's: Android takes it away in the background and gives a new one on return. */
+static void* android_window_of(void* window)
+{
+    return SDL_GetPointerProperty(SDL_GetWindowProperties((SDL_Window*)window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
+                                  NULL);
+}
+#endif
+
 /* The window's surface, one the queue can present to; none on failure. */
 static VkSurfaceKHR surface_make(gpu_vk_device* dd, void* window)
 {
@@ -674,13 +683,27 @@ static int surface_again(gpu_vk_device* dd, gpu_vk_swap* s)
     if (s->sc) dd->vk.vkDestroySwapchainKHR(dd->device, s->sc, NULL);   /* (before its surface) */
     s->sc = VK_NULL_HANDLE;
     if (s->surface) vkDestroySurfaceKHR(dd->instance, s->surface, NULL);
+#if defined(__ANDROID__)
+    s->android_window = android_window_of(s->window);
+#endif
     s->surface = surface_make(dd, s->window);
     s->surface_lost = 0;
     if (s->surface && chain_make(dd, s) == 0) {
         printf("[VK] the window's surface was lost; made again\n");
+#if defined(__ANDROID__)
+        s->android_away = 0;
+#endif
         return 0;
     }
     if (s->surface && !s->surface_lost) return -1;
+#if defined(__ANDROID__)
+    /* An app sent to the background (the Home button) has no window until it is back: nothing is shown meanwhile,
+     * and each acquire tries again, so the picture returns with the window Android gives back. */
+    if (!s->android_away) printf("[VK] the window's surface is gone (the app in the background): made again on its return\n");
+    s->android_away = 1;
+    s->surface_lost = 1;
+    return -1;
+#endif
     s->surface_dead = 1;
     printf("[VK] the window's surface was lost and cannot be made again: nothing more is shown in it\n");
     return -1;
@@ -705,6 +728,9 @@ gpu_swapchain gpu_vk_swap_create(gpu_device* d, const gpu_swapchain_desc* desc)
     memset(s, 0, sizeof *s);
     s->surface = surface;
     s->window = desc->window;
+#if defined(__ANDROID__)
+    s->android_window = android_window_of(desc->window);
+#endif
     s->buffers = desc->buffers ? (desc->buffers < GPU_VK_MAX_IMAGES ? desc->buffers : GPU_VK_MAX_IMAGES) : 2u;
     s->width = desc->width;
     s->height = desc->height;
@@ -780,6 +806,11 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
         return (uint32_t)s->current;
     }
     if (s->surface_dead) return 0;   /* (step VC2: surface_again) */
+#if defined(__ANDROID__)
+    /* The window was taken away or replaced (the background, the Home button): the surface is made again from the
+     * window there is now, whatever the driver says of the old one. */
+    if (!s->surface_lost && android_window_of(s->window) != s->android_window) s->surface_lost = 1;
+#endif
     if (!s->surface_lost && (s->recreate || !s->sc)) chain_again(dd, s);
     if (s->surface_lost) surface_again(dd, s);
     for (int tries = 0; s->sc && tries < 2; tries++) {
