@@ -298,7 +298,8 @@ static void rc_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
     memset(&it, 0, sizeof it);
     it.vs_key = vs_key;
     it.ps_key = ps_key;
-    it.fetch = vs_fetch ? 1u : 0u; it.clamp = clamp ? 1u : 0u;
+    it.fetch = vs_fetch ? 1u : 0u;
+    it.clamp = clamp == 2 ? 2u : clamp ? 1u : 0u;   /* (2: the clamp in the vertex shader, kind 4's or 5's) */
     it.blend = blend; it.nrt = (u32)nrt; it.rtfmt = rtfmt; it.cmask = cmask; it.cull = cull; it.depth = depth;
     AcquireSRWLockExclusive(&s_pxb_lock);
     if (!s_pxb_started) {
@@ -336,9 +337,9 @@ static PxiItem gm_item(const gm_rec* r)
     return it;
 }
 /* 1 built, 0 there already, -1 not built: a shader missing from the cache,
- * -2 a clamp row of the form this run does not draw (step V5; the index's
- * rows are the GS form's; step P3S: the neutral manifest's clamp 2 is kind
- * 4's), -3 the driver refused it. The shaders are the GPU layer's, made for
+ * -2 a clamp row of the form this run does not draw (step V5: the pass
+ * hands each clamp row over in both forms, the GS form's as clamp 1 and
+ * kind 4's or 5's as clamp 2, as the neutral manifest's), -3 the driver refused it. The shaders are the GPU layer's, made for
  * the row and freed after; gs is the uvclamp GS (never freed). A row built,
  * or there already, goes into the neutral manifest (step P3S). */
 /* RSX_PXI_TRACE=1 (diagnostic): rows built one at a time, each named before
