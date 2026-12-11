@@ -195,7 +195,9 @@ static void pxr_load(void)
 static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u32 cube, u32 d2c, int clamp,
                            u32 blend, int nrt, gpu_format rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv, u32 fxv)
 {
-    if (!pso_index_on() || !vs->code64 || rsxc_fp_baked() || !shader_cache_dir()[0]) return;
+    if (!pso_index_on() || !vs->code64 || rsxc_fp_baked()) return;
+    /* (Vulkan keeps no index today: the row is only named, for the waited lines) */
+    const int keep = shader_cache_dir()[0] != 0;
     const u32 used = rsx_fp_texture_units(fp_ucode, RSX_FP_MAX_BYTES);
     cube &= used | (used << 16); d2c &= used;
     if ((hdrv & HDRV_SAT) && !(hdrv & used)) hdrv = 0;   /* no promoted target sampled: the plain text */
@@ -209,6 +211,7 @@ static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u
     if (n > 0 && n < (int)sizeof row && (hdrv || fxv)) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
     if (n > 0 && n < (int)sizeof row && fxv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", fxv);
     if (n <= 0 || n >= (int)sizeof row) return;
+    if (!keep) { snprintf(t_pso_what, sizeof t_pso_what, "index row (not kept): %.*s", n, row); return; }
     AcquireSRWLockExclusive(&s_pxr_lock);
     if (!s_pxr_loaded) pxr_load();
     const int fresh = pxr_seen_add(fnv_bytes(14695981039346656037ull, row, (size_t)n));
