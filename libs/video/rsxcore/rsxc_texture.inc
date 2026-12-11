@@ -357,7 +357,9 @@ static u32             s_ts_one_n;
 static u64             s_ts_one_bytes;
 static u32             s_tp_heap_n, s_tp_heap_pre;
 static double          s_tp_heap_s;
-static void tex_heaps_ahead_frame(int quiet);   /* (RSX_TEX_HEAPS_AHEAD, with the pool below) */
+static void tex_heaps_ahead_frame(int quiet, int loading);   /* (RSX_TEX_HEAPS_AHEAD, with the pool below) */
+static void tex_stage_take_ahead(u32 h);   /* (RSX_LOAD_AHEAD, with the heaps' worker) */
+static void tex_stage_ask_ahead(void);
 static gpu_buffer tex_stage_create(u64 bytes, u8** map)
 {
     gpu_buffer_desc bd;
@@ -420,6 +422,36 @@ static u64 s_ts_win_max;    /* the most a frame staged in this window */
 static u32 s_ts_win_n;      /* frames in it */
 static u64 s_ts_down[2];    /* the size half i goes down to at its next turn (0: none) */
 
+/* RSX_LOAD_AHEAD (live; default 1 on Android, 0 elsewhere): while the title's
+ * loading screen shows (the port's rsx_load_hint_screen, from the guest's
+ * state), the memory the load's first frames take is made ahead, on the
+ * texture heaps' worker: each half's staging buffer at TEX_STAGE_LOAD_MB
+ * (default 256; a bigger one stays), and texture heaps up to
+ * TEX_HEAPS_AHEAD_MAX (when RSX_TEX_HEAPS_AHEAD is on). On the Retroid
+ * (Mali-G77) 1-1's first frame after a save's load staged 237 MB of textures
+ * in 86 one-off buffers (67.5 ms to make) and made 2 heaps (32.4 ms); with
+ * both made ahead the frame took 164 ms instead of 228. TEX_STAGE_SHRINK's
+ * quiet frames count from the screen's last frame, so the buffers go back
+ * down once the area's first frames are past; the heaps are memory the game
+ * takes anyway. A port that never says so changes nothing. 1 while the screen
+ * drew this frame or in the 2 before. Render thread. */
+#if defined(__ANDROID__)
+#define LOAD_AHEAD_DEF 1
+#else
+#define LOAD_AHEAD_DEF 0
+#endif
+static int tex_load_frame(void)
+{
+    static int on = -2;
+    static u32 seen;
+    static int hold;
+    PS3_KNOB(on, ps3_env_int("RSX_LOAD_AHEAD", LOAD_AHEAD_DEF));
+    const u32 c = rsx_load_hint_count();
+    if (c != seen) { seen = c; hold = 3; }
+    else if (hold) hold--;
+    return on > 0 && hold > 0;
+}
+
 /* Start of a frame's uploads (s_rf_par, s_rf_buf set): the last batch's
  * one-off buffers go once the GPU is past it, and this half's buffer grows
  * to what the last frame used. The GPU is done with this half's buffer: its
@@ -428,13 +460,16 @@ static u64 s_ts_down[2];    /* the size half i goes down to at its next turn (0:
 static void tex_stage_frame(void)
 {
     tdj_join();   /* (done at the last submit; here too, so no decode job ever outlives its frame) */
-    tex_heaps_ahead_frame(s_tp_heap_n == 0);
+    const int loading = tex_load_frame();
+    tex_heaps_ahead_frame(s_tp_heap_n == 0, loading);
     s_tp_heap_s = 0.0; s_tp_heap_n = s_tp_heap_pre = 0; s_ts_one_n = 0; s_ts_one_bytes = 0;
     for (int i = 0; i < s_ts_grave_n; i++) gpu_buffer_destroy(s_rc_dev, s_ts_grave[i], s_last_batch_fence);
     s_ts_grave_n = 0;
     const u32 h = s_rf_buf;
     const u64 used = s_ts_off;
     s_ts_off = 0;
+    tex_stage_take_ahead(h);
+    if (loading) tex_stage_ask_ahead();
     static u64 limit = 0, base = 0;
     static int shrink = -1, quiet = 0;
     if (!limit) limit = (u64)ps3_env_int("TEX_STAGE_MAX_MB", TEX_STAGE_MAX_DEF) << 20;
@@ -449,6 +484,11 @@ static void tex_stage_frame(void)
     if (cap > limit) cap = limit;
     int down = 0;
     if (shrink) {
+        if (loading) {   /* (RSX_LOAD_AHEAD: quiet frames count from the loading screen's last) */
+            s_ts_win_n = 0;
+            s_ts_win_max = 0;
+            s_ts_down[0] = s_ts_down[1] = 0;
+        }
         if (used > s_ts_win_max) s_ts_win_max = used;
         if (++s_ts_win_n >= (u32)quiet) {
             u64 want = base;
@@ -541,6 +581,13 @@ static struct {
     int                live;   /* the worker runs */
     int                stop;   /* the device goes */
     int                failed; /* no thread, or a heap could not be made: none made ahead again */
+    /* RSX_LOAD_AHEAD: a staging buffer made for half i (until tex_stage_take_ahead has it), the size
+     * asked for it (0: none; until the worker has it made), and a buffer that could not be made (none
+     * asked for again). */
+    gpu_buffer         stage[2];
+    u8*                stage_map[2];
+    u64                stage_cap[2], stage_ask[2];
+    int                stage_failed;
 } s_tha = { SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT };
 
 static int tex_heaps_ahead_want(void)
@@ -555,8 +602,20 @@ static DWORD WINAPI tex_heaps_ahead_worker(LPVOID arg)
     (void)arg;
     AcquireSRWLockExclusive(&s_tha.lk);
     while (!s_tha.stop) {
-        if (!s_tha.ask) {
+        const int half = s_tha.stage_ask[0] ? 0 : s_tha.stage_ask[1] ? 1 : -1;
+        if (!s_tha.ask && half < 0) {
             SleepConditionVariableSRW(&s_tha.cv, &s_tha.lk, INFINITE, 0);
+            continue;
+        }
+        if (!s_tha.ask) {   /* (a heap first: the frames take those one at a time) */
+            const u64 size = s_tha.stage_ask[half];
+            ReleaseSRWLockExclusive(&s_tha.lk);
+            u8* mp = NULL;
+            const gpu_buffer b = tex_stage_create(size, &mp);   /* (the GPU layer's buffer table has its lock) */
+            AcquireSRWLockExclusive(&s_tha.lk);
+            s_tha.stage_ask[half] = 0;
+            if (!GPU_VALID(b)) { s_tha.stage_failed = 1; continue; }
+            s_tha.stage[half] = b; s_tha.stage_map[half] = mp; s_tha.stage_cap[half] = size;
             continue;
         }
         ReleaseSRWLockExclusive(&s_tha.lk);
@@ -572,6 +631,15 @@ static DWORD WINAPI tex_heaps_ahead_worker(LPVOID arg)
     return 0;
 }
 
+/* The worker, started if it is not running. s_tha.lk held. */
+static void tex_heaps_ahead_start(void)
+{
+    if (s_tha.live || s_tha.failed || s_tha.stop) return;
+    HANDLE th = CreateThread(NULL, 0, tex_heaps_ahead_worker, NULL, 0, NULL);
+    if (th) { CloseHandle(th); s_tha.live = 1; }
+    else s_tha.failed = 1;
+}
+
 /* A heap made ahead, or none (id 0); the worker starts at the first call.
  * Render thread. */
 static gpu_heap tex_heap_take(void)
@@ -580,23 +648,21 @@ static gpu_heap tex_heap_take(void)
     const int w = tex_heaps_ahead_want();
     AcquireSRWLockExclusive(&s_tha.lk);
     if (s_tha.n) h = s_tha.spare[--s_tha.n];
-    if (w && !s_tha.live && !s_tha.failed && !s_tha.stop) {
-        HANDLE th = CreateThread(NULL, 0, tex_heaps_ahead_worker, NULL, 0, NULL);
-        if (th) { CloseHandle(th); s_tha.live = 1; }
-        else s_tha.failed = 1;
-    }
+    if (w) tex_heaps_ahead_start();
     ReleaseSRWLockExclusive(&s_tha.lk);
     return h;
 }
 
 /* A frame's start (tex_stage_frame): after a quiet frame (quiet: the last
  * one took no new heap), the worker makes one more if fewer than n are
- * ready and it is not making one. Render thread. */
-static void tex_heaps_ahead_frame(int quiet)
+ * ready and it is not making one; n is TEX_HEAPS_AHEAD_MAX while the loading
+ * screen shows (RSX_LOAD_AHEAD). Render thread. */
+static void tex_heaps_ahead_frame(int quiet, int loading)
 {
     if (!quiet) return;
-    const int w = tex_heaps_ahead_want();
-    if (!w) return;
+    const int want = tex_heaps_ahead_want();
+    if (!want) return;
+    const int w = loading ? TEX_HEAPS_AHEAD_MAX : want;
     AcquireSRWLockExclusive(&s_tha.lk);
     const int go = s_tha.live && !s_tha.stop && !s_tha.ask && s_tha.n < w;
     if (go) s_tha.ask = 1;
@@ -613,8 +679,59 @@ static void tex_heaps_ahead_stop(void)
     WakeAllConditionVariable(&s_tha.cv);
     while (s_tha.live) SleepConditionVariableSRW(&s_tha.out, &s_tha.lk, INFINITE, 0);
     s_tha.n = 0;
-    s_tha.stop = s_tha.failed = 0;   /* (a device made again starts afresh) */
+    for (int i = 0; i < 2; i++) {   /* (a staging buffer made and not taken: gpu_destroy frees it too) */
+        s_tha.stage[i].id = 0;
+        s_tha.stage_ask[i] = 0;
+    }
+    s_tha.stop = s_tha.failed = s_tha.stage_failed = 0;   /* (a device made again starts afresh) */
     ReleaseSRWLockExclusive(&s_tha.lk);
+}
+
+/* RSX_LOAD_AHEAD, at a frame's start (tex_stage_frame): a buffer the worker
+ * made for this half takes the place of the half's own, which goes as an
+ * outgrown one does (the GPU is done with this half's). One no bigger than
+ * the half's own by now goes instead. Render thread. */
+static void tex_stage_take_ahead(u32 h)
+{
+    AcquireSRWLockExclusive(&s_tha.lk);
+    const gpu_buffer b = s_tha.stage[h];
+    u8* const mp = s_tha.stage_map[h];
+    const u64 cap = s_tha.stage_cap[h];
+    s_tha.stage[h].id = 0;
+    ReleaseSRWLockExclusive(&s_tha.lk);
+    if (!GPU_VALID(b)) return;
+    if (cap <= s_ts_cap[h]) { tex_stage_drop(b); return; }
+    fprintf(stderr, "[TEXSTAGE] the loading screen: buffer made ahead, %llu MB (was %llu MB)%c",
+            (unsigned long long)(cap >> 20), (unsigned long long)(s_ts_cap[h] >> 20), 10);
+    if (GPU_VALID(s_ts_buf[h])) tex_stage_drop(s_ts_buf[h]);
+    s_ts_buf[h] = b; s_ts_map[h] = mp; s_ts_cap[h] = cap;
+}
+
+/* RSX_LOAD_AHEAD, at a frame's start while the loading screen shows: the
+ * worker makes a TEX_STAGE_LOAD_MB buffer for each half whose own is smaller
+ * (a half never used, without frames in flight, gets none). Render thread. */
+static void tex_stage_ask_ahead(void)
+{
+    static int mb = -1;
+    if (mb < 0) mb = ps3_env_int("TEX_STAGE_LOAD_MB", 256);
+    if (mb <= 0) return;
+    const u64 want = (u64)mb << 20;
+    int go = 0;
+    AcquireSRWLockExclusive(&s_tha.lk);
+    if (!s_tha.stop && !s_tha.stage_failed) {
+        for (int i = 0; i < 2; i++)
+            if (GPU_VALID(s_ts_buf[i]) && s_ts_cap[i] < want && !GPU_VALID(s_tha.stage[i]) && !s_tha.stage_ask[i]) {
+                s_tha.stage_ask[i] = want;
+                go = 1;
+            }
+        if (go) tex_heaps_ahead_start();
+        if (!s_tha.live) {   /* (no worker: nothing made ahead) */
+            s_tha.stage_ask[0] = s_tha.stage_ask[1] = 0;
+            go = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_tha.lk);
+    if (go) WakeConditionVariable(&s_tha.cv);
 }
 
 static void tex_pool_put(int k, gpu_heap heap, u64 off)
