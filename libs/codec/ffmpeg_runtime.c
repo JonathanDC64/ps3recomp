@@ -35,6 +35,12 @@ static void   ff_close(ff_lib l) { dlclose(l); }
 #elif defined(__APPLE__)
 #define FF_AVCODEC_NAME "libavcodec." FF_MAJ_C ".dylib"
 #define FF_AVUTIL_NAME  "libavutil." FF_MAJ_U ".dylib"
+#elif defined(__ANDROID__)
+/* Android unpacks only lib*.so from an app's lib/<abi>/ (FFmpeg's android
+ * target names them so, without the major); the app's own library folder is
+ * in the bare name's search. */
+#define FF_AVCODEC_NAME "libavcodec.so"
+#define FF_AVUTIL_NAME  "libavutil.so"
 #else
 #define FF_AVCODEC_NAME "libavcodec.so." FF_MAJ_C
 #define FF_AVUTIL_NAME  "libavutil.so." FF_MAJ_U
@@ -48,6 +54,9 @@ static void   ff_close(ff_lib l) { dlclose(l); }
 #elif defined(__APPLE__)
 #define FF_AVFORMAT_NAME   "libavformat." FF_MAJ_F ".dylib"
 #define FF_SWRESAMPLE_NAME "libswresample." FF_MAJ_R ".dylib"
+#elif defined(__ANDROID__)
+#define FF_AVFORMAT_NAME   "libavformat.so"
+#define FF_SWRESAMPLE_NAME "libswresample.so"
 #else
 #define FF_AVFORMAT_NAME   "libavformat.so." FF_MAJ_F
 #define FF_SWRESAMPLE_NAME "libswresample.so." FF_MAJ_R
