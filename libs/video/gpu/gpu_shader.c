@@ -355,9 +355,20 @@ unsigned gpu_sc_spv_options(void)
     return s_spv_opts;
 }
 
+/* RSX_SPV_FETCH_CLAMP=1: edit E3 whatever the device, so its files (their
+ * names carry it) are a device's without robustBufferAccess2: a PC's shader
+ * pass making a phone's. 0: never (a test). Unset: the device's options
+ * (rsxc_vk.c). */
+static int spv_fetch_clamp(void)
+{
+    static int fc = -1;
+    PS3_KNOB(fc, ps3_env_int("RSX_SPV_FETCH_CLAMP", -1));
+    return fc >= 0 ? fc > 0 : (s_spv_opts & GPU_SC_SPV_FETCH_CLAMP) != 0;
+}
+
 unsigned gpu_spv_edits(void)
 {
-    return (s_spv_opts & GPU_SC_SPV_FETCH_CLAMP) ? GPU_SPV_EDITS_ALL : (GPU_SPV_EDITS_ALL & ~GPU_SPV_E3);
+    return spv_fetch_clamp() ? GPU_SPV_EDITS_ALL : (GPU_SPV_EDITS_ALL & ~GPU_SPV_E3);
 }
 
 static void spv_stats_take(gpu_sc_stats* out, int reset)
