@@ -350,12 +350,14 @@ static u64             s_ts_cap[2], s_ts_off;
 static gpu_buffer*     s_ts_grave;   /* destroyed by the next tex_stage_frame */
 static int             s_ts_grave_n, s_ts_grave_cap;
 /* For the slow-frame line, reset in tex_stage_frame: this frame's one-off
- * buffers and their bytes, and the texture heaps it made (tex_pool_get)
- * and (PERF=1) the time that took. */
+ * buffers and their bytes, and the texture heaps it took (tex_pool_get), of
+ * them those made ahead (RSX_TEX_HEAPS_AHEAD), and (PERF=1) the time the
+ * others took to make. */
 static u32             s_ts_one_n;
 static u64             s_ts_one_bytes;
-static u32             s_tp_heap_n;
+static u32             s_tp_heap_n, s_tp_heap_pre;
 static double          s_tp_heap_s;
+static void tex_heaps_ahead_frame(int quiet);   /* (RSX_TEX_HEAPS_AHEAD, with the pool below) */
 static gpu_buffer tex_stage_create(u64 bytes, u8** map)
 {
     gpu_buffer_desc bd;
@@ -426,7 +428,8 @@ static u64 s_ts_down[2];    /* the size half i goes down to at its next turn (0:
 static void tex_stage_frame(void)
 {
     tdj_join();   /* (done at the last submit; here too, so no decode job ever outlives its frame) */
-    s_tp_heap_s = 0.0; s_tp_heap_n = 0; s_ts_one_n = 0; s_ts_one_bytes = 0;
+    tex_heaps_ahead_frame(s_tp_heap_n == 0);
+    s_tp_heap_s = 0.0; s_tp_heap_n = s_tp_heap_pre = 0; s_ts_one_n = 0; s_ts_one_bytes = 0;
     for (int i = 0; i < s_ts_grave_n; i++) gpu_buffer_destroy(s_rc_dev, s_ts_grave[i], s_last_batch_fence);
     s_ts_grave_n = 0;
     const u32 h = s_rf_buf;
@@ -499,6 +502,121 @@ static TexBlock*   s_tp_free[TEX_POOL_CLASSES];
 static int         s_tp_free_n[TEX_POOL_CLASSES], s_tp_free_cap[TEX_POOL_CLASSES];
 static gpu_heap    s_tp_chunk;
 static u64         s_tp_chunk_off;
+
+static gpu_heap tex_heap_make(void)
+{
+    gpu_heap_desc hd;
+    memset(&hd, 0, sizeof hd);
+    hd.size = TEX_POOL_CHUNK;
+    hd.memory = GPU_MEM_GPU;
+    hd.flags = GPU_HEAP_SAMPLED_TEXTURES;   /* any heap tier */
+    return gpu_heap_create(s_rc_dev, &hd);
+}
+
+/* RSX_TEX_HEAPS_AHEAD=<n> (live; default 4 on Android, 0 elsewhere; at most
+ * 8): a worker thread keeps n texture heaps made ahead, and a texture that
+ * needs a new heap takes one of them instead of the frame waiting while one
+ * is made. On the Retroid (Mali-G77) making a 64 MB heap took 15 ms: 1-1's
+ * first frame of play made 2 (30 ms of its 98), the Nexus arrival 6 (91 ms).
+ * The worker makes one only in a quiet frame (one that took no new heap), at
+ * most one a frame: made while a load's frame uploaded, the driver held that
+ * frame up as long (Nexus arrival: heaps 95 -> 5 ms, texture views 4 -> 96).
+ * It starts at the first heap (the title screen's textures), so the first
+ * area's load finds n ready. Heaps are never released and every area takes
+ * several, so the spares are memory the game would take anyway, but for the
+ * last n. (Lowered live, the spares already made stay.) */
+#if defined(__ANDROID__)
+#define TEX_HEAPS_AHEAD_DEF 4
+#else
+#define TEX_HEAPS_AHEAD_DEF 0
+#endif
+#define TEX_HEAPS_AHEAD_MAX 8
+static struct {
+    SRWLOCK            lk;
+    CONDITION_VARIABLE cv;     /* the worker: one asked for, or stop */
+    CONDITION_VARIABLE out;    /* tex_heaps_ahead_stop: the worker has ended */
+    gpu_heap           spare[TEX_HEAPS_AHEAD_MAX];
+    int                n;      /* spares ready */
+    int                ask;    /* one asked for (tex_heaps_ahead_frame), until the worker has it made */
+    int                live;   /* the worker runs */
+    int                stop;   /* the device goes */
+    int                failed; /* no thread, or a heap could not be made: none made ahead again */
+} s_tha = { SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT };
+
+static int tex_heaps_ahead_want(void)
+{
+    static int want = -2;
+    PS3_KNOB(want, ps3_env_int("RSX_TEX_HEAPS_AHEAD", TEX_HEAPS_AHEAD_DEF));
+    return want <= 0 ? 0 : want < TEX_HEAPS_AHEAD_MAX ? want : TEX_HEAPS_AHEAD_MAX;
+}
+
+static DWORD WINAPI tex_heaps_ahead_worker(LPVOID arg)
+{
+    (void)arg;
+    AcquireSRWLockExclusive(&s_tha.lk);
+    while (!s_tha.stop) {
+        if (!s_tha.ask) {
+            SleepConditionVariableSRW(&s_tha.cv, &s_tha.lk, INFINITE, 0);
+            continue;
+        }
+        ReleaseSRWLockExclusive(&s_tha.lk);
+        const gpu_heap h = tex_heap_make();   /* (the GPU layer's heap table has its own lock) */
+        AcquireSRWLockExclusive(&s_tha.lk);
+        s_tha.ask = 0;
+        if (!GPU_VALID(h)) { s_tha.failed = 1; break; }   /* the render thread makes its own, as before */
+        if (s_tha.n < TEX_HEAPS_AHEAD_MAX) s_tha.spare[s_tha.n++] = h;   /* (else lost: it goes with the device) */
+    }
+    s_tha.live = 0;
+    ReleaseSRWLockExclusive(&s_tha.lk);
+    WakeAllConditionVariable(&s_tha.out);
+    return 0;
+}
+
+/* A heap made ahead, or none (id 0); the worker starts at the first call.
+ * Render thread. */
+static gpu_heap tex_heap_take(void)
+{
+    gpu_heap h = {0};
+    const int w = tex_heaps_ahead_want();
+    AcquireSRWLockExclusive(&s_tha.lk);
+    if (s_tha.n) h = s_tha.spare[--s_tha.n];
+    if (w && !s_tha.live && !s_tha.failed && !s_tha.stop) {
+        HANDLE th = CreateThread(NULL, 0, tex_heaps_ahead_worker, NULL, 0, NULL);
+        if (th) { CloseHandle(th); s_tha.live = 1; }
+        else s_tha.failed = 1;
+    }
+    ReleaseSRWLockExclusive(&s_tha.lk);
+    return h;
+}
+
+/* A frame's start (tex_stage_frame): after a quiet frame (quiet: the last
+ * one took no new heap), the worker makes one more if fewer than n are
+ * ready and it is not making one. Render thread. */
+static void tex_heaps_ahead_frame(int quiet)
+{
+    if (!quiet) return;
+    const int w = tex_heaps_ahead_want();
+    if (!w) return;
+    AcquireSRWLockExclusive(&s_tha.lk);
+    const int go = s_tha.live && !s_tha.stop && !s_tha.ask && s_tha.n < w;
+    if (go) s_tha.ask = 1;
+    ReleaseSRWLockExclusive(&s_tha.lk);
+    if (go) WakeConditionVariable(&s_tha.cv);
+}
+
+/* The device goes (rc_release_device): the worker ends, a heap it is making
+ * done first, and the spares are forgotten (gpu_destroy frees them). */
+static void tex_heaps_ahead_stop(void)
+{
+    AcquireSRWLockExclusive(&s_tha.lk);
+    s_tha.stop = 1;
+    WakeAllConditionVariable(&s_tha.cv);
+    while (s_tha.live) SleepConditionVariableSRW(&s_tha.out, &s_tha.lk, INFINITE, 0);
+    s_tha.n = 0;
+    s_tha.stop = s_tha.failed = 0;   /* (a device made again starts afresh) */
+    ReleaseSRWLockExclusive(&s_tha.lk);
+}
+
 static void tex_pool_put(int k, gpu_heap heap, u64 off)
 {
     if (s_tp_free_n[k] == s_tp_free_cap[k]) {
@@ -521,14 +639,13 @@ static int tex_pool_get(int k, gpu_heap* heap, u64* off, int* reused)
     }
     const u64 sz = TEX_POOL_MIN << k;
     if (!GPU_VALID(s_tp_chunk) || s_tp_chunk_off + sz > TEX_POOL_CHUNK) {
-        gpu_heap_desc hd;
-        memset(&hd, 0, sizeof hd);
-        hd.size = TEX_POOL_CHUNK;
-        hd.memory = GPU_MEM_GPU;
-        hd.flags = GPU_HEAP_SAMPLED_TEXTURES;   /* any heap tier */
-        const double th = perf_on() ? perf_now() : 0.0;
-        const gpu_heap nh = gpu_heap_create(s_rc_dev, &hd);
-        if (th > 0.0) s_tp_heap_s += perf_now() - th;
+        gpu_heap nh = tex_heap_take();
+        if (GPU_VALID(nh)) s_tp_heap_pre++;
+        else {
+            const double th = perf_on() ? perf_now() : 0.0;
+            nh = tex_heap_make();
+            if (th > 0.0) s_tp_heap_s += perf_now() - th;
+        }
         s_tp_heap_n++;
         if (!GPU_VALID(nh))
             return 0;

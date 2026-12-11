@@ -324,8 +324,9 @@ static void rf_slow_report(void)
     if (perf_on() && s_tup_s[7] > 0.0)
         fprintf(stderr, " | decode jobs' wait %.1f", s_tup_s[7] * 1000);   /* (RSX_TEX_JOBS: tdj_join) */
     if (s_tp_heap_n || s_ts_one_n)
-        fprintf(stderr, " | new texture heaps %u (%.1f ms), one-off staging buffers %u (%.1f MB)", s_tp_heap_n,
-                s_tp_heap_s * 1000, s_ts_one_n, (double)s_ts_one_bytes / 1048576.0);
+        fprintf(stderr, " | new texture heaps %u (%u made ahead; the others %.1f ms), one-off staging buffers %u"
+                        " (%.1f MB)", s_tp_heap_n, s_tp_heap_pre, s_tp_heap_s * 1000, s_ts_one_n,
+                (double)s_ts_one_bytes / 1048576.0);
     fprintf(stderr, "%c", 10);
 }
 
