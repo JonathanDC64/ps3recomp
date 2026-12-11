@@ -31,6 +31,7 @@
 #include "rsx_vp_decompiler.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
 static u32 rd_le(const u8* p)
@@ -279,9 +280,34 @@ int rsx_vp_decompile_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
         ucode, max_bytes, vtex_mask, 0, 0xFFFFu, out, out_size);
 }
 
+/* RSX_VF_LEAN (default 1 on Android, else 0): the fetch form's vertex
+ * shader reads the guest's bytes a word at a time, and decodes only the
+ * attributes the program reads. Same values; a tiled GPU's load/store unit
+ * does far fewer loads per vertex (Mali-G77: the fetch was over half the
+ * frame's GPU time). Off, the text is as before. */
+static int vf_lean(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("RSX_VF_LEAN");
+#if defined(__ANDROID__)
+        on = e ? atoi(e) != 0 : 1;
+#else
+        on = e ? atoi(e) != 0 : 0;
+#endif
+    }
+    return on;
+}
+
 int rsx_vp_decompile_fetch(const u8* ucode, u32 max_bytes, char* out, u32 out_size)
 {
-    return rsx_vp_decompile_impl(ucode, max_bytes, 0u, 2, 0xFFFFu, out, out_size);
+    u32 mask = 0xFFFFu;
+    if (vf_lean()) {   /* only the attributes it reads (all when that is not known) */
+        rsx_vp_input_analysis analysis;
+        if (rsx_vp_analyze_inputs(ucode, max_bytes, &analysis) >= 0 && analysis.exact)
+            mask = analysis.input_mask & 0xFFFFu;
+    }
+    return rsx_vp_decompile_impl(ucode, max_bytes, 0u, 2, mask, out, out_size);
 }
 
 int rsx_vp_decompile_compact_ex(
@@ -582,13 +608,31 @@ static int rsx_vp_decompile_impl(
             "struct VSInput { uint vid:SV_VertexID; };\n"
             "ByteAddressBuffer vf_raw : register(t20);\n"
             "cbuffer VFDraw : register(b2) { uint vf_desc; };\n"
-            "uint vf_b8(uint a) { return (vf_raw.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }\n"
+            "uint vf_b8(uint a) { return (vf_raw.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }\n");
+        if (vf_lean())
+            /* The same bytes, a word at a time: one load for a value inside
+             * a word, two for one across words (vf_lean). */
+            emit(&o,
+            "uint vf_be16(uint a) {\n"
+            "    uint s = (a & 3u) * 8u, w = vf_raw.Load(a & ~3u), lo;\n"
+            "    [branch] if (s == 24u) lo = vf_raw.Load((a & ~3u) + 4u) & 0xFFu;\n"
+            "    else lo = (w >> (s + 8u)) & 0xFFu;\n"
+            "    return (((w >> s) & 0xFFu) << 8) | lo;\n"
+            "}\n"
+            "uint vf_be32(uint a) {\n"
+            "    uint s = (a & 3u) * 8u, w = vf_raw.Load(a & ~3u);\n"
+            "    [branch] if (s != 0u) w = (w >> s) | (vf_raw.Load((a & ~3u) + 4u) << (32u - s));\n"
+            "    return (w >> 24) | ((w >> 8) & 0xFF00u) | ((w << 8) & 0xFF0000u) | (w << 24);\n"
+            "}\n");
+        else
+            emit(&o,
             "uint vf_be16(uint a) { return (vf_b8(a) << 8) | vf_b8(a + 1u); }\n"
             "uint vf_be32(uint a) {\n"
             "    uint w = ((a & 3u) == 0u) ? vf_raw.Load(a)\n"
             "           : (vf_b8(a) | (vf_b8(a + 1u) << 8) | (vf_b8(a + 2u) << 16) | (vf_b8(a + 3u) << 24));\n"
             "    return (w >> 24) | ((w >> 8) & 0xFF00u) | ((w << 8) & 0xFF0000u) | (w << 24);\n"
-            "}\n"
+            "}\n");
+        emit(&o,
             "float4 vf_fetch(uint k, uint vid) {\n"
             "    uint4 d = vf_raw.Load4(vf_desc + k * 32u);\n"
             "    float4 r = asfloat(vf_raw.Load4(vf_desc + k * 32u + 16u));\n"
@@ -673,7 +717,17 @@ static int rsx_vp_decompile_impl(
     }
 
     emit(&o, "VSOutput main(VSInput input) {\n");
-    if (compact_inputs == 2) {
+    if (compact_inputs == 2 && (input_mask & 0xFFFFu) != 0xFFFFu) {   /* (vf_lean) */
+        emit(&o,
+            "    float4 v[16];\n"
+            "    [unroll] for (uint _k = 0u; _k < 16u; _k++) v[_k] = float4(0, 0, 0, 1);\n");
+        for (u32 attr = 0; attr < 16; attr++) {
+            if (!(input_mask & (1u << attr))) continue;
+            char assignment[64];
+            snprintf(assignment, sizeof(assignment), "    v[%u] = vf_fetch(%uu, input.vid);\n", attr, attr);
+            emit(&o, assignment);
+        }
+    } else if (compact_inputs == 2) {
         emit(&o,
             "    float4 v[16];\n"
             "    [unroll] for (uint _k = 0u; _k < 16u; _k++) v[_k] = vf_fetch(_k, input.vid);\n");
