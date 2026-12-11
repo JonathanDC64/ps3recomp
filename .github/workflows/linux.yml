@@ -866,6 +866,10 @@ jobs:
           /tmp/test_rsx_fg_auto
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -UNDEBUG -I libs/video/rsxcore -o /tmp/test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c
           /tmp/test_rsx_up_rules
+          # The present hold (gpu_present_hold.h): interval 2-4's present times where no present can be waited
+          # for (Android). Header only, numbers only.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -UNDEBUG -I libs/video/gpu -o /tmp/test_present_hold libs/video/tests/test_present_hold.c
+          /tmp/test_present_hold
 
       # The Win32 shim every POSIX host runs the runtime through: interlocked
       # widths and return conventions, SRW/CS/condition variables, events,
