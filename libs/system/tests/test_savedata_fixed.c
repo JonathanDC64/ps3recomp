@@ -1,6 +1,7 @@
 /* clang -std=gnu17 -I include libs/system/tests/test_savedata_fixed.c
  * -Wl,-dead_strip -o /tmp/test_savedata_fixed && /tmp/test_savedata_fixed */
 #include "../cellSaveData.c"
+#include "../../../runtime/memory/vm_local.c"   /* vm.h's guarded-page touch (vm_guarded_pages, RSX local's range) */
 #include <assert.h>
 uint8_t* vm_base;
 uint32_t ppu_vm_size;
