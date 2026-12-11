@@ -1001,14 +1001,10 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
             }
         }
     }
-    const double sc_t0 = perf_on() ? perf_now() : 0.0;
-    gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
-    if (sc_t0 > 0.0) s_perf_pm_sc += perf_now() - sc_t0;
-    if (!GPU_VALID(pb)) {
-        static int _e2=0; if (_e2 < 16 && ++_e2)
-            printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr, sc_msg("?"));
-        return vp_fp_insert(&key);
-    }
+    /* PSO_JOBS_PS (rsxc_fp.inc): in the pre-pass, the batch's job compiles it (pb none until below) */
+    const int ps_late = s_psj_defer && !key.mv && !vlay && psj_ps_on();
+    gpu_shader pb = {0};
+    if (!ps_late && !vp_fp_ps(&pb, hlsl, fp_addr)) return vp_fp_insert(&key);
 
     gpu_pipeline_desc pd;
     vp_fp_desc(&pd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
@@ -1064,7 +1060,12 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         if (!mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) sc_shader_drop(&pb);
         return k_rc_no_pipe;
     }
-    if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
+    if (ps_late) {   /* (the batch full: compiled and built now, as before) */
+        if ((s_psj_last = psj_add(&pd, pb, hlsl, &rec, &key)) >= 0) return k_rc_no_pipe;
+        if (!vp_fp_ps(&pb, hlsl, fp_addr)) return vp_fp_insert(&key);
+        pd.ps = pb;
+    } else if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, NULL, &rec, &key)) >= 0)
+        return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);
     if (perf_on()) { s_perf_cpso += perf_now() - cp_t0; s_perf_cpso_n++; }

@@ -205,19 +205,30 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
  * when it has not), and on a first start a camera turn brings tens at once:
  * 32 in one Tutorial frame took 55 ms in a row. The frames are the same,
  * since every pipeline exists before the draw loop records anything either
- * way; only the wait is shorter. The decompile and the shader cache stay on
- * the render thread (guest memory, static buffers); the workers build the
- * pipeline, load it from the library or store it there, and add it to the
- * manifest (pso_create_cached). Step C3b: a job holds a gpu_pipeline_desc;
- * its vertex shader (the VS cache's, or vp_vs_shader) and the uvclamp GS are
- * never freed while a batch builds, and its pixel shader is its own, freed in
- * psj_finish once the pipeline is made (gpu_pipeline_create is
- * thread-safe). */
+ * way; only the wait is shorter. The decompile stays on the render thread
+ * (guest memory); the workers compile the pixel shader through the shader
+ * cache (PSO_JOBS_PS below), build the pipeline, load it from the library or
+ * store it there, and add it to the manifest (pso_create_cached). Step C3b: a
+ * job holds a gpu_pipeline_desc; its vertex shader (the VS cache's, or
+ * vp_vs_shader) and the uvclamp GS are never freed while a batch builds, and
+ * its pixel shader is its own, freed in psj_finish once the pipeline is made
+ * (gpu_pipeline_create is thread-safe).
+ *
+ * PSO_JOBS_PS (live; default 1; 0 = on the render thread, as before): the
+ * job takes the pixel shader's text and compiles it itself, as the
+ * background builder's jobs do (rsxc_fp.inc's mvb_worker). On the Retroid
+ * (Mali-G77) the shader cache's load and the module took about a quarter
+ * of a millisecond a pipeline, on the render thread one after another: 28 ms
+ * of the Nexus arrival's frame (103 pipelines). A text that does not
+ * compile leaves the entry without a pipeline, as before (its draws are
+ * skipped). */
 #define PSJ_MAX 256
 #define PSJ_THREADS_MAX 15
 typedef struct {
     gpu_pipeline_desc pd;
     gpu_shader ps;                      /* the job's own, freed in psj_finish */
+    char* hlsl;                         /* PSO_JOBS_PS: ps's text, compiled by the job (pd.ps then), else NULL */
+    size_t hlsl_n;
     gm_rec rec;                         /* step P3S: its neutral manifest record (pso_create_cached) */
     int entry;                          /* its VPFPEntry */
     gpu_pipeline pso;
@@ -260,7 +271,18 @@ static void psj_take(LONG n)
     for (LONG i; (i = InterlockedIncrement(&s_psj_next) - 1) < n; ) {
         PsjJob* j = &s_psj[i];
         memcpy(t_pso_what, j->what, sizeof t_pso_what);
-        j->pso = pso_create_cached(&j->pd, &j->rec);
+        if (j->hlsl) {   /* (PSO_JOBS_PS: its pixel shader first; none if it fails) */
+            j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
+            j->pd.ps = j->ps;
+            if (!GPU_VALID(j->ps)) {
+                static volatile LONG said;
+                if (InterlockedIncrement(&said) <= 16)
+                    printf("[FP] PS compile FAIL (%s): %s\n", j->what, sc_msg("?"));
+            }
+            free(j->hlsl);
+            j->hlsl = NULL;
+        }
+        j->pso = GPU_VALID(j->pd.ps) ? pso_create_cached(&j->pd, &j->rec) : k_rc_no_pipe;
         if (InterlockedDecrement(&s_psj_left) == 0) {
             AcquireSRWLockExclusive(&s_psjp.lk);   /* the render thread waits or has not looked yet */
             ReleaseSRWLockExclusive(&s_psjp.lk);
@@ -288,24 +310,58 @@ static DWORD WINAPI psj_worker(LPVOID arg)
 
 /* vp_get_fp_pso in the pre-pass, on a miss: the key goes into the cache as
  * pending and the pipeline into this frame's batch, which takes the caller's
- * ps (pd's pixel shader), with its record (rec). The entry's index, or -1
- * (full: build it now). */
-static int psj_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key)
+ * ps (pd's pixel shader), or with hlsl its text to compile (PSO_JOBS_PS; ps
+ * none then), with its record (rec). The entry's index, or -1 (full: build
+ * it now). */
+static int psj_add(const gpu_pipeline_desc* pd, gpu_shader ps, const char* hlsl, const gm_rec* rec,
+                   const VPFPEntry* key)
 {
     if (s_psj_n >= PSJ_MAX) return -1;
+    char* text = NULL;
+    size_t tn = 0;
+    if (hlsl) {
+        tn = strlen(hlsl);
+        if (!(text = (char*)malloc(tn + 1))) return -1;
+        memcpy(text, hlsl, tn + 1);
+    }
     const int at = s_d3d.vp_fp_n;
     VPFPEntry e = *key;
     e.pso = k_rc_no_pipe; e.pending = 1;
     vp_fp_insert(&e);
-    if (s_d3d.vp_fp_n != at + 1) return -1;   /* the cache could not grow */
+    if (s_d3d.vp_fp_n != at + 1) { free(text); return -1; }   /* the cache could not grow */
     PsjJob* j = &s_psj[s_psj_n++];
     j->pd = *pd;
     j->ps = ps;
+    j->hlsl = text;
+    j->hlsl_n = tn;
     j->rec = *rec;
     memcpy(j->what, t_pso_what, sizeof j->what);
     j->entry = at;
     j->pso = k_rc_no_pipe;
     return at;
+}
+
+/* PSO_JOBS_PS (above): whether the pre-pass's batch compiles its pixel
+ * shaders. */
+static int psj_ps_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("PSO_JOBS_PS", 1));
+    return on != 0;
+}
+
+/* vp_get_fp_pso's pixel shader on the render thread: compiled from hlsl
+ * into *pb, timed for the slow-frame line. 0 (said) if it did not
+ * compile. */
+static int vp_fp_ps(gpu_shader* pb, const char* hlsl, u32 fp_addr)
+{
+    const double t0 = perf_on() ? perf_now() : 0.0;
+    *pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
+    if (t0 > 0.0) s_perf_pm_sc += perf_now() - t0;
+    if (GPU_VALID(*pb)) return 1;
+    static int said = 0;
+    if (said < 16 && ++said) printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr, sc_msg("?"));
+    return 0;
 }
 
 /* End of the draw pre-pass: build the batch, then give its pipelines to
