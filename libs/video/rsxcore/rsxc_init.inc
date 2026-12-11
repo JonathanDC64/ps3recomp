@@ -473,7 +473,8 @@ static int init_d3d12(u32 width, u32 height)
           u32 sh = 22;   /* 4 MB, up to the power of two at or below mb */
           while (sh < 30 && (2u << sh) <= ((u32)mb << 20)) sh++;
           s_vf_shift = sh;
-          s_vf_cap = rc_arena_init(&s_vf, "vf_buf", GPU_USE_RAW, 1ull << sh, 1, (1u << 30) >> sh)
+          s_vf_cap = rc_arena_init(&s_vf, "vf_buf", GPU_USE_RAW | (vraw_on() ? GPU_USE_VERTEX : 0u),
+                                   1ull << sh, 1, (1u << 30) >> sh)
                    ? 1u << sh : 0;
           s_vf.ahead = 7;   /* (a chunk is big: one ahead only for a frame near the end of the last) */ }
 

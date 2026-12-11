@@ -625,6 +625,16 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     }
     if (!GPU_VALID(vsb)) { vsb = s_d3d.vp_vs_shader; vs_idx = -1; }
     if (!GPU_VALID(vsb)) return k_rc_no_pipe;
+    /* RSX_VRAW: the fetch pipeline's variant whose vertex shader takes the
+     * guest's bytes from vertex buffers (the VS entry's vsr) in the layout
+     * s_fp_vlay names. None for the clamp forms, twins and background
+     * variants: the caller then draws with the pipeline. */
+    const u32 vlay = s_fp_vlay;
+    if (vlay) {
+        if (uvclamp || mv || (fxv & FXV_PCF) || vs_idx < 0 || !s_d3d.vp_vs[vs_idx].fetch ||
+            !GPU_VALID(s_d3d.vp_vs[vs_idx].vsr) || vlay >= s_vrl_n) return k_rc_no_pipe;
+        vsb = s_d3d.vp_vs[vs_idx].vsr;
+    }
 
     /* SET_SHADER_PROGRAM low bits = location+1 (same as textures): 1 = LOCAL
      * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP). */
@@ -660,6 +670,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
     key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv; key.fxv = fxv;
     key.mv = mv != 0;
+    key.vlay = vlay;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
       /* RSX_SHADOW_SOFT: a soft-edge variant still building in the background
@@ -991,8 +1002,15 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         pd.rt_format[pd.nrt] = GPU_FORMAT_R16G16_FLOAT;
         pd.nrt++;
     }
-    /* (Not the twins: the index and the manifest name today's pipelines.) */
-    if (!key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
+    if (vlay)   /* RSX_VRAW: the vertex buffers' layout and the shader's decode kinds */
+        for (int k = 0; k < GPU_MAX_VERTEX_ATTRS && k < 16; k++) {
+            pd.vraw_stride[k] = s_vrl[vlay].stride[k];
+            pd.vraw_fmt[k] = s_vrl[vlay].fmt[k];
+            pd.vraw_kind[k] = s_vrl[vlay].kind[k];
+        }
+    /* (Not the twins or RSX_VRAW's variants: the index and the manifest name
+     * today's pipelines.) */
+    if (!key.mv && !vlay && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask,
                        GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv, fxv);
     s_fp_vs4 = (int)key.vs4;
@@ -1001,7 +1019,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * none). */
     gm_rec rec;
     memset(&rec, 0, sizeof rec);
-    if (s_gm_on && !key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+    if (s_gm_on && !key.mv && !vlay && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
         const VPVSEntry* const ve = &s_d3d.vp_vs[vs_idx];
         rec.vs_key = key.vs4 ? ve->vs4_key : ve->vs_key;
         rec.ps_key = rsxc_shader_key(1, hlsl);

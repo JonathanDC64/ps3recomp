@@ -76,6 +76,12 @@ int rsx_vp_decompile_compact_ex(
  * attribute records (cbuffer b2: their offset). See the preamble it emits. */
 int rsx_vp_decompile_fetch(const u8* ucode, u32 max_bytes, char* out, u32 out_size);
 
+/* Raw-input variant (Vulkan, RSX_VRAW): the attributes it reads arrive as
+ * uint4 vertex inputs holding the guest's bytes, decoded by specialization
+ * constant (see the preamble it emits). *mask_out: the inputs it declares. */
+int rsx_vp_decompile_raw(const u8* ucode, u32 max_bytes, char* out, u32 out_size, u32* mask_out);
+u32 rsx_vp_raw_mask(const u8* ucode, u32 max_bytes);   /* rsx_vp_decompile_raw's *mask_out */
+
 /* Mnemonics for the vector / scalar opcode fields ("?" if unknown). */
 const char* rsx_vp_vec_name(u32 op);
 const char* rsx_vp_sca_name(u32 op);

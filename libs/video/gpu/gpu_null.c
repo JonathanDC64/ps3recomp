@@ -1736,7 +1736,7 @@ static uint64_t pipe_name(gpu_null_device* nd, const gpu_pipeline_desc* desc)
     gpu_pipeline_desc c;
     memcpy(&c, desc, sizeof c);
     c.layout.id = c.vs.id = c.gs.id = c.ps.id = 0;
-    uint64_t h = gpu_null_fnv(GPU_NULL_FNV_BASIS, &c, sizeof c);
+    uint64_t h = gpu_null_fnv(GPU_NULL_FNV_BASIS, &c, gpu_pipeline_desc_name_bytes(&c));
     const gpu_shader sh[3] = { desc->vs, desc->gs, desc->ps };
     for (int k = 0; k < 3; k++) {
         const uint64_t s = slot_valid(&nd->shader_slots, sh[k].id) ? nd->shader[NL_IDX(sh[k].id)].hash : 0;

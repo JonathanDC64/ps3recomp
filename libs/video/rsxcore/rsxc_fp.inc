@@ -191,7 +191,7 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->cull == k->cull && q->depth == k->depth &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
             q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv &&
-            q->mv == k->mv)
+            q->mv == k->mv && q->vlay == k->vlay)
             return q;
     }
     return NULL;

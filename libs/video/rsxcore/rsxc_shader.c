@@ -1150,9 +1150,12 @@ static int vp_vs_text(const rsxc_vs_program* vp, int fetch, char* hlsl, u32 cap,
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
     extern int rsx_vp_decompile_fetch(const uint8_t*, u32, char*, u32);
+    extern int rsx_vp_decompile_raw(const uint8_t*, u32, char*, u32, u32*);
     const u8* vuc = vp->code;
     const u32 vlen = vp->vlen;
-    int ni = fetch ? rsx_vp_decompile_fetch(vuc, vlen, hlsl, cap)
+    /* fetch 3: the raw-input form (RSX_VRAW) */
+    int ni = fetch == 3 ? rsx_vp_decompile_raw(vuc, vlen, hlsl, cap, NULL)
+           : fetch ? rsx_vp_decompile_fetch(vuc, vlen, hlsl, cap)
                    : rsx_vp_decompile(vuc, vlen, hlsl, cap);
     if (ni <= 0) return ni;
     /* VP_BYPASS=1: replace the guest transform with a direct map of attribute 0

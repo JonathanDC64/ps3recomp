@@ -533,7 +533,7 @@ static uint64_t kept_key(const gpu_pipeline_desc* desc, const uint64_t code[3])
     gpu_pipeline_desc k;
     memcpy(&k, desc, sizeof k);
     k.vs.id = k.gs.id = k.ps.id = 0;
-    uint64_t h = fnv_more(1469598103934665603ull, &k, sizeof k);
+    uint64_t h = fnv_more(1469598103934665603ull, &k, gpu_pipeline_desc_name_bytes(&k));
     h = fnv_more(h, code, 3 * sizeof code[0]);
     return h ? h : 1u;
 }
@@ -589,6 +589,7 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     VkPipelineCache cache;
     uint32_t vs_in = ~0u, ps_out = 0, ps_st = 0, ps_nwords = 0;   /* (step VC1) */
     const uint32_t* ps_words = NULL;
+    uint32_t vs_st = 0;   /* (RSX_VRAW: the vertex shader's specialization) */
     uint64_t code[3] = {0, 0, 0};   /* (kept_key) */
     memset(st, 0, sizeof st);
     gpu_vk_lock(&dd->lock);
@@ -605,7 +606,10 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
         st[nst].stage = stage[k];
         st[nst].module = s->module;
         st[nst].pName = s->entry;   /* (kept: shader_destroy waits for no pipeline_create) */
-        if (k == 0) vs_in = s->in_mask;
+        if (k == 0) {
+            vs_in = s->in_mask;
+            vs_st = nst;
+        }
         if (k == 2) {
             ps_out = s->out_mask;
             ps_words = s->words;   /* (kept, as the entry is) */
@@ -665,6 +669,53 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
         vi.pVertexBindingDescriptions = &vb;
         vi.vertexAttributeDescriptionCount = na;
         vi.pVertexAttributeDescriptions = va;
+    }
+    /* A raw vertex input (gpu.h's vraw_*): binding k for the shader's input
+     * k, the guest's bytes as unsigned integers, and the kinds as the vertex
+     * shader's specialization constants 0-15 (it decodes them itself). */
+    VkVertexInputBindingDescription vbr[GPU_MAX_VERTEX_ATTRS];
+    VkSpecializationMapEntry spec_e[GPU_MAX_VERTEX_ATTRS];
+    uint32_t spec_v[GPU_MAX_VERTEX_ATTRS];
+    VkSpecializationInfo spec;
+    if (!desc->vertex.count && gpu_pipeline_desc_name_bytes(desc) == sizeof *desc) {
+        static const VkFormat fmt8[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT,
+                                         VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_UINT};
+        static const VkFormat fmt16[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT,
+                                          VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_UINT};
+        static const VkFormat fmt32[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT,
+                                          VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT};
+        uint32_t na = 0;
+        for (uint32_t k = 0; k < GPU_MAX_VERTEX_ATTRS; k++) {
+            spec_e[k].constantID = k;
+            spec_e[k].offset = k * 4u;
+            spec_e[k].size = 4;
+            spec_v[k] = desc->vraw_kind[k];
+            if (!((vs_in >> k) & 1u)) continue;
+            const uint32_t f = desc->vraw_fmt[k], bytes = f >> 4, n = f & 15u;
+            VkFormat vf = VK_FORMAT_R32G32B32A32_UINT;
+            if (f) {
+                if (n < 1 || n > 4) return r;
+                vf = bytes == 1 ? fmt8[n] : bytes == 2 ? fmt16[n] : bytes == 4 ? fmt32[n] : VK_FORMAT_UNDEFINED;
+                if (vf == VK_FORMAT_UNDEFINED) return r;
+            }
+            vbr[na].binding = k;
+            vbr[na].stride = f ? desc->vraw_stride[k] : 0u;
+            vbr[na].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+            va[na].location = k;
+            va[na].binding = k;
+            va[na].format = vf;
+            va[na].offset = 0;
+            na++;
+        }
+        vi.vertexBindingDescriptionCount = na;
+        vi.pVertexBindingDescriptions = vbr;
+        vi.vertexAttributeDescriptionCount = na;
+        vi.pVertexAttributeDescriptions = va;
+        spec.mapEntryCount = GPU_MAX_VERTEX_ATTRS;
+        spec.pMapEntries = spec_e;
+        spec.dataSize = sizeof spec_v;
+        spec.pData = spec_v;
+        st[vs_st].pSpecializationInfo = &spec;
     }
     VkPipelineInputAssemblyStateCreateInfo ia;
     memset(&ia, 0, sizeof ia);
