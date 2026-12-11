@@ -756,7 +756,9 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * run while the title re-patched them per material (Demon's Souls's level
      * surfaces drew black or saturated). The cube mask goes to the decompiler
      * so cube units are declared and sampled as cubes. */
+    const double dec_t0 = perf_on() ? perf_now() : 0.0;
     int n = fp_build_hlsl(vm_base + off, exp32, cube_mask, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1);
+    if (dec_t0 > 0.0) s_perf_pm_dec += perf_now() - dec_t0;
     if (n <= 0) return vp_fp_insert(&key);
     /* FP_LIST=1: every program the title actually compiles, with its size. A
      * fragment program that hangs the GPU shows up here as an implausible
@@ -996,7 +998,9 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
             }
         }
     }
+    const double sc_t0 = perf_on() ? perf_now() : 0.0;
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
+    if (sc_t0 > 0.0) s_perf_pm_sc += perf_now() - sc_t0;
     if (!GPU_VALID(pb)) {
         static int _e2=0; if (_e2 < 16 && ++_e2)
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr, sc_msg("?"));

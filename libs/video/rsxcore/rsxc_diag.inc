@@ -278,14 +278,15 @@ static long long s_rf_entry_qpc = 0;
 #define RF_CPS 10
 static long long s_rf_cp[RF_CPS];
 /* With PERF=1, the draw pre-pass split: texture uploads, SRVs, pipeline
- * lookups and creation, shader compiles (ms) and counts. */
-static double s_rf_pp[6], s_rf_pp0[6]; static int s_rf_ppn[3], s_rf_ppn0[3];
+ * lookups and creation, shader compiles (ms) and counts; of the lookups
+ * that missed, the decompile and the pixel shader. */
+static double s_rf_pp[8], s_rf_pp0[8]; static int s_rf_ppn[3], s_rf_ppn0[3];
 static void rf_pp_snap(double* d, int* n)
 {
     gpu_sc_stats sc;   /* the shader compiles: the compile service's counters */
     gpu_sc_stats_take(&sc, 0);
     d[0] = s_perf_tex; d[1] = s_perf_srv; d[2] = s_perf_pso; d[3] = s_perf_cpso;
-    d[4] = sc.compile_s; d[5] = s_perf_pmiss;
+    d[4] = sc.compile_s; d[5] = s_perf_pmiss; d[6] = s_perf_pm_dec; d[7] = s_perf_pm_sc;
     n[0] = s_perf_ntex; n[1] = s_perf_cpso_n; n[2] = sc.compiles;
 }
 #define RF_CP(i) do { LARGE_INTEGER _c; QueryPerformanceCounter(&_c); s_rf_cp[i] = _c.QuadPart; } while (0)
@@ -310,12 +311,14 @@ static void rf_slow_report(void)
         prev = s_rf_cp[i];
     }
     if (perf_on())
-        fprintf(stderr, " | pre-pass: tex %.1f (%d) srv %.1f pso %.1f create-pso %.1f (%d) fxc %.1f (%d) miss %.1f",
+        fprintf(stderr, " | pre-pass: tex %.1f (%d) srv %.1f pso %.1f create-pso %.1f (%d) fxc %.1f (%d) miss %.1f"
+                        " (decompile %.1f, pixel shader %.1f)",
                 (s_rf_pp[0] - s_rf_pp0[0]) * 1000, s_rf_ppn[0] - s_rf_ppn0[0],
                 (s_rf_pp[1] - s_rf_pp0[1]) * 1000, (s_rf_pp[2] - s_rf_pp0[2]) * 1000,
                 (s_rf_pp[3] - s_rf_pp0[3]) * 1000, s_rf_ppn[1] - s_rf_ppn0[1],
                 (s_rf_pp[4] - s_rf_pp0[4]) * 1000, s_rf_ppn[2] - s_rf_ppn0[2],
-                (s_rf_pp[5] - s_rf_pp0[5]) * 1000);
+                (s_rf_pp[5] - s_rf_pp0[5]) * 1000, (s_rf_pp[6] - s_rf_pp0[6]) * 1000,
+                (s_rf_pp[7] - s_rf_pp0[7]) * 1000);
     if (perf_on() && s_tup_n)
         fprintf(stderr, " | uploads %u (%u new, %.1f MB): before %.1f create %.1f staging %.1f decode %.1f"
                         " (bc %.1f) record %.1f view+sum %.1f",
