@@ -550,6 +550,12 @@ static void index_resolve(void)
     free(s_fk); s_fk = NULL; s_fk_n = s_fk_cap = 0;
 }
 
+/* 1 from a list this process's renderer takes until the pass has handed it over (thread_done; a pass that
+ * stops before that is reset, rsx_shader_precompile_reset), so the renderer's start hold can wait for a list
+ * that is still coming (rsx_shader_precompile_rows_pending). */
+static volatile long s_rows_pending;
+int rsx_shader_precompile_rows_pending(void) { return s_rows_pending != 0; }
+
 int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
 {
     if (s_nhandles) return 0;   /* started */
@@ -596,6 +602,9 @@ int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
     }
     s_rows_hash = s_nrows ? text_hash(rows, len) : 0;
     s_index_only = s_nrows && index_only;
+#if defined(PS3RECOMP_RSX_HAL)
+    s_rows_pending = s_nrows && taken;
+#endif
     return (int)s_nrows;
 }
 
@@ -618,9 +627,31 @@ int rsx_shader_precompile_index_built(const char* rows, size_t len)
     FILE* f = fopen(path, "rb");
     if (!f) return 0;
     unsigned long long h = 0;
-    const int ok = fscanf(f, "%llx", &h) == 1;
+    char lib[128] = "";   /* (after the hash: the library the rows went into, rsxc_pipeline.inc) */
+    const int got = fscanf(f, "%llx %127s", &h, lib);
     fclose(f);
-    return ok && h == text_hash(rows, len);
+    if (got < 1 || h != text_hash(rows, len)) return 0;
+#if defined(PS3RECOMP_RSX_HAL_SPV) && defined(PS3RECOMP_RSX_HAL_VULKAN) && \
+    (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+    /* The Vulkan renderer keeps one library file per driver and GPU, and opens it after this check (which its
+     * start deletes the mark for when the file is new: too late for this pass). So the rows count as built only
+     * into the file this device's renderer will open, and only while it is there: after a driver update, or a
+     * mark without a file (an older build's), the list is built again; over a library that has its pipelines
+     * that took 2 s on a Mali-G77 (3765 rows), where a skipped list left a play session of first-draw waits. */
+    if (s_sink == &s_sink_spv) {
+        extern const char* rsxc_vk_lib_file(void);   /* (rsxcore/rsxc_vk.c: once the probe made a device) */
+        const char* mine = rsxc_vk_lib_file();
+        if (mine) {
+            if (got < 2 || strcmp(lib, mine)) return 0;
+            char lp[MAX_PATH + 160];
+            snprintf(lp, sizeof lp, "%s/gpu/vulkan/%s", dir, mine);
+            FILE* l = fopen(lp, "rb");
+            if (!l) return 0;
+            fclose(l);
+        }
+    }
+#endif
+    return 1;
 }
 
 /* The last thread out tells the backend the index is complete (a stopped
@@ -634,6 +665,7 @@ static void thread_done(void)
         QueryPerformanceCounter(&s_t1);
 #endif
         if (s_nrows) rsx_d3d12_pso_index_ready(s_cancel ? 0 : s_rows_hash);
+        s_rows_pending = 0;
     }
 }
 
@@ -829,6 +861,7 @@ void rsx_shader_precompile_reset(void)
     free(s_rows);
     s_rows = NULL; s_nrows = s_rows_found = 0;
     s_rows_hash = 0; s_index_only = 0;
+    s_rows_pending = 0;
     memset(&s_conv, 0, sizeof s_conv);
     memset(s_alt, 0, sizeof s_alt);
     s_nalt = 0;
@@ -852,6 +885,7 @@ int  rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
     return 0;
 }
 int  rsx_shader_precompile_index_built(const char* rows, size_t len) { (void)rows; (void)len; return 0; }
+int  rsx_shader_precompile_rows_pending(void) { return 0; }
 int  rsx_shader_precompile_start(int threads) { (void)threads; return -1; }
 void rsx_shader_precompile_get(rsx_shader_precompile_stats* st) { if (st) { static const rsx_shader_precompile_stats z; *st = z; } }
 float rsx_shader_precompile_fraction(void) { return 1.0f; }

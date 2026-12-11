@@ -161,6 +161,8 @@ static void rc_vk_probe_lock(void)
     while (InterlockedCompareExchange(&s_rc_vk_probe_busy, 1, 0) != 0) Sleep(1);
 }
 static void rc_vk_probe_unlock(void) { InterlockedExchange(&s_rc_vk_probe_busy, 0); }
+/* The pipeline library's file (below), named as soon as a device is made here: rsxc_vk_lib_file. */
+static const char* rc_be_lib_file(gpu_device* d);
 
 /* The device, once the spv target is there to give it shaders. Step V6: the
  * start's steps it tells apart: shaders (no spv target), loader (no Vulkan
@@ -196,6 +198,7 @@ static gpu_device* rc_be_create(const gpu_device_desc* dd)
     if (d) {
         gpu_sc_spv_set_options(rc_vk_spv_opts(d, 1));
         s_rc_vk_opts_known = 1;
+        (void)rc_be_lib_file(d);
     }
     rc_vk_probe_unlock();
     return d;
@@ -228,6 +231,7 @@ int rsxc_vk_spv_probe(void)
             gpu_device* const d = gpu_vk_create(&dn);
             if (d) {
                 const unsigned opts = rc_vk_spv_opts(d, 0);
+                (void)rc_be_lib_file(d);   /* (the pass's list check: rsxc_vk_lib_file) */
                 gpu_destroy(d);
                 gpu_sc_spv_set_options(opts);
                 s_rc_vk_opts_known = 1;
@@ -326,19 +330,31 @@ static const int rc_be_dlss = 0;
  * step P3S: the start builds the neutral manifest's records and the
  * pipeline index's rows into the cache (rsxc_psolib.inc). */
 static const char rc_be_lib_dir[] = "vulkan";
+static char s_rc_vk_lib_name[96];
 static const char* rc_be_lib_file(gpu_device* d)
 {
-    static char name[96];
+    char* const name = s_rc_vk_lib_name;
+    const size_t cap = sizeof s_rc_vk_lib_name;
     if (!name[0]) {
         gpu_adapter_info ai;
         memset(&ai, 0, sizeof ai);
         gpu_adapter(d, &ai);
-        int n = snprintf(name, sizeof name, "%04x_%04x_%08x_", ai.vendor, ai.device, (unsigned)ai.driver_version);
-        for (int i = 0; i < 16 && n > 0 && n + 2 < (int)sizeof name; i++)
-            n += snprintf(name + n, sizeof name - (size_t)n, "%02x", ai.uuid[i]);
-        snprintf(name + n, sizeof name - (size_t)n, ".vkpc");
+        int n = snprintf(name, cap, "%04x_%04x_%08x_", ai.vendor, ai.device, (unsigned)ai.driver_version);
+        for (int i = 0; i < 16 && n > 0 && n + 2 < (int)cap; i++)
+            n += snprintf(name + n, cap - (size_t)n, "%02x", ai.uuid[i]);
+        snprintf(name + n, cap - (size_t)n, ".vkpc");
     }
     return name;
+}
+/* The start's shader pass (rsx_shader_precompile_index_built): the file of the library this device's renderer
+ * opens, once a device was made here (the pass's probe, rsxc_vk_spv_probe, or the renderer's); NULL before. A
+ * driver update names another file, and the renderer opens it only after the pass has looked at the list's mark. */
+const char* rsxc_vk_lib_file(void)
+{
+    rc_vk_probe_lock();   /* (named under it, by either) */
+    const int known = s_rc_vk_lib_name[0] != 0;
+    rc_vk_probe_unlock();
+    return known ? s_rc_vk_lib_name : NULL;
 }
 
 /* The shaders: the compile service's spv target. A compile (sc_compile)

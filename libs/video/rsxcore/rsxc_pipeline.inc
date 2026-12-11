@@ -284,6 +284,7 @@ static volatile LONG s_pxb_next, s_pxb_built, s_pxb_had, s_pxb_failed;
 static int           s_pxb_started;
 static double        s_pxb_t0;
 
+extern int rsx_shader_precompile_rows_pending(void);   /* (rsx_shader_precompile.h: the start hold, pso_hold) */
 static void rc_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
                              u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth)
 {
@@ -445,10 +446,12 @@ static DWORD WINAPI pxi_build_thread(LPVOID gs_id)
                s_pxb_built, s_pxb_had, s_pxb_failed, s_pxb_n, 1000.0 * (perf_now() - s_pxb_t0));
         pxi_why_print(s_pxb_why, "pipeline index", s_pxb_failed);
         if (done == s_pxb_n && s_pxb_hash && !(s_rc_dev->caps.bits & GPU_CAP_PIPELINES_KEPT)) {
-            char path[MAX_PATH + 32], txt[24];
+            char path[MAX_PATH + 32], txt[160];
             pso_lib_path(path, sizeof path, "index.built");   /* (the GPU layer's library's own) */
-            pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx\n",
-                                                       (unsigned long long)s_pxb_hash));
+            /* The list's hash, and the library it went into: on Vulkan one file per driver, which the start's
+             * pass checks before this renderer opens it (rsx_shader_precompile_index_built). */
+            pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx %s\n",
+                                                       (unsigned long long)s_pxb_hash, rc_be_lib_file(s_rc_dev)));
         }
     }
     InterlockedDecrement(&s_pxb_live);
@@ -587,8 +590,11 @@ static void pso_hold(void)
 #if defined(__ANDROID__)
             plat_android_hold_set(1, done, total);
 #endif
+            /* A list the pass is still handing over is waited for (rsx_shader_precompile_rows_pending): with
+             * nothing else to build, the first present came before it, and the list was built during play. */
             if (s_pso_pre_abort ||
-                (!s_pso_pre_live && s_gmb_started && !s_gmb_live && (!s_pxb_ready || (s_pxb_started && !s_pxb_live)) &&
+                (!s_pso_pre_live && s_gmb_started && !s_gmb_live &&
+                 ((!s_pxb_ready && !rsx_shader_precompile_rows_pending()) || (s_pxb_ready && s_pxb_started && !s_pxb_live)) &&
                  !s_pso_warm_live))
                 break;
             Sleep(20);
