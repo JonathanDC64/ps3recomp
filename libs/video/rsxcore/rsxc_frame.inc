@@ -870,11 +870,34 @@ static void rf_vp_pass(RfJob* const j)
                         const gpu_addr base = rc_arena_base_par(&s_vf, dr->fdesc >> s_vf_shift, par);
                         const u64 room = (2u - par) * (u64)s_vf_cap + 256u;   /* (to the buffer's end, rc_arena_make's pad) */
                         const VRawLayout* const L = &s_vrl[dr->vlay];
+                        /* Attribute k's bytes from vertex vlo on. The sum is a
+                         * u32, as the shader's: x is vertex 0's offset, below
+                         * the chunk (wrapped) when the draw's first vertex is
+                         * past the copy's first bytes; in 64 bits it carried
+                         * into the address's buffer bits and named the next
+                         * buffer, or none (a crash in the driver). An offset
+                         * outside the chunk's half still leaves the draw out,
+                         * logged. */
+                        u32 off[16], bad = 0;
                         for (u32 k = 0; k < 16; k++) {
                             if (!((dr->vmask >> k) & 1u)) continue;
-                            const u64 off = L->fmt[k] ? (u64)dr->vx[k] - vf_lo + (u64)dr->vlo * L->stride[k] : 0;
-                            gpu_cmd_set_vb(rc, k, base + off, (u32)(room - off), L->stride[k]);
+                            off[k] = L->fmt[k] ? dr->vx[k] - vf_lo + dr->vlo * (u32)L->stride[k] : 0u;
+                            if (off[k] >= room) bad |= 1u << k;
                         }
+                        if (bad) {
+                            static u32 said;
+                            if (said++ < 24) {
+                                u32 k = 0;
+                                while (!((bad >> k) & 1u)) k++;
+                                fprintf(stderr, "[VRAW] draw %u left out: attributes 0x%X outside the chunk (attr %u: offset 0x%X x 0x%X vf_lo 0x%X vlo %u stride %u fdesc 0x%X room 0x%llX)%c",
+                                        d, bad, k, off[k], dr->vx[k], vf_lo, dr->vlo, L->stride[k], dr->fdesc,
+                                        (unsigned long long)room, 10);
+                            }
+                            goto vraw_left_out;
+                        }
+                        for (u32 k = 0; k < 16; k++)
+                            if ((dr->vmask >> k) & 1u)
+                                gpu_cmd_set_vb(rc, k, base + off[k], (u32)(room - off[k]), L->stride[k]);
                         vb_lo = vb_hi = 0;
                         vb_first = -(int32_t)dr->vlo;
                     }
@@ -884,6 +907,7 @@ static void rf_vp_pass(RfJob* const j)
                                              dr->ib_first, (int32_t)vb_first, 0);
                     else
                         gpu_cmd_draw(rc, dr->vertex_count, 1, vb_first, 0);
+                    vraw_left_out:;
                 }
                   if (zq >= 0)
                       gpu_cmd_query_end(rc, s_zq_pool, (u32)zq); }

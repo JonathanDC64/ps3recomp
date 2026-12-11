@@ -332,6 +332,13 @@ static inline void gpu_cmd_set_vb(gpu_cmd* c, uint32_t slot, gpu_addr addr, uint
     const VkBuffer b = c->buf[GPU_HANDLE_INDEX(GPU_VK_ADDR_ID(addr))];
     const VkDeviceSize off = GPU_VK_ADDR_OFF(addr), sz = size;
     (void)stride;
+    if (!b) {   /* (a handle with no buffer: logged, not bound) */
+        static unsigned said;
+        if (said++ < 16)
+            fprintf(stderr, "[gpu] a vertex buffer bind names no buffer: id 0x%X offset 0x%X size %u slot %u%c",
+                    GPU_VK_ADDR_ID(addr), (unsigned)off, size, slot, 10);
+        return;
+    }
     if (slot < GPU_VK_MAX_VB) {
         if ((c->vb_ok & (1u << slot)) && c->vb_b[slot] == b && c->vb_off[slot] == off && c->vb_sz[slot] == sz) return;
         c->vb_b[slot] = b;
