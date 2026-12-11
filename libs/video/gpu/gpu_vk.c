@@ -560,6 +560,13 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int e_swap = dd->has_surface && ext_has(ep, n, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     const int e_pid = e_swap && ext_has(ep, n, VK_KHR_PRESENT_ID_EXTENSION_NAME);
     const int e_pw = e_pid && ext_has(ep, n, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+#if defined(__ANDROID__)
+    /* (step AH: presents that ask for their time, where no present_wait holds intervals 2-4. Android's swap
+     * chains time them on CLOCK_MONOTONIC, the swap chain's now_ticks.) */
+    const int e_dt = e_swap && ext_has(ep, n, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#else
+    const int e_dt = 0;
+#endif
     const int e_sm1k = e_swap && dd->has_surface_maint1 == 2 && ext_has(ep, n, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
     const int e_sm1 = e_sm1k || (e_swap && dd->has_surface_maint1 &&
                                  ext_has(ep, n, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
@@ -755,6 +762,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int use_host = e_host && !(mask & GPU_CAP_HOST_IMPORT);
     const int use_hdr = e_hdr && !(mask & GPU_CAP_HDR_METADATA);
     const int use_ll = e_ll && pid.presentId && !(mask & GPU_CAP_LOW_LATENCY);   /* (it needs present ids) */
+    const int use_dt = e_dt && !pw.presentWait && !(mask & GPU_CAP_PRESENT_TIMING);
 
     name_list ext;
     memset(&ext, 0, sizeof ext);
@@ -826,6 +834,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     if (use_host) list_add(&ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (use_cp) list_add(&ext, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (use_hdr) list_add(&ext, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (use_dt) list_add(&ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 #ifdef VK_NV_low_latency2
     if (use_ll) list_add(&ext, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 #endif
@@ -908,6 +917,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     dd->has_checkpoints = (uint32_t)use_cp;
     dd->has_hdr_meta = (uint32_t)use_hdr;
     dd->has_low_latency = (uint32_t)use_ll;
+    dd->has_display_timing = (uint32_t)use_dt;
 #ifdef _WIN32
     dd->has_fse = (uint32_t)e_fse;
 #endif
@@ -948,6 +958,7 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_surface) b |= GPU_CAP_TEARING;
     if (dd->has_swap_maint1) b |= GPU_CAP_PRESENT_MODE_SWITCH;
     if (dd->has_present_wait) b |= GPU_CAP_PRESENT_WAIT;
+    if (dd->has_display_timing) b |= GPU_CAP_PRESENT_TIMING;
     if (dd->queue2) b |= GPU_CAP_QUEUE2;
     if (dd->has_low_latency && dd->ll_sem) b |= GPU_CAP_LOW_LATENCY;
     if (dd->has_colorspace) b |= GPU_CAP_HDR_SCRGB;

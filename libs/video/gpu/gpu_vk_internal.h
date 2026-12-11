@@ -54,6 +54,7 @@
 #include "gpu.h"
 #include "gpu_cmd_ops.h"
 #include "gpu_times.h"
+#include "gpu_present_hold.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -435,6 +436,15 @@ typedef struct gpu_vk_swap {
     uint64_t         chain_id0;
     uint32_t         gate_miss, gate_n;
     int64_t          gate_ticks;
+    /* Step AH: intervals 2-4 held by asking for present times where present_wait is missing (Android's
+     * VK_GOOGLE_display_timing, present_hold): the hold (gpu_present_hold.h); the display's refresh in ns
+     * (0: not known); the last present id asked for, and the last before this hold began (older times are
+     * an earlier hold's); the images the hold asks for (3: one shown, one waiting for its time, one drawn
+     * into); and the presents held, their times read back, and those that could have gone up a refresh
+     * sooner, and the ticks the reads took (RSX_HOLD_STATS). */
+    gpu_present_hold hold;
+    int64_t          dt_period, hold_read_ticks;
+    uint32_t         dt_id, dt_id0, hold_images, hold_n, hold_seen, hold_early;
     uint32_t         fence_next;       /* present_fence's next */
     /* Step L1: a window with no RGBA8 images (X11's and Wayland's on Mesa
      * and NVIDIA): the swap chain is BGRA8, image[] are RGBA8 textures of
@@ -603,6 +613,7 @@ typedef struct gpu_vk_device {
     uint32_t                   has_portability;   /* VK_KHR_portability_subset (a Mac's MoltenVK, KosmicKrisp) */
     uint32_t                   vk11;   /* a Vulkan 1.1 device, or RSX_VK_LEGACY=1: gpu_vk_legacy.c's table */
     uint32_t                   has_low_latency;   /* VK_NV_low_latency2 (GPU_DEVICE_LOW_LATENCY) */
+    uint32_t                   has_display_timing;   /* VK_GOOGLE_display_timing (Android, no present_wait) */
     uint32_t                   has_ngx;   /* NVIDIA's DLSS extensions and features (GPU_DEVICE_NGX) */
     const char*                dev_ext[48];   /* the device's extensions (GPU_NATIVE_EXTENSION) */
     uint32_t                   n_dev_ext;

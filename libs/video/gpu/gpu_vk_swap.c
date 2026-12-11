@@ -31,6 +31,7 @@
 #include "gpu_vk_internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <time.h>
@@ -165,6 +166,56 @@ static void present_gate(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
     wait_until(shown + (int64_t)n * p - p / 4);
     s->gate_n++;
     s->gate_ticks += now_ticks() - t0;
+}
+
+/* Step AH: interval n (2 to 4) where no present_wait can hold it but a present may ask for its time on the
+ * display (VK_GOOGLE_display_timing: Android). gpu_present_hold.h says how the times are chosen; here the
+ * past presents' times are read back and this present's asked for. It asks for three images: one shown, one
+ * waiting for its time, one drawn into (with two, each frame's acquire would wait for the one before to go
+ * up). Returns the time to ask for, in now_ticks; 0 for none. RSX_HOLD_STATS=1 prints the hold's moves
+ * every 900 presents (a diagnostic). */
+static int64_t present_hold(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
+{
+    if (!dd->has_display_timing || !s->dt_period || !s->sc) return 0;
+    if (s->hold.next) {
+        VkPastPresentationTimingGOOGLE past[16];
+        uint32_t k = 16;
+        const int64_t t0 = now_ticks();
+        const VkResult r = dd->vk.vkGetPastPresentationTimingGOOGLE(dd->device, s->sc, &k, past);
+        s->hold_read_ticks += now_ticks() - t0;
+        for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < k; i++) {
+            if (past[i].presentID <= s->dt_id0) continue;
+            gpu_present_hold_seen(&s->hold, s->dt_period, past[i].presentID, (int64_t)past[i].desiredPresentTime,
+                                  (int64_t)past[i].actualPresentTime);
+            s->hold_seen++;
+            if (past[i].earliestPresentTime && past[i].actualPresentTime >=
+                                                   past[i].earliestPresentTime + (uint64_t)s->dt_period / 2)
+                s->hold_early++;
+        }
+    } else {
+        s->dt_id0 = s->dt_id;   /* (a hold begins: the times of presents before it are not its) */
+    }
+    const int64_t t = gpu_present_hold_ask(&s->hold, s->dt_period, n, now_ticks(), (uint64_t)s->dt_id + 1);
+    if (t <= 0) return 0;
+    s->dt_id++;
+    static int said = 0;
+    if (!said++)
+        printf("[VK] present hold: interval %u held by asking for present times (refresh %.3f ms, %u images%s)\n", n,
+               (double)s->dt_period / 1e6, s->nimages, s->nimages < 3 ? ", 3 asked" : "");
+    if (s->nimages < 3 && s->hold_images < 3) {
+        s->hold_images = 3;
+        s->recreate = 1;   /* (the new chain from the next acquire) */
+    }
+    static int stats = -1;
+    if (stats < 0) {
+        const char* e = getenv("RSX_HOLD_STATS");
+        stats = e && *e == '1';
+    }
+    if (stats && ++s->hold_n % 900 == 0)
+        printf("[VK] present hold: %u presents, %u moves later, %u refreshes back; of %u times read back, %u could "
+               "have gone up a refresh sooner; reads %.0f us each\n", s->hold_n, s->hold.moves, s->hold.backs,
+               s->hold_seen, s->hold_early, (double)s->hold_read_ticks * 1e6 / (double)ticks_per_s() / s->hold_n);
+    return t;
 }
 
 static VkFormat vkfmt_of(gpu_format f)
@@ -453,6 +504,7 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     s->modes_switch = (uint32_t)modes_compatible(dd, s);
     s->mode = s->want_immediate && s->has_immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     uint32_t count = s->buffers > caps.minImageCount ? s->buffers : caps.minImageCount;
+    if (count < s->hold_images) count = s->hold_images;   /* (step AH: present_hold) */
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > GPU_VK_MAX_IMAGES) count = GPU_VK_MAX_IMAGES;
 
@@ -603,6 +655,17 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     s->period = refresh_ticks(s->window);   /* (step VC2: present_gate; a new chain, maybe a new display) */
     s->vblank = 0;
     s->chain_id0 = s->present_id;
+    /* (step AH: present_hold starts again on a new chain, with its display's refresh; now_ticks are ns where
+     * presents ask for their time) */
+    memset(&s->hold, 0, sizeof s->hold);
+    s->dt_period = 0;
+    if (dd->has_display_timing) {
+        VkRefreshCycleDurationGOOGLE rc;
+        memset(&rc, 0, sizeof rc);
+        if (dd->vk.vkGetRefreshCycleDurationGOOGLE(dd->device, s->sc, &rc) == VK_SUCCESS)
+            s->dt_period = (int64_t)rc.refreshDuration;
+        if (s->dt_period < 1000000 || s->dt_period > 50000000) s->dt_period = s->period;   /* (1000 Hz to 20 Hz) */
+    }
     if (s->ll_mode) ll_mode_set(dd, s);   /* (Reflex's mode is the swap chain's: set again on the new one) */
 #ifdef _WIN32
     s->excl_held = s->excl_app && IsWindowVisible((HWND)s->window) && GetForegroundWindow() == (HWND)s->window
@@ -1023,7 +1086,13 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     const int imm = interval == 0 && s->has_immediate && (dd->base.caps.bits & GPU_CAP_TEARING);
     VkPresentModeKHR mode = imm ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     s->want_immediate = (uint32_t)imm;
-    if (interval >= 2) present_gate(dd, s, interval > 4 ? 4u : interval);   /* (step VC2: RSX_VSYNC=2-4) */
+    int64_t held = 0;
+    if (interval >= 2) {
+        present_gate(dd, s, interval > 4 ? 4u : interval);   /* (step VC2: RSX_VSYNC=2-4) */
+        held = present_hold(dd, s, interval > 4 ? 4u : interval);   /* (step AH: where there is no gate) */
+    } else {
+        s->hold.next = 0;
+    }
     const uint32_t fk = s->fence_next;   /* (the ring's: the present 16 before, long let go as a rule) */
     if (s->fence_pending[fk]) {
         dd->vk.vkWaitForFences(dd->device, 1, &s->present_fence[fk], VK_TRUE, 2000000000ull);
@@ -1104,6 +1173,18 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
         pf.pFences = &s->present_fence[fk];
         *tail = &pf;
         tail = &pf.pNext;
+    }
+    VkPresentTimesInfoGOOGLE pt;
+    VkPresentTimeGOOGLE ptm;
+    if (held > 0) {
+        memset(&pt, 0, sizeof pt);
+        ptm.presentID = s->dt_id;
+        ptm.desiredPresentTime = (uint64_t)held;
+        pt.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+        pt.swapchainCount = 1;
+        pt.pTimes = &ptm;
+        *tail = &pt;
+        tail = &pt.pNext;
     }
     const VkResult r = dd->vk.vkQueuePresentKHR(queue, &pi);
     gpu_vk_unlock(ql);
