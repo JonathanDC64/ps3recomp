@@ -136,6 +136,41 @@ static PLAT_THREAD_LOCAL int64_t t_last_end;
 static PLAT_THREAD_LOCAL unsigned t_streak;
 static PLAT_THREAD_LOCAL plat_timer t_timer;   /* opened on first use */
 
+/* USLEEP_STATS=<seconds>: every that many seconds, how late the precise
+ * sub-millisecond sleeps (the spin below, not the yields or a streak's timer
+ * sleeps) ended: how many, the time asked for and taken on average, how many
+ * ended over 100 us late, and the latest. A shorter USLEEP_SPIN_TAIL_US costs
+ * less CPU only while these still end on time. */
+static void usleep_stats(uint64_t usec, int64_t start, int64_t end)
+{
+    static int s_on = -1;
+    PS3_KNOB(s_on, getenv("USLEEP_STATS") ? atoi(getenv("USLEEP_STATS")) : 0);
+    if (s_on <= 0) return;
+    static uint64_t n, asked, taken, late, worst;
+    static int64_t window;
+    const int64_t f = plat_clock_freq();
+    const uint64_t us = (uint64_t)((end - start) * 1000000LL / f);
+    const uint64_t over = us > usec ? us - usec : 0;
+    __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&asked, usec, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&taken, us, __ATOMIC_RELAXED);
+    if (over > 100) __atomic_fetch_add(&late, 1, __ATOMIC_RELAXED);
+    { uint64_t w = __atomic_load_n(&worst, __ATOMIC_RELAXED);
+      while (over > w && !__atomic_compare_exchange_n(&worst, &w, over, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} }
+    int64_t w0 = __atomic_load_n(&window, __ATOMIC_RELAXED);
+    if (!w0) { __atomic_compare_exchange_n(&window, &w0, end, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (end - w0 < (int64_t)s_on * f ||
+        !__atomic_compare_exchange_n(&window, &w0, end, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    const uint64_t cn = __atomic_exchange_n(&n, 0, __ATOMIC_RELAXED), ca = __atomic_exchange_n(&asked, 0, __ATOMIC_RELAXED);
+    const uint64_t ct = __atomic_exchange_n(&taken, 0, __ATOMIC_RELAXED), cl = __atomic_exchange_n(&late, 0, __ATOMIC_RELAXED);
+    const uint64_t cw = __atomic_exchange_n(&worst, 0, __ATOMIC_RELAXED);
+    if (cn)
+        fprintf(stderr, "[usleep-stats] %llu precise sleeps: asked %llu us, took %llu on average; %llu over 100 us late, "
+                "latest +%llu us\n", (unsigned long long)cn, (unsigned long long)(ca / cn), (unsigned long long)(ct / cn),
+                (unsigned long long)cl, (unsigned long long)cw);
+}
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
@@ -342,6 +377,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
             PS3_KNOB(s_tail, getenv("USLEEP_SPIN_TAIL_US") ? atoi(getenv("USLEEP_SPIN_TAIL_US")) : 500);
             const int in_place = usec <= usleep_yield_us() && usleep_short_in_place();
             t_last_end = plat_sleep_precise(&t_timer, start, usec, s_spin ? -1 : s_tail, in_place);
+            if (!in_place) usleep_stats(usec, start, t_last_end);
           }
         }
     }
