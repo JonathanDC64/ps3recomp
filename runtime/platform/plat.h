@@ -394,6 +394,22 @@ static inline int  plat_core_reserve(int mode) { (void)mode; return -1; }
 static inline void plat_core_keep(void) {}
 #endif
 
+/* plat_thread_fast_cpus keeps the calling thread off the system's slowest
+ * CPUs, where they are of more than one kind (a phone's big and little
+ * cores): the kernel's capacity figure, or the top clock, above the lowest.
+ * Gives how many CPUs it may use now, or 0 when it changed nothing (all CPUs
+ * alike, no figures, not Linux). A thread it starts later starts on the same
+ * CPUs: plat_fast_keep gives those every CPU again. Call it now and then from
+ * any thread; it reads the thread list only when the number of threads
+ * changed, and every 16th call. */
+#if defined(__linux__)
+int  plat_thread_fast_cpus(void);
+void plat_fast_keep(void);
+#else
+static inline int  plat_thread_fast_cpus(void) { return 0; }
+static inline void plat_fast_keep(void) {}
+#endif
+
 /* ---- The process's threads, as the kernel counts them (Linux, macOS) ------ */
 
 /* For the problem report's CPU table off Windows (ps3_diag_report).

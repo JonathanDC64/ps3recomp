@@ -911,6 +911,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
              * 30 fps game, or through a hitch). */
             if (!s_rsx_live) rsx_backend_idle();
         }
+        /* (PPU_FAST_CPUS: the threads the main thread starts get every CPU
+         * again; a quick check unless the thread count changed) */
+        static unsigned fast_pass;
+        if (!(++fast_pass & 15u)) plat_fast_keep();
         if (core_on) {
             if (!(++core_pass & 255u)) plat_core_keep();
         } else if (core_mode && cellGcm_flip_request_count()) {

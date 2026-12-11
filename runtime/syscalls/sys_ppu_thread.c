@@ -24,6 +24,7 @@ void (*g_ds_register_shadow_hook)(unsigned long long guest_tid) = 0;
 #include <stddef.h>
 #include "sys_ppu_thread.h"
 #include "../platform/win32_compat.h"   /* GetCurrentThreadId on POSIX */
+#include "../platform/plat.h"           /* plat_thread_fast_cpus */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
@@ -90,6 +91,31 @@ static int ppu_host_raise_level(int32_t prio, const char* name)
                                strcmp(name, "_sys_MixerChStripMain") == 0))
         return 2;
     return ppu_host_raised(prio) ? 1 : 0;
+}
+
+/* PPU_FAST_CPUS: on a CPU with cores of more than one kind (a phone's big and
+ * little ones), the guest's threads kept off the slowest kind
+ * (plat_thread_fast_cpus), for the calling thread: 0 none, 1 the main thread,
+ * 2 every guest thread. The system's own placement put Demon's Souls' main
+ * thread on a Retroid Pocket 4 Pro's little cores more than half the time
+ * while its big cores were 40% idle, and the frame came late. On by default
+ * on Android; elsewhere the system decides. */
+#define PPU_FAST_CPUS_ANDROID 1
+static void ppu_host_fast_cpus(int main_thread)
+{
+    static int mode = -1;
+#if defined(__ANDROID__)
+    PS3_KNOB(mode, ps3_env_int("PPU_FAST_CPUS", PPU_FAST_CPUS_ANDROID));
+#else
+    PS3_KNOB(mode, ps3_env_int("PPU_FAST_CPUS", 0));
+#endif
+    if (mode <= 0 || (mode == 1 && !main_thread)) return;
+    const int n = plat_thread_fast_cpus();
+    static int told;
+    if (n && !told) {
+        told = 1;
+        fprintf(stderr, "[SYS] guest threads kept on the %d fastest CPUs (PPU_FAST_CPUS=%d)\n", n, mode);
+    }
 }
 
 #ifndef _WIN32
@@ -237,6 +263,7 @@ static void* ppu_host_thread_proc(void* param)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
 #else
     { const int lv = ppu_host_raise_level(info->priority, info->name); if (lv) ppu_host_raise_self(lv); }
+    ppu_host_fast_cpus(0);
 #endif
 #if defined(__linux__)
     /* The host thread takes the guest thread's name (the kernel keeps its
@@ -394,6 +421,7 @@ uint64_t ppu_thread_register_main(void)
 #endif
     }
     table_unlock();
+    ppu_host_fast_cpus(1);   /* (the boot thread, which runs main) */
     return 1;
 }
 

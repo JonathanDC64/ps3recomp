@@ -360,6 +360,86 @@ void plat_core_keep(void)
     core_sweep();
 }
 
+/* ---- Off the slowest cores (plat.h) ------------------------------------- */
+
+/* The process's CPUs outside its slowest kind, by the kernel's capacity
+ * figure (cpu_capacity: the scheduler's own, clock and design together) or,
+ * without it, the top clock. Empty when every CPU is of one kind. Worked out
+ * once; two threads doing it at once get the same answer. */
+static cpu_set_t s_fast_cpus, s_fast_all;   /* (s_fast_all: the process's CPUs, to give back) */
+static int s_fast_state;   /* 0 not worked out yet, 1 some, -1 none */
+static long s_fast_tids[64];   /* the threads put there (plat_fast_keep leaves them) */
+static int s_fast_n;
+static long s_fast_threads = -1;
+static unsigned s_fast_calls;
+
+static int fast_cpus_find(void)
+{
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return -1;
+    long v[CPU_SETSIZE < 1024 ? CPU_SETSIZE : 1024];
+    const int nv = (int)(sizeof v / sizeof v[0]);
+    long lo = -1, hi = -1;
+    char path[112];
+    for (int src = 0; src < 2 && hi <= lo; src++) {
+        lo = hi = -1;
+        for (int c = 0; c < nv; c++) {
+            v[c] = -1;
+            if (!CPU_ISSET(c, &allowed)) continue;
+            snprintf(path, sizeof path, src == 0 ? "/sys/devices/system/cpu/cpu%d/cpu_capacity"
+                                                 : "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            v[c] = read_number(path);
+            if (v[c] <= 0) { lo = hi = -1; break; }   /* (a CPU without the figure: the other one, or none) */
+            if (lo < 0 || v[c] < lo) lo = v[c];
+            if (v[c] > hi) hi = v[c];
+        }
+    }
+    if (hi <= lo) return -1;
+    s_fast_all = allowed;
+    CPU_ZERO(&s_fast_cpus);
+    for (int c = 0; c < nv; c++)
+        if (v[c] > lo) CPU_SET(c, &s_fast_cpus);
+    return 1;
+}
+
+int plat_thread_fast_cpus(void)
+{
+    if (!s_fast_state) s_fast_state = fast_cpus_find();
+    if (s_fast_state < 0) return 0;
+    /* (noted before it moves, so a plat_fast_keep in between does not take it back) */
+    const int cap = (int)(sizeof s_fast_tids / sizeof s_fast_tids[0]);
+    const int i = __atomic_fetch_add(&s_fast_n, 1, __ATOMIC_ACQ_REL);
+    if (i >= cap) return 0;
+    __atomic_store_n(&s_fast_tids[i], (long)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    return sched_setaffinity(0, sizeof s_fast_cpus, &s_fast_cpus) == 0 ? CPU_COUNT(&s_fast_cpus) : 0;
+}
+
+/* A thread started by one plat_thread_fast_cpus moved starts on the same
+ * CPUs; this gives such threads every CPU again (the threads moved on
+ * purpose stay). Reads the thread list only when the number of threads
+ * changed, and every 16th call. */
+void plat_fast_keep(void)
+{
+    int n = __atomic_load_n(&s_fast_n, __ATOMIC_ACQUIRE);
+    if (!n) return;
+    if (n > (int)(sizeof s_fast_tids / sizeof s_fast_tids[0])) n = (int)(sizeof s_fast_tids / sizeof s_fast_tids[0]);
+    const long count = count_threads();
+    if (count == s_fast_threads && (++s_fast_calls & 15u)) return;
+    s_fast_threads = count;
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return;
+    for (struct dirent* e; (e = readdir(d)) != NULL;) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        const long tid = strtol(e->d_name, NULL, 10);
+        int mine = 0;
+        for (int k = 0; k < n && !mine; k++) mine = __atomic_load_n(&s_fast_tids[k], __ATOMIC_ACQUIRE) == tid;
+        cpu_set_t m;
+        if (mine || sched_getaffinity((pid_t)tid, sizeof m, &m) != 0) continue;
+        if (CPU_EQUAL(&m, &s_fast_cpus)) sched_setaffinity((pid_t)tid, sizeof s_fast_all, &s_fast_all);
+    }
+    closedir(d);
+}
+
 /* ---- The process's threads, as the kernel counts them (Linux) ------------- */
 
 int plat_threads_list(long* tids, int max)
