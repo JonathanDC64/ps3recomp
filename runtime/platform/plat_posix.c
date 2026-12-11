@@ -368,8 +368,8 @@ void plat_core_keep(void)
  * once; two threads doing it at once get the same answer. */
 static cpu_set_t s_fast_cpus, s_fast_all;   /* (s_fast_all: the process's CPUs, to give back) */
 static int s_fast_state;   /* 0 not worked out yet, 1 some, -1 none */
-static long s_fast_tids[64];   /* the threads put there (plat_fast_keep leaves them) */
-static int s_fast_n;
+static long s_fast_tids[64];   /* the threads put there (plat_fast_keep leaves them); 0: a free slot */
+static int s_fast_used;        /* some thread was: plat_fast_keep has work */
 static long s_fast_threads = -1;
 static unsigned s_fast_calls;
 
@@ -406,12 +406,37 @@ int plat_thread_fast_cpus(void)
 {
     if (!s_fast_state) s_fast_state = fast_cpus_find();
     if (s_fast_state < 0) return 0;
-    /* (noted before it moves, so a plat_fast_keep in between does not take it back) */
+    /* (noted before it moves, so a plat_fast_keep in between does not take it back;
+     * no free slot: it stays where it is) */
+    const long tid = (long)syscall(SYS_gettid);
     const int cap = (int)(sizeof s_fast_tids / sizeof s_fast_tids[0]);
-    const int i = __atomic_fetch_add(&s_fast_n, 1, __ATOMIC_ACQ_REL);
-    if (i >= cap) return 0;
-    __atomic_store_n(&s_fast_tids[i], (long)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    int k = 0;
+    while (k < cap && __atomic_load_n(&s_fast_tids[k], __ATOMIC_ACQUIRE) != tid) k++;   /* (already there) */
+    if (k == cap) {
+        for (k = 0; k < cap; k++) {
+            long free_slot = 0;
+            if (__atomic_compare_exchange_n(&s_fast_tids[k], &free_slot, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                break;
+        }
+    }
+    if (k == cap) return 0;
+    __atomic_store_n(&s_fast_used, 1, __ATOMIC_RELEASE);
     return sched_setaffinity(0, sizeof s_fast_cpus, &s_fast_cpus) == 0 ? CPU_COUNT(&s_fast_cpus) : 0;
+}
+
+int plat_fast_cpu_count(void)
+{
+    if (!s_fast_state) s_fast_state = fast_cpus_find();
+    return s_fast_state < 0 ? 0 : CPU_COUNT(&s_fast_cpus);
+}
+
+void plat_thread_fast_release(void)
+{
+    const long tid = (long)syscall(SYS_gettid);
+    for (int k = 0; k < (int)(sizeof s_fast_tids / sizeof s_fast_tids[0]); k++) {
+        long mine = tid;
+        __atomic_compare_exchange_n(&s_fast_tids[k], &mine, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
 }
 
 /* A thread started by one plat_thread_fast_cpus moved starts on the same
@@ -420,9 +445,8 @@ int plat_thread_fast_cpus(void)
  * changed, and every 16th call. */
 void plat_fast_keep(void)
 {
-    int n = __atomic_load_n(&s_fast_n, __ATOMIC_ACQUIRE);
-    if (!n) return;
-    if (n > (int)(sizeof s_fast_tids / sizeof s_fast_tids[0])) n = (int)(sizeof s_fast_tids / sizeof s_fast_tids[0]);
+    if (!__atomic_load_n(&s_fast_used, __ATOMIC_ACQUIRE)) return;
+    const int n = (int)(sizeof s_fast_tids / sizeof s_fast_tids[0]);
     const long count = count_threads();
     if (count == s_fast_threads && (++s_fast_calls & 15u)) return;
     s_fast_threads = count;
@@ -438,6 +462,14 @@ void plat_fast_keep(void)
         if (CPU_EQUAL(&m, &s_fast_cpus)) sched_setaffinity((pid_t)tid, sizeof s_fast_all, &s_fast_all);
     }
     closedir(d);
+    /* The places of threads that ended without plat_thread_fast_release (one
+     * that handed out SPU jobs and was no guest thread): free again. */
+    const pid_t pid = getpid();
+    for (int k = 0; k < n; k++) {
+        long t = __atomic_load_n(&s_fast_tids[k], __ATOMIC_ACQUIRE);
+        if (t && syscall(SYS_tgkill, pid, (pid_t)t, 0) != 0 && errno == ESRCH)
+            __atomic_compare_exchange_n(&s_fast_tids[k], &t, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
 }
 
 /* ---- The process's threads, as the kernel counts them (Linux) ------------- */

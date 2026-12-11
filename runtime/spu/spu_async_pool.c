@@ -18,7 +18,13 @@
 #include "spu_async_pool.h"
 #include "ps3emu/ps3_knob.h"
 #include "../platform/plat.h"
+#include <stdio.h>
 #include <stdlib.h>
+#if defined(__linux__)
+#include <sys/prctl.h>   /* PR_SET_NAME, PR_GET_NAME */
+#elif defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 /* A test builds this file with shorter limits. */
 #ifndef SPU_ASYNC_POOL_MAX_IDLE
@@ -77,6 +83,50 @@ static int spu_aw_park(spu_async_worker* w)
     return 1;
 }
 
+/* SPU_JOB_FAST_CPUS. Where a phone has big and little cores, a frame waits on
+ * these jobs: the game's main thread hands them out and sleeps until they
+ * report back, about 20 times a frame, and the scheduler runs the short ones on
+ * the little cores. 1: the pool's workers stay on the faster CPUs
+ * (plat_thread_fast_cpus); 2: so do the threads that hand them jobs. Only with
+ * at least 4 faster CPUs, which the jobs would otherwise crowd. 1 by default
+ * on Android: on a Retroid Pocket 4 Pro (Demon's Souls, 1-1) frames over 45 ms
+ * 3.3% -> 2.1% and 29.35 -> 29.7 fps (2 runs against 4). 2 did no better
+ * there (2.5% in 6 runs), and with the big cores that busy the renderer's own
+ * thread took 10-11 ms a frame instead of 9. */
+#if defined(__ANDROID__)
+#define SPU_JOB_FAST_CPUS_DEFAULT 1
+#else
+#define SPU_JOB_FAST_CPUS_DEFAULT 0
+#endif
+static int spu_job_fast_mode(void)
+{
+    static int s_mode = -1;
+    PS3_KNOB(s_mode, ps3_env_int("SPU_JOB_FAST_CPUS", SPU_JOB_FAST_CPUS_DEFAULT));
+    static int s_cpus = -1;
+    if (s_cpus < 0) s_cpus = plat_fast_cpu_count();
+    return s_cpus >= 4 ? s_mode : 0;
+}
+
+#if defined(__linux__)
+static __thread int t_job_sender;   /* this thread was moved as one that hands out jobs */
+#endif
+
+/* The thread handing a job out (SPU_JOB_FAST_CPUS=2): to the faster CPUs, once. */
+static void spu_job_sender_fast(void)
+{
+#if defined(__linux__)
+    if (t_job_sender || spu_job_fast_mode() < 2) return;
+    t_job_sender = 1;
+    const int n = plat_thread_fast_cpus();
+    static int s_told;
+    if (n && __atomic_fetch_add(&s_told, 1, __ATOMIC_RELAXED) < 12) {
+        char name[17] = {0};
+        prctl(PR_GET_NAME, name, 0, 0, 0);
+        fprintf(stderr, "[SPU] \"%s\" hands out SPU jobs: kept on the %d fastest CPUs\n", name, n);
+    }
+#endif
+}
+
 /* The worker. Its name is what tools and the debug console's thread list show
  * for these threads (they name a thread by its start address). */
 static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
@@ -86,6 +136,27 @@ static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
      * instead of killing the process silently with 0x80000001. */
     plat_thread_stack_guarantee(SPU_ASYNC_GUARANTEE);
     spu_async_worker* w = (spu_async_worker*)p;
+    /* Its own name: a thread on Linux and macOS starts with the one of the
+     * thread that made it (a game thread's), and profilers and the problem
+     * report's CPU table show it. */
+#if defined(__linux__)
+    prctl(PR_SET_NAME, "SPU job", 0, 0, 0);
+#elif defined(__APPLE__)
+    pthread_setname_np("SPU job");
+#endif
+    int fast = 0;
+    if (!w->own && spu_job_fast_mode() >= 1) {
+        fast = plat_thread_fast_cpus();
+#if defined(__linux__)
+        t_job_sender = fast;   /* (a job it hands out itself: already there) */
+#endif
+        static int s_told;
+        if (fast && !s_told) {
+            s_told = 1;
+            fprintf(stderr, "[SPU] SPU job workers kept on the %d fastest CPUs (SPU_JOB_FAST_CPUS=%d)\n",
+                    fast, spu_job_fast_mode());
+        }
+    }
     for (;;) {
         spu_async_pool_fn fn = w->fn;
         void* arg = w->arg;
@@ -93,6 +164,7 @@ static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
         fn(arg);
         if (w->own || !spu_aw_park(w)) break;
     }
+    if (fast) plat_thread_fast_release();
     plat_event_destroy(&w->ev);
     free(w);
     return 0;
@@ -107,6 +179,7 @@ static int spu_async_pool_on(void)
 
 int spu_async_pool_start(spu_async_pool_fn fn, void* arg, int own_thread)
 {
+    if (!own_thread) spu_job_sender_fast();
     spu_async_worker* w = (!own_thread && spu_async_pool_on()) ? spu_aw_take() : NULL;
     if (w) { w->fn = fn; w->arg = arg; plat_event_set(&w->ev); return 1; }
     w = (spu_async_worker*)calloc(1, sizeof *w);

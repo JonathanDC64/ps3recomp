@@ -337,6 +337,8 @@ static void* ppu_host_thread_proc(void* param)
                 (unsigned long long)info->ctx.thread_id);
     }
 
+    plat_thread_fast_release();   /* (PPU_FAST_CPUS, SPU_JOB_FAST_CPUS=2: its place in the list) */
+
     /* Mark as finished, and signal anyone waiting for join, both under the
      * table lock: once the slot reads FINISHED or FREE a joiner or a detach can
      * free it and a new thread take it, so this is the last use of the slot. */

@@ -401,12 +401,18 @@ static inline void plat_core_keep(void) {}
  * alike, no figures, not Linux). A thread it starts later starts on the same
  * CPUs: plat_fast_keep gives those every CPU again. Call it now and then from
  * any thread; it reads the thread list only when the number of threads
- * changed, and every 16th call. */
+ * changed, and every 16th call. A thread it moved calls
+ * plat_thread_fast_release before it ends (64 threads can be there at once).
+ * plat_fast_cpu_count: how many CPUs that is (0: all alike). */
 #if defined(__linux__)
 int  plat_thread_fast_cpus(void);
+void plat_thread_fast_release(void);
+int  plat_fast_cpu_count(void);
 void plat_fast_keep(void);
 #else
 static inline int  plat_thread_fast_cpus(void) { return 0; }
+static inline void plat_thread_fast_release(void) {}
+static inline int  plat_fast_cpu_count(void) { return 0; }
 static inline void plat_fast_keep(void) {}
 #endif
 
