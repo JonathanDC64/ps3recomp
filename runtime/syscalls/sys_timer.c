@@ -372,9 +372,22 @@ int64_t sys_timer_usleep(ppu_context* ctx)
            * fires on ~0.5 ms boundaries, so a 250 us tail let usleep(800)
            * average 1040 us; 500 gives ~830 us at ~13% of a core (was 50%).
            * -1 disables the timer part. Needs a precise timer; Windows'
-           * plain one rounds to the 1 ms tick and would oversleep. */
+           * plain one rounds to the 1 ms tick and would oversleep.
+           *
+           * Android's timer wakes within ~50 us (the kernel's timer slack),
+           * and the spin there is sched_yield + clock reads in the kernel,
+           * mostly on the little cores: 500 cost the streamer 0.20 of a core.
+           * 100 gives 0.04, with the sleeps as close to the deadline (Retroid
+           * Pocket 4 Pro: usleep(~680) ends 45 us late on average against
+           * 55, ~8% over 100 us late against ~6%, fps and frame times the
+           * same). */
           { static int s_tail = -1;
-            PS3_KNOB(s_tail, getenv("USLEEP_SPIN_TAIL_US") ? atoi(getenv("USLEEP_SPIN_TAIL_US")) : 500);
+#if defined(__ANDROID__)
+            enum { k_tail_default = 100 };
+#else
+            enum { k_tail_default = 500 };
+#endif
+            PS3_KNOB(s_tail, getenv("USLEEP_SPIN_TAIL_US") ? atoi(getenv("USLEEP_SPIN_TAIL_US")) : k_tail_default);
             const int in_place = usec <= usleep_yield_us() && usleep_short_in_place();
             t_last_end = plat_sleep_precise(&t_timer, start, usec, s_spin ? -1 : s_tail, in_place);
             if (!in_place) usleep_stats(usec, start, t_last_end);
