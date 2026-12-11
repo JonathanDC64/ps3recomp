@@ -32,9 +32,11 @@ static int vp_vs_insert(u32 hash, gpu_shader vs, int uses_c03)
     s_d3d.vp_vs[slot].vsm_bg   = 0;
     s_d3d.vp_vs[slot].vsr      = (gpu_shader){0};
     s_d3d.vp_vs[slot].vsr_mask = 0;
+    s_d3d.vp_vs[slot].vsr_bg   = 0;
     return GPU_VALID(vs) ? slot : -1;
 }
 
+static int mvb_add_vs(int vslot, const char* text);   /* (rsxc_fp.inc) */
 static int vp_get_vs_mode(const rsx_state* st, int fetch);
 static int vp_get_vs(const rsx_state* st) { return vp_get_vs_mode(st, 0); }
 /* The same program decompiled to read its vertex arrays itself (fetch mode):
@@ -179,8 +181,18 @@ static int vp_get_vs_mode(const rsx_state* st, int fetch)
      * draws stay on the fetch form). */
     if (fetch && vraw_on() && rsxc_vs_text(&vp, 3, hlsl, sizeof hlsl, NULL) > 0) {
         extern u32 rsx_vp_raw_mask(const uint8_t*, u32);
-        s_d3d.vp_vs[slot].vsr = sc_shader(GPU_SC_VS, hlsl, strlen(hlsl), "guest_vp2", NULL, 0);
-        s_d3d.vp_vs[slot].vsr_mask = rsx_vp_raw_mask(vuc, vlen);
+        VPVSEntry* const ve = &s_d3d.vp_vs[slot];
+        /* RSX_VRAW_BG: the cache's copy when it has one, else the background
+         * builder's compile, the draws on the fetch form until then. Here the
+         * game waits for the command thread, and a raw form's compile took
+         * 80-390 ms on Mali-G77: a new place stalled the game for seconds. */
+        if (vraw_bg_on()) {
+            ve->vsr = sc_load(GPU_SC_VS, rsxc_shader_key(0, hlsl));
+            if (!GPU_VALID(ve->vsr) && mvb_add_vs(slot, hlsl)) ve->vsr_bg = 1;
+        }
+        if (!GPU_VALID(ve->vsr) && !ve->vsr_bg)
+            ve->vsr = sc_shader(GPU_SC_VS, hlsl, strlen(hlsl), "guest_vp2", NULL, 0);
+        ve->vsr_mask = rsx_vp_raw_mask(vuc, vlen);
     }
     /* Step V5: the clamp's vertex-shader form is made from the same bytes at
      * the program's first clamp draw (uvc_vs4), when the store may hold

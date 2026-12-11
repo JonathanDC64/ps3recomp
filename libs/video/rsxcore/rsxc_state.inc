@@ -346,6 +346,7 @@ typedef struct {
     int vsm_bg;             /* RSX_MV_BG: 1 while the background builder compiles vsm (mvb_add, mvb_collect) */
     gpu_shader vsr;         /* RSX_VRAW: the raw-input form (rsx_vp_decompile_raw), made with vs; none: no form */
     u32 vsr_mask;           /* RSX_VRAW: the inputs vsr declares (bindings a draw on it binds) */
+    int vsr_bg;             /* RSX_VRAW_BG: 1 while the background builder compiles vsr (mvb_add_vs, mvb_collect) */
 } VPVSEntry;
 
 /* RSX_VRAW (read once; default 1 on Android, else 0; Vulkan only): a fetch
@@ -368,6 +369,20 @@ static int vraw_on(void)
 #endif
         on = ps3_env_int("RSX_VRAW", def) != 0 && s_rc_dev->caps.api == GPU_API_VULKAN;
     }
+    return on;
+}
+/* RSX_VRAW_BG (default 1, live; 0: as before): a raw form that is not made
+ * yet is built in the background (mvb_add), and its draws keep the fetch
+ * pipeline until then: the same picture, and no draw waits for one. A raw
+ * form's first build took 200 ms to 1.9 s on Mali-G77, and a new place
+ * brought tens of them in one frame. The fetch forms are the pipeline
+ * index's and the manifest's, built at the start. A raw form's vertex
+ * shader, when the cache does not have it, is compiled there too
+ * (mvb_add_vs), its draws on the fetch form meanwhile. */
+static int vraw_bg_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_VRAW_BG", 1));
     return on;
 }
 /* RSX_VRAW's vertex layouts: per array k its binding's stride, format

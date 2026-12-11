@@ -1033,6 +1033,13 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     /* In the draw pre-pass: built with the frame's other missing pipelines
      * (psj_finish), which has pb from here. */
     if (key.mv && mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) return k_rc_no_pipe;
+    /* RSX_VRAW_BG: a raw form in the background too, its draw on the fetch
+     * pipeline meanwhile (the caller's); with no room, its next draw asks
+     * again. */
+    if (vlay && vraw_bg_on() && mvb_can()) {
+        if (!mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) sc_shader_drop(&pb);
+        return k_rc_no_pipe;
+    }
     if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);
