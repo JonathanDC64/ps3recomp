@@ -388,6 +388,27 @@ static u8* tex_stage_alloc_buf(u64 bytes, gpu_buffer* buf, u64* at)
     return mp;
 }
 
+/* TEX_STAGE_SHRINK (1 by default on Android, 0 elsewhere): a buffer an area's
+ * load grew goes back down once the frames stage little again. After
+ * TEX_STAGE_QUIET frames (default 300, 10 s at 30 fps), each half's buffer at
+ * four times or more what the most of those frames needed is made again at
+ * that size (at least TEX_STAGE_MB), at the half's next turn. On a phone the
+ * buffers are the app's own memory: 1-1's load (500 MB of textures in one
+ * frame) kept 512 MB staged for the rest of the session, and Android's
+ * low-memory killer ended the game at the next area's load. Android's
+ * TEX_STAGE_MAX_MB is 128 for the same reason (a bigger frame's rest goes
+ * into one-off buffers, released the next frame). */
+#if defined(__ANDROID__)
+#define TEX_STAGE_MAX_DEF 128
+#define TEX_STAGE_SHRINK_DEF 1
+#else
+#define TEX_STAGE_MAX_DEF 512
+#define TEX_STAGE_SHRINK_DEF 0
+#endif
+static u64 s_ts_win_max;    /* the most a frame staged in this window */
+static u32 s_ts_win_n;      /* frames in it */
+static u64 s_ts_down[2];    /* the size half i goes down to at its next turn (0: none) */
+
 /* Start of a frame's uploads (s_rf_par, s_rf_buf set): the last batch's
  * one-off buffers go once the GPU is past it, and this half's buffer grows
  * to what the last frame used. The GPU is done with this half's buffer: its
@@ -400,14 +421,39 @@ static void tex_stage_frame(void)
     const u32 h = s_rf_buf;
     const u64 used = s_ts_off;
     s_ts_off = 0;
-    static u64 limit = 0;
-    if (!limit) limit = (u64)ps3_env_int("TEX_STAGE_MAX_MB", 512) << 20;
-    u64 cap = s_ts_cap[h] ? s_ts_cap[h] : (u64)ps3_env_int("TEX_STAGE_MB", 32) << 20;
+    static u64 limit = 0, base = 0;
+    static int shrink = -1, quiet = 0;
+    if (!limit) limit = (u64)ps3_env_int("TEX_STAGE_MAX_MB", TEX_STAGE_MAX_DEF) << 20;
+    if (!base) base = (u64)ps3_env_int("TEX_STAGE_MB", 32) << 20;
+    if (shrink < 0) {
+        shrink = ps3_env_int("TEX_STAGE_SHRINK", TEX_STAGE_SHRINK_DEF) != 0;
+        quiet = ps3_env_int("TEX_STAGE_QUIET", 300);
+        if (quiet < 1) quiet = 1;
+    }
+    u64 cap = s_ts_cap[h] ? s_ts_cap[h] : base;
     while (cap < used + used / 4 && cap < limit) cap *= 2;
     if (cap > limit) cap = limit;
-    if (GPU_VALID(s_ts_buf[h]) && cap <= s_ts_cap[h]) return;
+    int down = 0;
+    if (shrink) {
+        if (used > s_ts_win_max) s_ts_win_max = used;
+        if (++s_ts_win_n >= (u32)quiet) {
+            u64 want = base;
+            while (want < s_ts_win_max + s_ts_win_max / 4 && want < limit) want *= 2;
+            if (want > limit) want = limit;
+            for (int i = 0; i < 2; i++) s_ts_down[i] = s_ts_cap[i] >= want * 4 ? want : 0;
+            s_ts_win_n = 0;
+            s_ts_win_max = 0;
+        }
+        if (s_ts_down[h] && GPU_VALID(s_ts_buf[h]) && cap == s_ts_cap[h] && used + used / 4 <= s_ts_down[h]) {
+            cap = s_ts_down[h];
+            down = 1;
+        }
+        s_ts_down[h] = 0;
+    }
+    if (GPU_VALID(s_ts_buf[h]) && cap <= s_ts_cap[h] && !down) return;
     u8* mp = NULL;
     const gpu_buffer r = tex_stage_create(cap, &mp);
+    if (!GPU_VALID(r) && down) return;   /* (the bigger buffer stays) */
     if (!GPU_VALID(r)) {
         static int warned = 0;
         if (!warned++) fprintf(stderr, "[TEXSTAGE] no %llu MB staging buffer; staying at %llu MB%c",
@@ -416,8 +462,12 @@ static void tex_stage_frame(void)
         return;
     }
     if (GPU_VALID(s_ts_buf[h])) {
-        fprintf(stderr, "[TEXSTAGE] a frame staged %llu MB of textures: buffer grown to %llu MB%c",
-                (unsigned long long)(used >> 20), (unsigned long long)(cap >> 20), 10);
+        if (down)
+            fprintf(stderr, "[TEXSTAGE] buffer back down from %llu MB to %llu MB%c",
+                    (unsigned long long)(s_ts_cap[h] >> 20), (unsigned long long)(cap >> 20), 10);
+        else
+            fprintf(stderr, "[TEXSTAGE] a frame staged %llu MB of textures: buffer grown to %llu MB%c",
+                    (unsigned long long)(used >> 20), (unsigned long long)(cap >> 20), 10);
         tex_stage_drop(s_ts_buf[h]);
     }
     s_ts_buf[h] = r; s_ts_map[h] = mp; s_ts_cap[h] = cap;
@@ -468,6 +518,8 @@ static int tex_pool_get(int k, gpu_heap* heap, u64* off, int* reused)
         const gpu_heap nh = gpu_heap_create(s_rc_dev, &hd);
         if (!GPU_VALID(nh))
             return 0;
+        static int heaps = 0;   /* (the log's, every 256 MB: heaps are never released) */
+        if (++heaps % 4 == 0) printf("[RAM] texture memory: %d heaps of 64 MB (%d MB)\n", heaps, heaps * 64);
         /* The old heap's tail goes to the free lists. Blocks are carved in
          * any order, so align each piece to its own size. */
         if (GPU_VALID(s_tp_chunk)) {
