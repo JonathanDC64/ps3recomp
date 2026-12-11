@@ -968,15 +968,14 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_unused_att) b |= GPU_CAP_UNUSED_ATTACHMENTS;
     /* A Mac's drivers keep no compiled code in the pipeline cache from run to
      * run: the start's builds are kept for the draws instead. PS3_PSO_KEEP=0
-     * turns that off, 1 on for any driver (a test). A phone keeps them too:
-     * a draw that makes its pipeline, even from the cache, costs a phone's
-     * GPU thread about 1.5 ms, a few hundred of them as an area appears; the
-     * start's build of them all takes about 7 s over a full cache. */
-#if defined(__ANDROID__)
-    const uint32_t keep_default = 1;
-#else
+     * turns that off, 1 on for any driver (a test). Not on a phone: the
+     * Retroid Pocket 4 Pro's driver held 2 GB of the app's memory for the
+     * 12,400 kept pipelines (1-1 asks for about 200), and Android's
+     * low-memory killer ended the game at an area's load. A draw there
+     * makes its pipeline from the cache instead (about 1.5 ms of the GPU
+     * thread each, a few hundred as an area appears), and with the cache
+     * full the start builds none. */
     const uint32_t keep_default = dd->has_portability;
-#endif
     if (env_u32("PS3_PSO_KEEP", keep_default) != 0) b |= GPU_CAP_PIPELINES_KEPT;
     b &= ~mask;
     c->api = GPU_API_VULKAN;
