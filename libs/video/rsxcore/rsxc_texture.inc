@@ -747,8 +747,19 @@ static inline void tl_class(u32 fmt, rsx_texfmt* tfmt, int* compressed)
     *tfmt = tab[b].fmt; *compressed = tab[b].compressed;
 }
 
+/* PERF=1 with RF_SLOW_MS: the frame's uploads, split for the slow-frame line
+ * (rf_slow_report; reset at the draw pre-pass's start), in seconds: before
+ * the resource (layout, lookup, write-backs), the resource, the staging
+ * space, the decode, of that the BC decoded in software, the copy's
+ * recording, the view and the sum. Render thread only. */
+static double s_tup_s[7];
+static u32 s_tup_n, s_tup_new;   /* uploads; of them, new resources */
+static u64 s_tup_bytes;          /* staged */
+
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
+    const int tu_on = perf_on();
+    const double tu0 = tu_on ? perf_now() : 0.0;
     /* TEX_BUDGET=<n>: cap texture uploads per frame. Off by default -- it was
      * tried against the TDR and does not help, because PERF shows the upload
      * path costing 0.01s for 775 calls. Kept because it is the right lever if a
@@ -1015,6 +1026,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
     if (nlv > 1) face_dst = (face_dst + 511u) & ~511ull;
     int fresh = 0;
 
+    const double tu1 = tu_on ? perf_now() : 0.0;
     /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
      * the same dimensions would otherwise be reused with 1 array slice while the
      * cube path copies 6 subresources and writes a 6x upload buffer -- which
@@ -1037,6 +1049,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
         fresh = 1;
     }
 
+    const double tu2 = tu_on ? perf_now() : 0.0;
     gpu_buffer up = {0}; u64 up_at = 0;
     void* mapped = tex_stage_alloc_buf(face_dst * (cube ? 6 : 1), &up, &up_at);
     if (!mapped) {
@@ -1059,6 +1072,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * Uploading them as linear rows produced the diagonal-stripe garbage on
      * LBP's loading screen (every texture there is 0x85 swizzled). POT dims
      * only -- the hardware requires that for swizzled textures anyway. */
+    const double tu3 = tu_on ? perf_now() : 0.0;
     int swz = tl.swizzled;
     /* Cube textures store their 6 faces consecutively. Convert each into its own
      * slice of the upload buffer; the conversion below is unchanged and simply
@@ -1366,6 +1380,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
       } }
     }   /* end per-face conversion */
     off = _off0; mapped = _map0;
+    const double tu4 = tu_on ? perf_now() : 0.0;
 
     /* On the frame's recorder (step C4): the barriers, one copy per face,
      * the barriers back. */
@@ -1385,6 +1400,7 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
             gpu_cmd_copy_buf_to_tex(s_rc_cmd, t->tex, l + _f * nlv, 0, 0, 0, up, &fp);
         }
     gpu_cmd_barrier(s_rc_cmd, t->tex, GPU_STATE_COPY_DEST, GPU_STATE_PIXEL_SHADER_RESOURCE);
+    const double tu5 = tu_on ? perf_now() : 0.0;
     /* SRV at heap slot VP_TEX_SRV_BASE+slot */
     gpu_view_desc sv;
     memset(&sv, 0, sizeof sv);
@@ -1409,6 +1425,13 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
       t->csum = TEX_CSUM(vm_base + off, nb);
       t->fsum = ps3_env_int("TEX_VERIFY", 0) ? tex_csum_full(vm_base + off, nb) : 0; }
     #undef TEX_CSUM
+    if (tu_on) {
+        const double tu6 = perf_now();
+        s_tup_s[0] += tu1 - tu0; s_tup_s[1] += tu2 - tu1; s_tup_s[2] += tu3 - tu2; s_tup_s[3] += tu4 - tu3;
+        if (bcsw) s_tup_s[4] += tu4 - tu3;
+        s_tup_s[5] += tu5 - tu4; s_tup_s[6] += tu6 - tu5;
+        s_tup_n++; s_tup_new += (u32)fresh; s_tup_bytes += face_dst * (cube ? 6u : 1u);
+    }
     return slot;
 }
 

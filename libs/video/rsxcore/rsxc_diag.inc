@@ -316,6 +316,11 @@ static void rf_slow_report(void)
                 (s_rf_pp[3] - s_rf_pp0[3]) * 1000, s_rf_ppn[1] - s_rf_ppn0[1],
                 (s_rf_pp[4] - s_rf_pp0[4]) * 1000, s_rf_ppn[2] - s_rf_ppn0[2],
                 (s_rf_pp[5] - s_rf_pp0[5]) * 1000);
+    if (perf_on() && s_tup_n)
+        fprintf(stderr, " | uploads %u (%u new, %.1f MB): before %.1f create %.1f staging %.1f decode %.1f"
+                        " (bc %.1f) record %.1f view+sum %.1f",
+                s_tup_n, s_tup_new, (double)s_tup_bytes / 1048576.0, s_tup_s[0] * 1000, s_tup_s[1] * 1000,
+                s_tup_s[2] * 1000, s_tup_s[3] * 1000, s_tup_s[4] * 1000, s_tup_s[5] * 1000, s_tup_s[6] * 1000);
     fprintf(stderr, "%c", 10);
 }
 
@@ -497,6 +502,14 @@ static void rc_prof_title(const char* note)
     win_set_title(t);
 #endif
 }
+/* FRAME_LOG's last column (bg): what ran beside the frame, as bits: 1 the pipeline library's save, 2 the
+ * background pipeline builders (RSX_MV_BG, RSX_VRAW_BG), 4 the pipeline index's build, 8 the start's
+ * pipeline builds (manifest, neutral manifest). */
+static unsigned fl_bg(void)
+{
+    return (s_pso_lib_saving ? 1u : 0u) | (s_mvb_live ? 2u : 0u) | (s_pxb_live ? 4u : 0u) |
+           ((s_pso_pre_live || s_gmb_live) ? 8u : 0u);
+}
 static void frame_log(long long q0, long long q1)
 {
     static FILE* f = NULL; static int st = -1;
@@ -509,7 +522,7 @@ static void frame_log(long long q0, long long q1)
             snprintf(path, sizeof path, "%s", e);
             f = fopen(path, "w");
             if (!f) st = 0;
-            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store\n");
+            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store bg\n");
             LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); freq = fr.QuadPart;
         }
     }
@@ -523,12 +536,12 @@ static void frame_log(long long q0, long long q1)
         memset(&fs, 0, sizeof fs);
     const u32 fw = g_gcm_flip_words;
     const long long fq = g_gcm_flip_word_qpc;
-    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f\n",
+    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f %u\n",
             (q0 - first) * ms, prev ? (q0 - prev) * ms : 0.0,
             s_rf_entry_qpc ? (q0 - s_rf_entry_qpc) * ms : 0.0, (q1 - q0) * ms,
             fq ? (q0 - fq) * ms : -1.0, fw - fw_prev, s_dbg_last_draws,
             fs.present_count, fs.present_refresh_count, fs.sync_refresh_count,
-            s_fl_wait_ms, s_fl_store_ms);
+            s_fl_wait_ms, s_fl_store_ms, fl_bg());
     prev = q0; fw_prev = fw;
     { static int n = 0; if (++n % 64 == 0) fflush(f); }
 }

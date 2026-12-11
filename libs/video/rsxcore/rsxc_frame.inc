@@ -2022,6 +2022,7 @@ rtt_dump_done:;
      * A texture whose offset matches an offscreen RT samples the RT directly
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     RF_CP(3); rf_pp_snap(s_rf_pp0, s_rf_ppn0);
+    memset(s_tup_s, 0, sizeof s_tup_s); s_tup_n = s_tup_new = 0; s_tup_bytes = 0;
     late_check();
     double _pre0 = perf_on() ? perf_now() : 0.0;
     tcj_dispatch();

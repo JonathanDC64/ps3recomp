@@ -221,6 +221,7 @@ typedef struct {
     gm_rec rec;                         /* step P3S: its neutral manifest record (pso_create_cached) */
     int entry;                          /* its VPFPEntry */
     gpu_pipeline pso;
+    char what[sizeof t_pso_what];       /* which pipeline, for the waited lines (vp_get_fp_pso's) */
 } PsjJob;
 static PsjJob s_psj[PSJ_MAX];
 static int s_psj_n;                     /* jobs this frame (render thread) */
@@ -258,6 +259,7 @@ static void psj_take(LONG n)
 {
     for (LONG i; (i = InterlockedIncrement(&s_psj_next) - 1) < n; ) {
         PsjJob* j = &s_psj[i];
+        memcpy(t_pso_what, j->what, sizeof t_pso_what);
         j->pso = pso_create_cached(&j->pd, &j->rec);
         if (InterlockedDecrement(&s_psj_left) == 0) {
             AcquireSRWLockExclusive(&s_psjp.lk);   /* the render thread waits or has not looked yet */
@@ -300,6 +302,7 @@ static int psj_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
     j->pd = *pd;
     j->ps = ps;
     j->rec = *rec;
+    memcpy(j->what, t_pso_what, sizeof j->what);
     j->entry = at;
     j->pso = k_rc_no_pipe;
     return at;

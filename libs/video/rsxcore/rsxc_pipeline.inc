@@ -211,7 +211,9 @@ static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u
     if (n <= 0 || n >= (int)sizeof row) return;
     AcquireSRWLockExclusive(&s_pxr_lock);
     if (!s_pxr_loaded) pxr_load();
-    if (pxr_seen_add(fnv_bytes(14695981039346656037ull, row, (size_t)n))) {
+    const int fresh = pxr_seen_add(fnv_bytes(14695981039346656037ull, row, (size_t)n));
+    snprintf(t_pso_what, sizeof t_pso_what, "index row %s: %.*s", fresh ? "new" : "known", n, row);
+    if (fresh) {
         if (s_pxr_pend_n + (size_t)n + 1 > s_pxr_pend_cap) {
             const size_t cap = s_pxr_pend_cap ? s_pxr_pend_cap * 2 : 16384;
             char* g = (char*)realloc(s_pxr_pend, cap);
@@ -1014,11 +1016,20 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
             pd.vraw_fmt[k] = s_vrl[vlay].fmt[k];
             pd.vraw_kind[k] = s_vrl[vlay].kind[k];
         }
+    t_pso_what[0] = 0;   /* (pso_index_note's row, if it notes one) */
     /* (Not the twins or RSX_VRAW's variants: the index and the manifest name
      * today's pipelines.) */
     if (!key.mv && !vlay && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask,
                        GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv, fxv);
+    {   /* which pipeline, for pso_create_cached's waited lines */
+        char row[sizeof t_pso_what];
+        memcpy(row, t_pso_what, sizeof row);
+        snprintf(t_pso_what, sizeof t_pso_what, "fp 0x%08X, %s form, %s", fp_addr,
+                 key.mv ? "motion-vector" : vlay ? "raw"
+                 : (key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch)) ? "fetch" : "plain",
+                 row[0] ? row : "no index row");
+    }
     s_fp_vs4 = (int)key.vs4;
     /* Step P3S: its record in the neutral manifest: the two texts' keys and
      * vp_fp_desc's state (a draw on vp_vs_shader, which no key names, has
