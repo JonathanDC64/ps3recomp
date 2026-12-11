@@ -95,7 +95,8 @@ static int rsx_bc_sw(void)
     static int v = -1;
     if (v < 0) {
         if (!s_rc_dev) return 0;   /* (not up yet: ask again) */
-        v = (s_rc_dev->caps.bits & GPU_CAP_BC) ? 0 : 1;
+        /* RSX_BC_SW=1 (tests): on a GPU with the cap too, to try this path on a PC. */
+        v = (s_rc_dev->caps.bits & GPU_CAP_BC) && !ps3_env_int("RSX_BC_SW", 0) ? 0 : 1;
         if (v) printf("[RSX] no BC textures on this GPU: BC1-3 decoded to RGBA8 on upload\n");
     }
     return v;
@@ -348,6 +349,13 @@ static u8*             s_ts_map[2];
 static u64             s_ts_cap[2], s_ts_off;
 static gpu_buffer*     s_ts_grave;   /* destroyed by the next tex_stage_frame */
 static int             s_ts_grave_n, s_ts_grave_cap;
+/* For the slow-frame line, reset in tex_stage_frame: this frame's one-off
+ * buffers and their bytes, and the texture heaps it made (tex_pool_get)
+ * and (PERF=1) the time that took. */
+static u32             s_ts_one_n;
+static u64             s_ts_one_bytes;
+static u32             s_tp_heap_n;
+static double          s_tp_heap_s;
 static gpu_buffer tex_stage_create(u64 bytes, u8** map)
 {
     gpu_buffer_desc bd;
@@ -383,6 +391,7 @@ static u8* tex_stage_alloc_buf(u64 bytes, gpu_buffer* buf, u64* at)
     u8* mp = NULL;
     const gpu_buffer b = tex_stage_create(bytes, &mp);
     if (!GPU_VALID(b)) return NULL;
+    s_ts_one_n++; s_ts_one_bytes += bytes;
     tex_stage_drop(b);                  /* read by this frame's copy; gone next frame */
     *buf = b; *at = 0;
     return mp;
@@ -416,6 +425,8 @@ static u64 s_ts_down[2];    /* the size half i goes down to at its next turn (0:
  * batch, which the start of render_frame waited for). */
 static void tex_stage_frame(void)
 {
+    tdj_join();   /* (done at the last submit; here too, so no decode job ever outlives its frame) */
+    s_tp_heap_s = 0.0; s_tp_heap_n = 0; s_ts_one_n = 0; s_ts_one_bytes = 0;
     for (int i = 0; i < s_ts_grave_n; i++) gpu_buffer_destroy(s_rc_dev, s_ts_grave[i], s_last_batch_fence);
     s_ts_grave_n = 0;
     const u32 h = s_rf_buf;
@@ -515,7 +526,10 @@ static int tex_pool_get(int k, gpu_heap* heap, u64* off, int* reused)
         hd.size = TEX_POOL_CHUNK;
         hd.memory = GPU_MEM_GPU;
         hd.flags = GPU_HEAP_SAMPLED_TEXTURES;   /* any heap tier */
+        const double th = perf_on() ? perf_now() : 0.0;
         const gpu_heap nh = gpu_heap_create(s_rc_dev, &hd);
+        if (th > 0.0) s_tp_heap_s += perf_now() - th;
+        s_tp_heap_n++;
         if (!GPU_VALID(nh))
             return 0;
         static int heaps = 0;   /* (the log's, every 256 MB: heaps are never released) */
@@ -751,10 +765,253 @@ static inline void tl_class(u32 fmt, rsx_texfmt* tfmt, int* compressed)
  * (rf_slow_report; reset at the draw pre-pass's start), in seconds: before
  * the resource (layout, lookup, write-backs), the resource, the staging
  * space, the decode, of that the BC decoded in software, the copy's
- * recording, the view and the sum. Render thread only. */
-static double s_tup_s[7];
+ * recording, the view and the sum; [7] tdj_join's wait (RSX_TEX_JOBS).
+ * Render thread only. */
+static double s_tup_s[8];
 static u32 s_tup_n, s_tup_new;   /* uploads; of them, new resources */
 static u64 s_tup_bytes;          /* staged */
+
+/* RSX_TEX_JOBS=<n> (live; default 3; 0 = off; at most 7): on a GPU without
+ * BC (bcsw, a phone's Mali) a texture's blocks are decoded on n worker
+ * threads while the render thread goes on to the next texture and the draws,
+ * instead of each in turn as it uploads. Every decode is done before the
+ * frame's commands go to the GPU (tdj_join, in frame_cmd_submit), so the
+ * frame is the same. A level is cut into bands of rows, so one big texture
+ * spreads too. A GPU with BC never decodes, so the workers never start. Why:
+ * the Retroid's cutscene->play load uploads ~1061 textures in one frame,
+ * 84-88 ms; its Nexus arrival decoded 98 new textures for 64 ms on the
+ * render thread, and with 3 workers the frame waited 0.8 ms for them.
+ * (Lowering it live keeps the workers already started.)
+ * RSX_TEX_JOBS_COPY (live; default 1): the blocks are copied out of guest
+ * memory as the texture uploads, where the decode read them before, so a
+ * game writing them later in the frame changes nothing; 0 reads them when
+ * the job runs. */
+#define TDJ_MAX 8192
+#define TDJ_THREADS_MAX 7
+#define TDJ_BAND_TEXELS 65536u
+#define TDJ_CHUNK ((size_t)16 << 20)
+#define TDJ_ARENA_MAX ((size_t)64 << 20)   /* copied blocks before a join (a phone's memory) */
+typedef struct {
+    const u8* src;
+    const u8* gsrc;                     /* (in guest memory, for RSX_TEX_JOBS_CHECK) */
+    u8* dst;
+    u32 row_bytes, w, h, pitch;
+    int kind;
+} TdjJob;
+static TdjJob s_tdj[TDJ_MAX];
+static int s_tdj_q;                     /* jobs written (render thread); tdj_give hands them over */
+static volatile LONG s_tdj_n;           /* jobs handed over */
+static volatile LONG s_tdj_next;        /* the next one to take */
+static volatile LONG s_tdj_left;        /* handed over and not done yet */
+static volatile LONG s_tdj_sleeping;    /* workers waiting for jobs */
+static struct {
+    SRWLOCK            lk;
+    CONDITION_VARIABLE cv;              /* workers: jobs handed over */
+    CONDITION_VARIABLE done;            /* tdj_join: the last job is done */
+    int                started;         /* (render thread) */
+} s_tdjp = { SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT };
+typedef struct TdjChunk { struct TdjChunk* next; size_t cap, used; } TdjChunk;
+static TdjChunk* s_tdj_arena;           /* the copied blocks; the newest chunk first */
+static size_t s_tdj_arena_used;         /* bytes of them since the last join */
+
+static LONG tdj_ld(volatile LONG* p) { return InterlockedCompareExchange(p, 0, 0); }   /* (a full barrier) */
+
+static int tdj_threads(void)
+{
+    static int want = -2;
+    PS3_KNOB(want, ps3_env_int("RSX_TEX_JOBS", 3));
+    return want <= 0 ? 0 : want < TDJ_THREADS_MAX ? want : TDJ_THREADS_MAX;
+}
+
+/* One job, if one is waiting: 0 when none is. */
+static int tdj_take_one(void)
+{
+    for (;;) {
+        const LONG i = tdj_ld(&s_tdj_next);
+        if (i >= tdj_ld(&s_tdj_n)) return 0;
+        if (InterlockedCompareExchange(&s_tdj_next, i + 1, i) != i) continue;
+        const TdjJob* j = &s_tdj[i];
+        rsx_bc_decode_image(j->kind, j->src, j->row_bytes, j->w, j->h, j->dst, j->pitch);
+        if (InterlockedDecrement(&s_tdj_left) == 0) {
+            AcquireSRWLockExclusive(&s_tdjp.lk);   /* tdj_join waits or has not looked yet */
+            ReleaseSRWLockExclusive(&s_tdjp.lk);
+            WakeAllConditionVariable(&s_tdjp.done);
+        }
+        return 1;
+    }
+}
+
+static DWORD WINAPI tdj_worker(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        while (tdj_take_one()) {}
+        /* sleeping goes up before the look, and tdj_give hands over before
+         * it reads sleeping: one of the two sees the other. */
+        AcquireSRWLockExclusive(&s_tdjp.lk);
+        InterlockedIncrement(&s_tdj_sleeping);
+        while (tdj_ld(&s_tdj_next) >= tdj_ld(&s_tdj_n))
+            SleepConditionVariableSRW(&s_tdjp.cv, &s_tdjp.lk, INFINITE, 0);
+        InterlockedDecrement(&s_tdj_sleeping);
+        ReleaseSRWLockExclusive(&s_tdjp.lk);
+    }
+    return 0;
+}
+
+/* The jobs written since the last call, to the workers. */
+static void tdj_give(void)
+{
+    const LONG n = tdj_ld(&s_tdj_n), k = (LONG)s_tdj_q - n;
+    if (k <= 0) return;
+    InterlockedExchangeAdd(&s_tdj_left, k);
+    InterlockedExchange(&s_tdj_n, (LONG)s_tdj_q);
+    if (tdj_ld(&s_tdj_sleeping)) {
+        AcquireSRWLockExclusive(&s_tdjp.lk);   /* a worker that looked is asleep now */
+        ReleaseSRWLockExclusive(&s_tdjp.lk);
+        if (k > 1) WakeAllConditionVariable(&s_tdjp.cv);
+        else WakeConditionVariable(&s_tdjp.cv);
+    }
+}
+
+/* Before the frame's commands go to the GPU (frame_cmd_submit), or when the
+ * job table is full: the render thread decodes too, until every job is done.
+ * The first chunk of copied blocks stays for the next frame; a load's others
+ * go. */
+static void tdj_join(void)
+{
+    if (!s_tdj_q) return;
+    const double t0 = perf_now();
+    tdj_give();
+    while (tdj_take_one()) {}
+    if (tdj_ld(&s_tdj_left) > 0) {
+        AcquireSRWLockExclusive(&s_tdjp.lk);
+        while (tdj_ld(&s_tdj_left) > 0)
+            SleepConditionVariableSRW(&s_tdjp.done, &s_tdjp.lk, INFINITE, 0);
+        ReleaseSRWLockExclusive(&s_tdjp.lk);
+    }
+    /* RSX_TEX_JOBS_CHECK=1 (tests): every job decoded again here, from guest
+     * memory, and compared with what the workers left in the staging. */
+    static int check = -2;
+    PS3_KNOB(check, ps3_env_int("RSX_TEX_JOBS_CHECK", 0));
+    if (check) {
+        static u64 jobs, bad, moved;
+        static int said;
+        u32 now_bad = 0, now_moved = 0;
+        for (int i = 0; i < s_tdj_q; i++) {
+            const TdjJob* j = &s_tdj[i];
+            /* the game wrote the blocks after they were copied (RSX_TEX_JOBS_COPY): not compared */
+            const size_t sb = (size_t)((j->h + 3u) / 4u - 1u) * j->row_bytes
+                            + (size_t)((j->w + 3u) / 4u) * (j->kind == 1 ? 8u : 16u);
+            if (j->src != j->gsrc && memcmp(j->src, j->gsrc, sb)) { now_moved++; continue; }
+            u8* const t = (u8*)malloc((size_t)j->w * 4u * j->h);
+            if (!t) continue;
+            rsx_bc_decode_image(j->kind, j->gsrc, j->row_bytes, j->w, j->h, t, j->w * 4u);
+            for (u32 y = 0; y < j->h; y++)
+                if (memcmp(t + (size_t)y * j->w * 4u, j->dst + (size_t)y * j->pitch, (size_t)j->w * 4u)) {
+                    now_bad++;
+                    break;
+                }
+            free(t);
+        }
+        jobs += (u64)s_tdj_q; bad += now_bad; moved += now_moved;
+        if (said < 20 && (now_bad || now_moved || !said) && ++said)
+            printf("[RSX] decode jobs checked: %d this frame, %u differ, %u written by the game since"
+                   " (so far %llu jobs, %llu differ, %llu written) (RSX_TEX_JOBS_CHECK)\n",
+                   s_tdj_q, now_bad, now_moved, (unsigned long long)jobs, (unsigned long long)bad,
+                   (unsigned long long)moved);
+    }
+    /* n first: a worker that reads the old next then finds no job. */
+    InterlockedExchange(&s_tdj_n, 0);
+    InterlockedExchange(&s_tdj_next, 0);
+    s_tdj_q = 0;
+    TdjChunk* keep = NULL;
+    for (TdjChunk* c = s_tdj_arena; c; ) {
+        TdjChunk* const nx = c->next;
+        if (!keep && c->cap == TDJ_CHUNK) { keep = c; c->used = 0; c->next = NULL; }
+        else free(c);
+        c = nx;
+    }
+    s_tdj_arena = keep;
+    s_tdj_arena_used = 0;
+    s_tup_s[7] += perf_now() - t0;
+}
+
+static u8* tdj_arena(size_t n)
+{
+    n = (n + 63u) & ~(size_t)63u;
+    TdjChunk* c = s_tdj_arena;
+    if (!c || c->used + n > c->cap) {
+        const size_t cap = n > TDJ_CHUNK ? n : TDJ_CHUNK;
+        c = (TdjChunk*)malloc(sizeof(TdjChunk) + cap);
+        if (!c) return NULL;
+        c->cap = cap; c->used = 0; c->next = s_tdj_arena;
+        s_tdj_arena = c;
+    }
+    u8* const p = (u8*)(c + 1) + c->used;
+    c->used += n;
+    s_tdj_arena_used += n;
+    return p;
+}
+
+/* bcsw: one face's levels (src: the face in guest memory; dst: its place in
+ * the staging, lvl_at/lvl_pitch as the upload lays it out) as jobs. 0: not
+ * taken (jobs off, or no memory): the caller decodes them as before. */
+static int tdj_add_face(int kind, const u8* src, u32 w, u32 h, u32 row_bytes, const rsx_tex_level* lvl, u32 nlv,
+                        u8* dst, const u64* lvl_at, const u32* lvl_pitch)
+{
+    const int want = tdj_threads();
+    if (!want) return 0;
+    while (s_tdjp.started < want) {
+        HANDLE th = CreateThread(NULL, 0, tdj_worker, NULL, 0, NULL);
+        if (!th) break;
+        CloseHandle(th);
+        s_tdjp.started++;
+    }
+    if (!s_tdjp.started) return 0;
+    const u32 bsz = kind == 1 ? 8u : 16u;
+    u32 lw[RSX_MAX_TEXTURE_LEVELS], lh[RSX_MAX_TEXTURE_LEVELS], lrb[RSX_MAX_TEXTURE_LEVELS];
+    u32 lso[RSX_MAX_TEXTURE_LEVELS], band[RSX_MAX_TEXTURE_LEVELS];
+    u32 need = 0;
+    size_t span = 0;
+    for (u32 l = 0; l < nlv; l++) {
+        lw[l] = l ? lvl[l].w : w;
+        lh[l] = l ? lvl[l].h : h;
+        lrb[l] = l ? lvl[l].tl.row_bytes : row_bytes;
+        lso[l] = l ? lvl[l].offset : 0u;
+        u32 b = (TDJ_BAND_TEXELS / (lw[l] ? lw[l] : 1u)) & ~3u;
+        band[l] = b < 4u ? 4u : b;
+        need += (lh[l] + band[l] - 1u) / band[l];
+        /* what rsx_bc_decode_image reads of it */
+        const size_t end = lso[l] + (size_t)((lh[l] + 3u) / 4u - 1u) * lrb[l] + (size_t)((lw[l] + 3u) / 4u) * bsz;
+        if (end > span) span = end;
+    }
+    if (need > TDJ_MAX) return 0;
+    static int copy = -2;
+    PS3_KNOB(copy, ps3_env_int("RSX_TEX_JOBS_COPY", 1));
+    if ((u32)s_tdj_q + need > TDJ_MAX || (copy && s_tdj_arena_used && s_tdj_arena_used + span > TDJ_ARENA_MAX))
+        tdj_join();   /* full: what is there first */
+    const u8* base = src;
+    if (copy) {
+        u8* const a = tdj_arena(span);
+        if (!a) return 0;
+        memcpy(a, src, span);
+        base = a;
+    }
+    for (u32 l = 0; l < nlv; l++)
+        for (u32 y = 0; y < lh[l]; y += band[l]) {
+            TdjJob* const j = &s_tdj[s_tdj_q++];
+            j->src = base + lso[l] + (size_t)(y / 4u) * lrb[l];
+            j->gsrc = src + lso[l] + (size_t)(y / 4u) * lrb[l];
+            j->dst = dst + lvl_at[l] + (u64)y * lvl_pitch[l];
+            j->row_bytes = lrb[l];
+            j->w = lw[l];
+            j->h = lh[l] - y < band[l] ? lh[l] - y : band[l];
+            j->pitch = lvl_pitch[l];
+            j->kind = kind;
+        }
+    tdj_give();
+    return 1;
+}
 
 static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips)
 {
@@ -1108,10 +1365,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
      * it by calling this rather than porting the loops again. */
     if (bcsw) {
         const int kind = tl.fmt == RSX_TEXFMT_BC1 ? 1 : tl.fmt == RSX_TEXFMT_BC2 ? 2 : 3;
-        rsx_bc_decode_image(kind, vm_base + off, tl.row_bytes, w, h, (u8*)mapped, pitch);
-        for (u32 l = 1; l < nlv; l++)
-            rsx_bc_decode_image(kind, vm_base + off + lvl[l].offset, lvl[l].tl.row_bytes, lvl[l].w, lvl[l].h,
-                                (u8*)mapped + lvl_at[l], lvl_pitch[l]);
+        if (!tdj_add_face(kind, vm_base + off, w, h, tl.row_bytes, lvl, nlv, (u8*)mapped, lvl_at, lvl_pitch)) {
+            rsx_bc_decode_image(kind, vm_base + off, tl.row_bytes, w, h, (u8*)mapped, pitch);
+            for (u32 l = 1; l < nlv; l++)
+                rsx_bc_decode_image(kind, vm_base + off + lvl[l].offset, lvl[l].tl.row_bytes, lvl[l].w,
+                                    lvl[l].h, (u8*)mapped + lvl_at[l], lvl_pitch[l]);
+        }   /* (else on the workers, RSX_TEX_JOBS) */
     } else {
     rsx_texture_decode(mapped, pitch, vm_base + off, w, h, &tl,
                        rsx_texture_argb_is_rgba());

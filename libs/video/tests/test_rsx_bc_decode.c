@@ -105,6 +105,40 @@ int main(void)
         }
     }
 
+    /* Images of random blocks, every kind, edges clipped or not: the same bytes as rsx_bc_decode_block one
+     * block at a time (the whole-block fast path against the reference), row padding untouched */
+    {
+        static uint8_t src[16 * 9 * 16], dst[37 * 160], want[37 * 160];
+        uint32_t seed = 12345u;
+        const uint32_t sizes[][2] = { { 4, 4 }, { 8, 8 }, { 36, 36 }, { 33, 37 }, { 35, 32 }, { 1, 1 }, { 2, 6 },
+                                      { 7, 4 }, { 32, 3 } };
+        for (int kind = 1; kind <= 3; kind++)
+            for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+                const uint32_t w = sizes[s][0], h = sizes[s][1], bsz = kind == 1 ? 8u : 16u;
+                const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * bsz + 8, pitch = w * 4 + 12;
+                for (size_t i = 0; i < sizeof src; i++) {
+                    seed = seed * 1103515245u + 12345u;
+                    src[i] = (uint8_t)(seed >> 16);
+                }
+                if (kind == 3) src[0] = src[1];   /* both alpha ramps, both BC1 colour modes, come up at random */
+                memset(dst, 0xEE, sizeof dst);
+                memset(want, 0xEE, sizeof want);
+                for (uint32_t by = 0; by < bh; by++)
+                    for (uint32_t bx = 0; bx < bw; bx++) {
+                        rsx_bc_decode_block(kind, src + by * row + bx * bsz, px);
+                        for (uint32_t y = 0; y < 4 && by * 4 + y < h; y++)
+                            for (uint32_t x = 0; x < 4 && bx * 4 + x < w; x++)
+                                memcpy(want + (by * 4 + y) * pitch + (bx * 4 + x) * 4, px + (y * 4 + x) * 4, 4);
+                    }
+                rsx_bc_decode_image(kind, src, row, w, h, dst, pitch);
+                if (memcmp(dst, want, sizeof dst)) {
+                    fprintf(stderr, "image kind %d %ux%u: differs from the blocks\n", kind, w, h);
+                    assert(0);
+                    return 1;
+                }
+            }
+    }
+
     puts("rsx_bc_decode: ok");
     return 0;
 }

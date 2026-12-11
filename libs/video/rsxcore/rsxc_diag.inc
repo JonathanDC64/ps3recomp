@@ -321,6 +321,11 @@ static void rf_slow_report(void)
                         " (bc %.1f) record %.1f view+sum %.1f",
                 s_tup_n, s_tup_new, (double)s_tup_bytes / 1048576.0, s_tup_s[0] * 1000, s_tup_s[1] * 1000,
                 s_tup_s[2] * 1000, s_tup_s[3] * 1000, s_tup_s[4] * 1000, s_tup_s[5] * 1000, s_tup_s[6] * 1000);
+    if (perf_on() && s_tup_s[7] > 0.0)
+        fprintf(stderr, " | decode jobs' wait %.1f", s_tup_s[7] * 1000);   /* (RSX_TEX_JOBS: tdj_join) */
+    if (s_tp_heap_n || s_ts_one_n)
+        fprintf(stderr, " | new texture heaps %u (%.1f ms), one-off staging buffers %u (%.1f MB)", s_tp_heap_n,
+                s_tp_heap_s * 1000, s_ts_one_n, (double)s_ts_one_bytes / 1048576.0);
     fprintf(stderr, "%c", 10);
 }
 

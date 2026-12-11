@@ -49,9 +49,12 @@ static void frame_cmd_begin(u32 slot)
  * may touch the acquired image (the frame's blit, the repaint's, a
  * capture's readback), so each waits for it and lets the present wait for
  * it, as gpu.h asks (step C8b: D3D12 needs neither; the null backend
- * checks both, as Vulkan needs them). */
+ * checks both, as Vulkan needs them). The textures decoded on workers
+ * (RSX_TEX_JOBS) are all in the staging first. */
+static void tdj_join(void);   /* (rsxc_texture.inc) */
 static void frame_cmd_submit(void)
 {
+    tdj_join();
     gpu_submit_desc how;
     memset(&how, 0, sizeof how);
     how.swapchain = s_rc_swap;
