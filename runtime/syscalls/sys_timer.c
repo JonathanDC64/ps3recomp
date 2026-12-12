@@ -114,11 +114,24 @@ static void write_be64(uint32_t addr, uint64_t val)
 void (*g_shadow_stack_dump_hook)(void) = 0;
 
 /* A usleep of at most USLEEP_YIELD_US microseconds (default 10; 0 = none)
- * is a yield, not idling: see the sub-millisecond branch below. */
+ * is a yield, not idling: see the sub-millisecond branch below.
+ *
+ * 0 on Android: there the timer wakes within ~50 us, and the in-place wait
+ * kept the Havok thread's usleep(1) poll on a big core the SPU jobs it
+ * waits for needed. With the poll asleep after a streak, after breaks in
+ * 1-1 (Retroid Pocket 4 Pro, six runs XYZZYX, cooled before each) frames
+ * over 45 ms went 195 / 124 -> 94 / 87 and over 60 ms 50 / 32 -> 27 / 24,
+ * with all threads using 0.2-0.4 of a core less. A yield to the scheduler
+ * (USLEEP_SHORT_SWITCH=1) did about as well as the timer (104 / 109). */
+#if defined(__ANDROID__)
+#define USLEEP_YIELD_US_DEF 0
+#else
+#define USLEEP_YIELD_US_DEF 10
+#endif
 static uint64_t usleep_yield_us(void)
 {
     static int s_yield = -1;
-    PS3_KNOB(s_yield, getenv("USLEEP_YIELD_US") ? atoi(getenv("USLEEP_YIELD_US")) : 10);
+    PS3_KNOB(s_yield, getenv("USLEEP_YIELD_US") ? atoi(getenv("USLEEP_YIELD_US")) : USLEEP_YIELD_US_DEF);
     return s_yield > 0 ? (uint64_t)s_yield : 0;
 }
 
