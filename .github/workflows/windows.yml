@@ -91,7 +91,7 @@ jobs:
             "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc.zip"
           [ "$(stat -c %s sccache.zip)" = "$SCCACHE_ARCHIVE_SIZE" ] || { echo "::error::sccache.zip has the wrong size"; exit 1; }
           echo "$SCCACHE_ARCHIVE_SHA256  sccache.zip" | sha256sum -c -
-          unzip -q sccache.zip
+          python -m zipfile -e sccache.zip .   # (newer Windows images have no unzip)
           d="$RUNNER_TEMP/sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc"
           [ -f "$d/sccache.exe" ] || { echo "::error::no sccache.exe in the archive"; exit 1; }
           echo "$d" >> "$GITHUB_PATH"
