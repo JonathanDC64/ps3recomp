@@ -497,6 +497,7 @@ static void rc_prof_title(const char* note)
     win_set_title(t);
 #endif
 }
+#include "ps3emu/wait_prof.h"
 static void frame_log(long long q0, long long q1)
 {
     static FILE* f = NULL; static int st = -1;
@@ -509,7 +510,7 @@ static void frame_log(long long q0, long long q1)
             snprintf(path, sizeof path, "%s", e);
             f = fopen(path, "w");
             if (!f) st = 0;
-            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store\n");
+            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store%s\n", wp_on() ? wait_prof_header() : "");
             LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); freq = fr.QuadPart;
         }
     }
@@ -523,12 +524,14 @@ static void frame_log(long long q0, long long q1)
         memset(&fs, 0, sizeof fs);
     const u32 fw = g_gcm_flip_words;
     const long long fq = g_gcm_flip_word_qpc;
-    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f\n",
+    char wpb[256]; wpb[0] = 0;
+    if (wp_on()) wait_prof_columns(wpb, sizeof wpb);
+    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f%s\n",
             (q0 - first) * ms, prev ? (q0 - prev) * ms : 0.0,
             s_rf_entry_qpc ? (q0 - s_rf_entry_qpc) * ms : 0.0, (q1 - q0) * ms,
             fq ? (q0 - fq) * ms : -1.0, fw - fw_prev, s_dbg_last_draws,
             fs.present_count, fs.present_refresh_count, fs.sync_refresh_count,
-            s_fl_wait_ms, s_fl_store_ms);
+            s_fl_wait_ms, s_fl_store_ms, wpb);
     prev = q0; fw_prev = fw;
     { static int n = 0; if (++n % 64 == 0) fflush(f); }
 }

@@ -27,6 +27,7 @@ endif()
 add_executable(test_system_time
     test_system_time.c
     "${PS3RECOMP_TREE_ROOT}/runtime/syscalls/sys_timer.c"
+    "${PS3RECOMP_TREE_ROOT}/runtime/diag/wait_prof.c"
     "${PS3RECOMP_TREE_ROOT}/runtime/platform/plat_posix.c"
 )
 if(NOT WIN32)

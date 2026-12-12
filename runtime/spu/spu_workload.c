@@ -7,6 +7,7 @@
  */
 #include "spu_workload.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "spu_lifted_job.h"   /* spu_run_lifted_job */
 #include "../../libs/spurs/spurs_taskset.h"   /* taskset bitset layout + atomic set/clear */
 #include "../ps3_log.h"      /* ps3_log_verbose */
@@ -1234,7 +1235,10 @@ static void spu_async_run(spu_async_job* j)
  * when one returns instead of exiting. */
 static void spu_async_run_one(void* p)
 {
+    const int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+    const int wp_img = wp0 ? (int)((spu_async_job*)p)->image_id : 0;   /* (the job is freed by the run) */
     spu_async_run((spu_async_job*)p);
+    if (wp0) wait_prof_add(wp_img == 7 ? WP_RUN7 : wp_img == 8 ? WP_RUN8 : WP_RUNX, wp0);
     /* Nothing on this stack may stay in the lock-line reserver set or hold an
      * MFC slot: the job's stack-local contexts are gone once it returns. */
     uintptr_t lo, hi;

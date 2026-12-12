@@ -14,6 +14,7 @@
 
 #include "spu_dma.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
 #include "spu_lockstep.h"
@@ -1916,6 +1917,7 @@ static void spu_llar_idle_wait(spu_context* ctx)
     if (mark) mark("spu_wake", (uint32_t)ctx->image_id, ctx->resv_ea);
     LARGE_INTEGER nap_t1; QueryPerformanceCounter(&nap_t1);
     t_nap_ticks += (unsigned long long)(nap_t1.QuadPart - nap_t0.QuadPart);   /* SPU_RATE */
+    if (wp_on()) wait_prof_add_ticks(WP_NAP, (int64_t)(nap_t1.QuadPart - nap_t0.QuadPart));
 }
 
 /* Block the calling SPU host thread until `channel` is readable. */

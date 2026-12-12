@@ -17,6 +17,7 @@
  */
 #include "spu_async_pool.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "../platform/plat.h"
 #include <stdlib.h>
 
@@ -41,6 +42,7 @@ typedef struct spu_async_worker {
     spu_async_pool_fn fn;
     void* arg;
     int own;                          /* own thread: exit after the job */
+    int64_t wp_hand;                  /* WAIT_PROF: when the job was handed over */
     struct spu_async_worker* next;    /* idle list */
 } spu_async_worker;
 static plat_mutex s_aw_lock = PLAT_MUTEX_INIT;
@@ -86,10 +88,12 @@ static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
      * instead of killing the process silently with 0x80000001. */
     plat_thread_stack_guarantee(SPU_ASYNC_GUARANTEE);
     spu_async_worker* w = (spu_async_worker*)p;
+    if (wp_on()) wait_prof_set_class(WP_CLS_JOB);
     for (;;) {
         spu_async_pool_fn fn = w->fn;
         void* arg = w->arg;
         w->fn = NULL;
+        if (w->wp_hand) { const int64_t t = w->wp_hand; w->wp_hand = 0; wait_prof_add(WP_HAND, t); }
         fn(arg);
         if (w->own || !spu_aw_park(w)) break;
     }
@@ -108,13 +112,19 @@ static int spu_async_pool_on(void)
 int spu_async_pool_start(spu_async_pool_fn fn, void* arg, int own_thread)
 {
     spu_async_worker* w = (!own_thread && spu_async_pool_on()) ? spu_aw_take() : NULL;
-    if (w) { w->fn = fn; w->arg = arg; plat_event_set(&w->ev); return 1; }
+    if (w) {
+        w->fn = fn; w->arg = arg;
+        if (wp_on()) w->wp_hand = wait_prof_now();
+        plat_event_set(&w->ev);
+        return 1;
+    }
     w = (spu_async_worker*)calloc(1, sizeof *w);
     if (!w) return 0;
     if (!plat_event_init(&w->ev)) { free(w); return 0; }
     w->fn = fn;
     w->arg = arg;
     w->own = own_thread;
+    if (wp_on()) w->wp_hand = wait_prof_now();
     if (!plat_thread_start_detached(spu_async_thread, w, SPU_ASYNC_STACK)) {
         plat_event_destroy(&w->ev);
         free(w);

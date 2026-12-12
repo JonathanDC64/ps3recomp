@@ -58,6 +58,7 @@ add_executable(sync_stress
     "${RUNTIME_SYNC_DIR}/sys_semaphore.c"
     "${RUNTIME_SYNC_DIR}/sys_event.c"
     "${RUNTIME_SYNC_DIR}/sys_rwlock.c"
+    "${PS3RECOMP_TREE_ROOT}/runtime/diag/wait_prof.c"
 )
 if(NOT WIN32)
     # The Win32 handle, wait and thread API the harness drives.
@@ -111,7 +112,8 @@ if(WIN32)
     add_executable(test_cond_semantics
         test_cond_semantics.c test_shims.c
         "${RUNTIME_SYNC_DIR}/sys_mutex.c"
-        "${RUNTIME_SYNC_DIR}/sys_cond.c")
+        "${RUNTIME_SYNC_DIR}/sys_cond.c"
+        "${PS3RECOMP_TREE_ROOT}/runtime/diag/wait_prof.c")
     target_include_directories(test_cond_semantics PRIVATE
         "${PS3RECOMP_TREE_ROOT}" "${PS3RECOMP_TREE_ROOT}/include")
     target_compile_definitions(test_cond_semantics PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -124,7 +126,8 @@ if(WIN32)
     add_executable(test_destroy_semantics
         test_destroy_semantics.c test_shims.c
         "${RUNTIME_SYNC_DIR}/sys_mutex.c"
-        "${RUNTIME_SYNC_DIR}/sys_cond.c")
+        "${RUNTIME_SYNC_DIR}/sys_cond.c"
+        "${PS3RECOMP_TREE_ROOT}/runtime/diag/wait_prof.c")
     target_include_directories(test_destroy_semantics PRIVATE
         "${PS3RECOMP_TREE_ROOT}" "${PS3RECOMP_TREE_ROOT}/include")
     target_compile_definitions(test_destroy_semantics PRIVATE _CRT_SECURE_NO_WARNINGS)
