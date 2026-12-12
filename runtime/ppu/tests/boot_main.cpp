@@ -721,6 +721,14 @@ static DWORD WINAPI vblank_ticker(LPVOID)
 #elif defined(__APPLE__)
     pthread_setname_np("RSX");
 #endif
+    /* RSX_FAST_CPUS: on a CPU with big and little cores (a phone), this thread, which walks the FIFO and
+     * renders, kept off the little ones (plat_thread_fast_cpus). Threads it starts go back to every CPU
+     * (plat_fast_keep). 0 = the system places it. */
+    {
+        const int fast = ps3_env_int("RSX_FAST_CPUS", 0);
+        const int n = fast > 0 ? plat_thread_fast_cpus() : 0;
+        if (n) fprintf(stderr, "[RSX] the RSX thread kept on the %d fastest CPUs (RSX_FAST_CPUS=%d)\n", n, fast);
+    }
     /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
      * gave cellGame, else a neutral name. It used to fall back to a specific
      * other title, so every port announced itself as that game. */
