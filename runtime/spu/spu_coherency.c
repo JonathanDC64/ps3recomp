@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "spu_coherency.h"
 
 /* A variable alone on a 64-byte cache line. */
@@ -186,6 +187,7 @@ static SPU_LL_NOINLINE void spu_ll_acquire_wait(unsigned i, int s_st)
     volatile long* l = &g_ll[i].v;
     unsigned spins = 0;
     int contended = 0;
+    int64_t wp0 = 0;   /* WAIT_PROF: when the first take failed */
 #if SPU_LL_STATS
     unsigned long holder = 0;
     LARGE_INTEGER w0 = {0};
@@ -199,12 +201,14 @@ static SPU_LL_NOINLINE void spu_ll_acquire_wait(unsigned i, int s_st)
 #if SPU_LL_STATS
         if (!contended && s_st) { holder = g_lockline_holder_line.v; QueryPerformanceCounter(&w0); }
 #endif
+        if (!contended && wp_on()) wp0 = wait_prof_now();
         contended = 1;
         do {
             spu_ll_pause();
             if (++spins >= 4096) { spins = 0; spu_ll_yield(); }
         } while (spu_ll_held(l));
     }
+    if (wp0) wait_prof_add(WP_LL, wp0);
 #if SPU_LL_STATS
     if (s_st) {
         unsigned long long wait = 0;
