@@ -60,8 +60,9 @@ static void cap_write_bmp(const char* path, const void* mapped, u32 w, u32 h,
  * waits, maps. `prior` is the resource's current tracked state (restored after
  * the copy so the caller's state tracking stays valid). */
 /* RSX_HDR_SNAP's file (see HDR output): an "HDRP w h" line, then the RGBA
- * halves, and a line with the brightest value and the share of pixels above
- * paper white. */
+ * halves (FP16 scRGB), or with HDR10 an "HDRQ w h" line, then the
+ * R10G10B10A2 words (PQ, BT.2020); and a line with the brightest value and
+ * the share of pixels above paper white (HDR10's decoded to scRGB first). */
 static float half_value(u16 v)
 {
     const u32 sg = (u32)(v >> 15) << 31, e = (v >> 10) & 0x1Fu, m = v & 0x3FFu;
@@ -72,12 +73,13 @@ static float half_value(u16 v)
     return f;
 }
 static int s_cap_raw;
-static void cap_write_raw(const char* path, const void* mapped, u32 w, u32 h, u32 pitch)
+static void cap_write_raw(const char* path, const void* mapped, u32 w, u32 h, u32 pitch, gpu_format fmt)
 {
+    const int pq = fmt == GPU_FORMAT_R10G10B10A2_UNORM;
     FILE* f = fopen(path, "wb");
     if (f) {
-        fprintf(f, "HDRP %u %u\n", w, h);
-        for (u32 y = 0; y < h; y++) fwrite((const u8*)mapped + (u64)y * pitch, 8, w, f);
+        fprintf(f, "%s %u %u\n", pq ? "HDRQ" : "HDRP", w, h);
+        for (u32 y = 0; y < h; y++) fwrite((const u8*)mapped + (u64)y * pitch, pq ? 4 : 8, w, f);
         fclose(f);
     }
     const float white = hdr_white_nits() / hdr_unit_nits();
@@ -85,9 +87,15 @@ static void cap_write_raw(const char* path, const void* mapped, u32 w, u32 h, u3
     u64 over = 0;
     for (u32 y = 0; y < h; y++) {
         const u16* row = (const u16*)((const u8*)mapped + (u64)y * pitch);
+        const u32* row_q = (const u32*)(const void*)row;
         for (u32 x = 0; x < w; x++) {
-            float m = 0.0f;
-            for (int c = 0; c < 3; c++) { const float v = half_value(row[x * 4 + c]); if (v > m) m = v; }
+            float m = 0.0f, q[3];
+            if (pq) {
+                const float e[3] = {(float)(row_q[x] & 0x3FFu) / 1023.0f, (float)((row_q[x] >> 10) & 0x3FFu) / 1023.0f,
+                                    (float)((row_q[x] >> 20) & 0x3FFu) / 1023.0f};
+                hdr_pq_decode(e, hdr_unit_nits(), q);
+            }
+            for (int c = 0; c < 3; c++) { const float v = pq ? q[c] : half_value(row[x * 4 + c]); if (v > m) m = v; }
             if (m > top) top = m;
             over += m > white * 1.01f;
         }
@@ -144,7 +152,7 @@ static void cap_readback_write(gpu_texture tex, u32 w, u32 h, gpu_format fmt,
 
     void* mp = gpu_buffer_map(s_rc_dev, rb, 0, (u64)pitch * h);   /* Map(0, {0, n}) */
     if (mp) {
-        if (s_cap_raw) cap_write_raw(path, mp, w, h, pitch);
+        if (s_cap_raw) cap_write_raw(path, mp, w, h, pitch, fmt);
         else cap_write_bmp(path, mp, w, h, pitch, fmt);
         gpu_buffer_unmap(s_rc_dev, rb, 0, 0);   /* Unmap(0, {0, 0}) */
     }

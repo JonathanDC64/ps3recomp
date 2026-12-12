@@ -10,11 +10,17 @@
 # never got a machine ("not acquired by Runner"), with no step run. macos-15
 # picked jobs up in seconds when measured, but on November 2 and 3, 2026 macos-15
 # jobs went unacquired too, each failing after 15 minutes and holding its pull
-# request red until a rerun. So the job no longer runs on pull requests or
-# pushes: it runs once a night on master, and by hand (gh workflow run macos.yml
-# --ref <branch>) for a change that needs it before it merges. It is not a
-# required check. A newer run cancels the one it supersedes, and a job that
-# hangs stops at the timeout instead of holding a machine.
+# request red until a rerun. So the job doesn't run on pull requests: it runs
+# after each merge (a push to master, as linux.yml does), and by hand (gh
+# workflow run macos.yml --ref <branch>) for a change that needs it before it
+# merges. It is not a required check. A newer run cancels the one it supersedes,
+# and a job that hangs stops at the timeout instead of holding a machine.
+# A job that never gets a machine (GitHub gives up after about 15 minutes) is
+# re-run by macos-retry.yml, up to three times.
+#
+# It ran once a night until November 2026, but GitHub started that scheduled run
+# 10 to 12 hours late and then no Mac took its jobs, so every night was red
+# while every run started by hand passed.
 #
 # What only this job runs: the sse2neon check of the SPU SIMD paths, and the
 # Metal backend's scenes, smoke title and game template. The sysutil and
@@ -22,8 +28,9 @@
 name: macOS
 
 on:
-  schedule:
-    - cron: '23 8 * * *'   # once a night (08:23 UTC), on master
+  push:
+    branches: [ master ]
+    paths-ignore: [ 'docs/**', '**.md' ]
   workflow_dispatch:
     inputs:
       runner:
@@ -55,7 +62,7 @@ jobs:
       # Metal backend's guest-shader path; without them CMake builds the
       # fixed-function backend only.
       - name: Install dependencies
-        run: brew install ninja sdl2 glslang spirv-cross
+        run: brew install ninja glslang spirv-cross
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -128,6 +135,12 @@ jobs:
           clang -std=gnu17 -I include                 libs/system/tests/test_sys_lang.c                       -Wl,-dead_strip -o /tmp/test_sys_lang
           /tmp/test_sys_lang
 
+      # cellAudio's peak limiter on the finished mix (libs/audio/audio_limit.h), alone.
+      - name: Run the audio limiter test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_audio_limit libs/audio/tests/test_audio_limit.c -lm
+          /tmp/test_audio_limit
+
       - name: Run self-contained SPU helper tests
         run: |
           clang -std=gnu17 -I include -I runtime/spu \
@@ -138,6 +151,19 @@ jobs:
           clang -std=gnu17 -I include -I runtime/spu \
                 -o /tmp/test_spu_simd_paths runtime/spu/tests/test_spu_simd_paths.c -lm
           /tmp/test_spu_simd_paths
+          # The synth's native blocks against the lifted statements.
+          clang -std=gnu17 -I include -I runtime/spu \
+                -o /tmp/test_spu_synth_hook runtime/spu/tests/test_spu_synth_hook.c -lm
+          /tmp/test_spu_synth_hook
+
+      # The game module split (include/ps3emu/game_module.h) as a Mach-O dylib: a small freestanding module built
+      # with Homebrew's clang and ld64.lld and no SDK, as setup's own toolchain builds the game's, and a host that
+      # loads it through runtime/ppu/game_host.c (runtime/ppu/tests/game_split/run.sh says what it checks).
+      - name: Run the split test (a freestanding game module)
+        run: |
+          brew install llvm lld
+          export PATH="$(brew --prefix lld)/bin:$PATH"
+          MODULE_CC="$(brew --prefix llvm)/bin/clang" bash runtime/ppu/tests/game_split/run.sh
 
       # libnet over host sockets (PS3_NET_ONLINE), end to end on loopback: every
       # handler is called through the NID it registered under.
@@ -170,6 +196,15 @@ jobs:
         run: |
           clang -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_http_loopback libs/network/tests/test_http_loopback.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
           /tmp/test_http_loopback
+
+      # cellHttp with a transaction closed from another thread while a call
+      # waits on its connection (an abort, close all, destroying the client,
+      # End), over TCP and TLS: the wait ends at once, and nothing is freed
+      # under it.
+      - name: Run the cellHttp abort test
+        run: |
+          clang -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_http_abort libs/network/tests/test_http_abort.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
+          /tmp/test_http_abort
 
       # The sign-in to a server that has one: the key, the challenge and its
       # work, the session on cellHttp's requests to that server only. Then
@@ -216,11 +251,25 @@ jobs:
           /tmp/test_np_identity
 
       # A game one player hosts: the room server in the host's own process
-      # against the real client, and the invite code.
+      # against the real client, its introductions and UDP players, and the
+      # invite codes.
       - name: Run the hosted rooms test
         run: |
-          clang -std=gnu17 -I include -o /tmp/test_psnr_host libs/network/tests/test_psnr_host.c -lpthread
+          clang -std=gnu17 -I include -o /tmp/test_psnr_host libs/network/tests/test_psnr_host.c third_party/monocypher/monocypher.c -lpthread
           /tmp/test_psnr_host
+
+      # The reliable layer over UDP for a punched path (loss, reordering,
+      # copies, large messages, keepalives) and the introductions' packets.
+      - name: Run the session layer test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_psnr_rudp libs/network/tests/test_psnr_rudp.c third_party/monocypher/monocypher.c
+          /tmp/test_psnr_rudp
+
+      # A room code's join through simulated routers: the NAT matrix.
+      - name: Run the NAT matrix test
+        run: |
+          clang -std=gnu17 -I include -o /tmp/test_psnr_punch libs/network/tests/test_psnr_punch.c third_party/monocypher/monocypher.c -lpthread
+          /tmp/test_psnr_punch
 
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
@@ -228,6 +277,13 @@ jobs:
         run: |
           clang -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
           /tmp/test_np_nat
+
+      # Patch files for the running program (runtime/patch/ppu_patch.cpp,
+      # docs/PATCHES.md): the key, every write type, what is left out.
+      - name: Run the patch file test
+        run: |
+          clang++ -std=c++17 -Wall -Wextra -Werror -I include -o /tmp/test_ppu_patch runtime/patch/ppu_patch.cpp runtime/patch/tests/test_ppu_patch.cpp
+          /tmp/test_ppu_patch
 
       # UPnP port mapping (net_upnp.c, with miniupnpc from third_party/miniupnpc
       # and the definitions CMakeLists.txt gives it): the address check, the
@@ -264,6 +320,13 @@ jobs:
         run: |
           clang -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_path libs/filesystem/tests/test_vfs_path.c
           /tmp/test_vfs_path
+
+      # A mod's file whatever the case of its folder and file names (the checks that need two spellings
+      # of one name are skipped on a volume that is not case-sensitive).
+      - name: Run the mod file case test
+        run: |
+          clang -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c
+          (cd /tmp && /tmp/test_vfs_any_case)
 
       # Drives a real NV4097 command buffer through cellGcm -> RSX -> the Metal
       # backend and asserts the presented pixel matches the guest clear colour.
@@ -351,9 +414,10 @@ jobs:
           # host stack one frame per guest call, and Darwin's default thread
           # stack is 512 KB, which nothing tells you until a title dies.
           ./build/ps3recomp_host --threads
-          # The SDL2 audio and pad backends, which the Windows build never
-          # reaches (it takes WASAPI and XInput). The dummy audio driver and
-          # no controller are the runner's situation and must both be fine.
+          # The SDL3 audio and pad backends, which the Windows build never
+          # reaches (it takes WASAPI, and XInput or its own SDL3 build). The dummy
+          # audio driver and no controller are the runner's situation and must
+          # both be fine.
           SDL_AUDIODRIVER=dummy ./build/ps3recomp_host --audio-pad
 
       # ...and the same modes again through the older vtable path, the one
@@ -625,3 +689,43 @@ jobs:
             runtime/platform/win32_compat.c \
             -lpthread -lm
           /tmp/test_spu_mfc_slots
+
+  # The runtime as the port builds it for a native Mac (docs in the port: docs/178 route B): the portable renderer
+  # (PS3RECOMP_RSX_HAL) with its Vulkan backend and the compile service's spv target, the game split, no decryptor.
+  # No Homebrew glslang here: the spv target builds the pinned one, and a system one cannot share the build
+  # (cmake/gpu_deps.cmake). Ninja keeps going past a failed file (-k 0), so one run lists every error. Then the GPU
+  # layer's tests that need no GPU: the contract, the null backend (its stream hash is a golden), and the spv target
+  # over the seeded generator's programs.
+  port-runtime:
+    name: macOS arm64 (the port's runtime)
+    runs-on: ${{ inputs.runner || 'macos-15' }}   # Apple Silicon
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Configure
+        run: |
+          set -o pipefail
+          cmake -S . -B build_port -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_BUILD_TESTS=OFF \
+            -DPS3RECOMP_RSX_HAL=ON -DPS3RECOMP_GAME_SPLIT=ON -DPS3RECOMP_NO_DECRYPT=ON | tee cfg.log
+          grep -q "Renderer: *the GPU layer's Vulkan backend" cfg.log
+          grep -q "Renderer: *the compile service's spv target" cfg.log
+
+      - name: Build the runtime
+        run: cmake --build build_port --target ps3recomp_runtime -- -k 0
+
+      - name: Verify architecture
+        run: lipo -info build_port/libps3recomp_runtime.a | grep -q arm64
+
+      - name: The GPU layer's tests
+        run: |
+          cmake --build build_port --target test_gpu_contract test_gpu_null test_gpu_sc_spv -- -k 0
+          ctest --test-dir build_port -R 'gpu_contract|gpu_null|gpu_sc_spv' --output-on-failure

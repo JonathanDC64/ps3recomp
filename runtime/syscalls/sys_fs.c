@@ -137,11 +137,17 @@ static void update_overlay(char* path, size_t cap)
         snprintf(path, cap, "%s", alt);
 }
 
+static ps3_vfs_mod_hook_fn s_mod_hook;   /* ps3_vfs_set_mod_hook */
+
+void ps3_vfs_set_mod_hook(ps3_vfs_mod_hook_fn fn) { s_mod_hook = fn; }
+
 /* Mods: PS3_VFS_MODS=<folder>[|<folder>...], the first one first. A file a mod folder has is the one the guest gets,
  * in place of the update's and the disc's; also a file neither has. A mod folder holds what the game's USRDIR holds
  * (ps3_vfs_mod_path). Only files below the game's folder (PS3_VFS_ROOT) or its update's (PS3_VFS_UPDATE) are looked
  * for, never saves (/dev_hdd0) or the game's cache (/dev_hdd1), and only files: a mod's folder never stands in for
- * the game's. The list is read at each call (a few short strings; about 1,300 opens a session), so it needs no lock.
+ * the game's. The case of a mod's folder and file names does not matter: where names are case-sensitive (Linux, macOS)
+ * the one whose name is the same in any case is found (ps3_vfs_find_any_case). The list is read at each call (a few
+ * short strings; about 1,300 opens a session), so it needs no lock.
  * 1 when path now names a mod's file. */
 static int mods_overlay(char* path, size_t cap)
 {
@@ -155,13 +161,66 @@ static int mods_overlay(char* path, size_t cap)
         said_list = 1;
         fprintf(stderr, "[mods] mod folders, the first one first: %s\n", mods);
     }
-    for (const char* m = mods; *m;) {
+    int index = 0;
+    for (const char* m = mods; *m; index++) {
         const char* end = strchr(m, '|');
         const size_t n = end ? (size_t)(end - m) : strlen(m);
         char alt[1024];
         struct stat st;
-        if (n && ps3_vfs_mod_path(rel, m, n, alt, sizeof alt) && stat(alt, &st) == 0 &&
-            (st.st_mode & S_IFMT) != S_IFDIR) {
+        const int have_alt = n && ps3_vfs_mod_path(rel, m, n, alt, sizeof alt);
+        int found = have_alt && stat(alt, &st) == 0 && (st.st_mode & S_IFMT) != S_IFDIR;
+        /* The mod folder's name for the mod's part ("<mod>/<file>": ps3_vfs_mod_path) */
+        size_t k = n;
+        while (k && (m[k - 1] == '/' || m[k - 1] == '\\')) k--;
+#ifndef _WIN32
+        /* Mods are made on Windows, where "Menu/Foo.TPF" and "menu/foo.tpf" are one file: here, when the exact name
+         * is not there, the file whose names are the same in any case (vfs_any_case.c; Windows already does this) */
+        if (have_alt && !found) {
+            char real[1024];
+            if (ps3_vfs_find_any_case(alt, k, real, sizeof real)) {
+                static int said_case;
+                if (said_case < 20) {
+                    said_case++;
+                    fprintf(stderr, "[mods] %s: found as %s (case differs)\n", rel, real);
+                }
+                snprintf(alt, sizeof alt, "%s", real);
+                found = 1;
+            }
+        }
+#endif
+        if (found) {
+            /* The file's name as the mod folder holds it, for the hook */
+            char file[1024];
+            snprintf(file, sizeof file, "%s", alt + k + 1);
+            /* A locked file (NPD) of the mod's, with its plain copy beside it: the plain copy, as the game's own
+             * locked files come from the player's decrypted copies (edat_mod_plain_copy). Without one, the locked
+             * file, which only a build with a decryptor reads. */
+            char plain[1024], twin[1024];
+            if (edat_mod_plain_copy(alt, plain, sizeof plain)) {
+                static int said_plain;
+                if (said_plain < 20) {
+                    said_plain++;
+                    fprintf(stderr, "[mods] %s: the mod's plain copy beside its locked file, %s\n", rel, plain);
+                }
+                snprintf(alt, sizeof alt, "%s", plain);
+            } else if (edat_mod_game_twin(alt, path, twin, sizeof twin)) {
+                /* A locked file of the mod's that is one of the game's own, byte for byte (mods often carry a few of
+                 * the game's files unchanged, or copy one for a new level): the game's, which the player's
+                 * decrypted copy serves. At its own place it isn't the mod's at all: the next mod's, or the game's. */
+                static int said_twin;
+                const int same = strcmp(twin, path) == 0;
+                if (said_twin < 20) {
+                    said_twin++;
+                    fprintf(stderr, "[mods] %s: the mod's locked file is the game's %s\n", rel,
+                            same ? "own, left to the game" : twin);
+                }
+                if (same) {
+                    if (!end) break;
+                    m = end + 1;
+                    continue;
+                }
+                snprintf(alt, sizeof alt, "%s", twin);
+            }
             if (said_files < 100) {
                 said_files++;
                 fprintf(stderr, "[mods] %s: %s\n", rel, alt);
@@ -170,11 +229,17 @@ static int mods_overlay(char* path, size_t cap)
                 fprintf(stderr, "[mods] (further files from mods are not logged)\n");
             }
             snprintf(path, cap, "%s", alt);
+            const ps3_vfs_mod_hook_fn hook = s_mod_hook;
+            if (hook) hook(file, index, alt);
             return 1;
         }
         if (!end) break;
         m = end + 1;
     }
+    /* None of the mods has it: the game's own file, below USRDIR ("./<file>"), as index -1 */
+    const ps3_vfs_mod_hook_fn hook = s_mod_hook;
+    char own[1024];
+    if (hook && ps3_vfs_mod_path(rel, ".", 1, own, sizeof own)) hook(own + 2, -1, path);
     return 0;
 }
 

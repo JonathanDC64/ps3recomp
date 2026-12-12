@@ -101,6 +101,26 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { return gpu_native(d, GP
  * pipeline library). */
 static const int rc_be_cache_files = 1;
 
+/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler through its D3D12 backend (Vulkan's: rsxc_vk.c). */
+static const int rc_be_ffx = 1;
+#define RC_FFX_DX12 1
+
+/* RSX_FG (rsxc_fg.inc): AMD's frame generation swap chain replaces the swap
+ * chain through the bridge (gpu_d3d12_swap_replace), so only this instance
+ * has it. */
+#define RC_FG_D3D12 1
+/* Its getters for the menu (rsxc_fg_*_d3d12): rsx_out.c asks the renderer that runs. */
+#define RC_FG_NAME(name) name##_d3d12
+
+/* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS, through its bridge DLL, runs on D3D12 only. */
+static const int rc_be_dlss = 1;
+
+/* The menu's upscaler reason and what drew the last scene (rsxc_up_why_d3d12 in rsxc_dlss.inc, rsxc_up_drawing_d3d12
+ * in rsxc_up.inc), from this instance only (the other renderers link beside it; rsx_out.c asks the one that runs), and
+ * the words for a reason (rsxc_up_why_text, one copy: this one). */
+#define RC_UP_D3D12 1
+#define RC_UP_NAME(name) name##_d3d12
+
 /* The pipeline library's folder in the shader cache: <cache>/gpu/d3d12/
  * (pipelines.lib, pipelines.n, index.built: rsxc_psolib.inc). */
 static const char rc_be_lib_dir[] = "d3d12";
@@ -126,13 +146,18 @@ static int rc_be_sc_load(gpu_sc_stage stage, u64 key, gpu_sc_blob* out)
 }
 static int rc_be_cache_put(gpu_sc_stage stage, const char* hlsl) { return gpu_sc_put(GPU_SC_DXBC, stage, hlsl); }
 
-/* After each present (swap_present): nothing more on D3D12. */
-static void rc_be_presented(gpu_device* d) { (void)d; }
+/* After each present (swap_present): counted, for rc_be_frame_slot. */
+static u32 s_rc_d3d_presents, s_rc_d3d_slot_presents;
+static void rc_be_presented(gpu_device* d) { (void)d; s_rc_d3d_presents++; }
 
-/* The frame slot after an acquire that gave image `image` (rc_acquire): the
- * image's index itself, as today's (the swap chain has FRAME_COUNT buffers,
- * one per slot, and its index stays when nothing is presented). */
-static u32 rc_be_frame_slot(u32 prev, u32 image) { (void)prev; return image; }
+/* The frame slot after an acquire that gave image `image` (rc_acquire),
+ * defined after the core (it reads s_rc_swap_n). */
+static u32 rc_be_frame_slot(u32 prev, u32 image);
+
+/* Three swap chain images by default (RSX_SWAP_IMAGES, rsxc_init.inc): with
+ * two and V-sync on, a frame that ended just after a refresh waited for the
+ * next one, and 60 fps fell to 40 on a 120 Hz display. */
+#define RC_SWAP_IMAGES 3
 
 /* A layout's serialized bytes' hash, part of every pipeline's name in
  * pso_manifest.bin (s_vp_root_hash). */
@@ -261,12 +286,27 @@ static int rc_be_pso_unrecord(const rc_be_pso_desc* rec, u32 nel, gpu_pipeline_d
     return 1;
 }
 
-/* No frames in flight by default (RSX_FRAMES_IN_FLIGHT, rsxc_sync.inc): the
- * GPU wait measured 0.2% of the render thread here (docs/67), and this route
- * has not been run with them. */
-static int rc_be_frames_in_flight(void) { return 0; }
+/* Frames in flight by default (RSX_FRAMES_IN_FLIGHT, rsxc_sync.inc), as on
+ * the Vulkan route: the GPU runs one batch while the next records. Without
+ * them each batch drained the GPU first, so recording and GPU time added up:
+ * on a slower GPU (an RX 560X laptop at 720p, 30 fps) about 11 ms of
+ * recording plus 22 ms of GPU work missed the 33.3 ms frame in heavy views,
+ * 28-29 fps. RSX_FRAMES_IN_FLIGHT=0 drains at each batch as before. */
+static int rc_be_frames_in_flight(void) { return 1; }
 
 #include "rsxc_core.inc"
+
+/* With FRAME_COUNT images (the default), the image's index itself, as before:
+ * one image per slot, and the index stays when nothing is presented. With
+ * more (RSX_SWAP_IMAGES=3, rsxc_init.inc), the next slot after each present,
+ * as on Vulkan: the images and the slots no longer pair up. */
+static u32 rc_be_frame_slot(u32 prev, u32 image)
+{
+    if (s_rc_swap_n <= FRAME_COUNT) return image;
+    if (s_rc_d3d_presents == s_rc_d3d_slot_presents) return prev;
+    s_rc_d3d_slot_presents = s_rc_d3d_presents;
+    return (prev + 1u) % FRAME_COUNT;
+}
 
 #include "rsx_out.h"
 

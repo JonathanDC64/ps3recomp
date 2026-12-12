@@ -812,8 +812,8 @@ static gpu_heap d12_heap_create(gpu_device* d, const gpu_heap_desc* desc)
     return r;
 }
 
-/* Today's texture descriptions: 2D, Alignment 0, Layout UNKNOWN, and only the
- * target flags (ALLOW_RENDER_TARGET, ALLOW_DEPTH_STENCIL). */
+/* Today's texture descriptions: 2D, Alignment 0, Layout UNKNOWN, and the target
+ * flags (ALLOW_RENDER_TARGET, ALLOW_DEPTH_STENCIL, ALLOW_UNORDERED_ACCESS). */
 static void tex_rd(const gpu_texture_desc* t, D3D12_RESOURCE_DESC* rd)
 {
     memset(rd, 0, sizeof *rd);
@@ -827,6 +827,7 @@ static void tex_rd(const gpu_texture_desc* t, D3D12_RESOURCE_DESC* rd)
     rd->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     if (t->use & GPU_USE_RT) rd->Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (t->use & GPU_USE_DS) rd->Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (t->use & GPU_USE_STORAGE) rd->Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 }
 
 /* Today's tex_res_create asks GetResourceAllocationInfo(0, 1, &desc). */
@@ -1487,8 +1488,8 @@ static int gt_make(gpu_d3d12_device* dd)
         dd->slot[i].gt_base = i * GPU_TIMES_MAX;
         dd->slot[i].gt_pass = gpu_times_mode() == 2;
     }
-    fprintf(stderr, "[D3D12] RSX_GPU_TIMES=%d: GPU timestamps at %llu Hz\n", gpu_times_mode(),
-            (unsigned long long)hz);
+    fprintf(stderr, "[D3D12] GPU timestamps at %llu Hz (RSX_GPU_TIMES=%d, or a problem report's window)\n",
+            (unsigned long long)hz, gpu_times_mode());
     return 1;
 }
 
@@ -1516,7 +1517,7 @@ static gpu_cmd* d12_cmd_begin(gpu_device* d, uint32_t slot)
     gpu_cmd* const c = &dd->slot[slot];
     c->alloc->lpVtbl->Reset(c->alloc);
     c->cl->lpVtbl->Reset(c->cl, c->alloc, NULL);
-    if (gpu_times_mode() && gt_make(dd)) {
+    if ((gpu_times_mode() || dd->gt_want) && gt_make(dd)) {
         gt_read(dd, c);
         c->cl->lpVtbl->EndQuery(c->cl, c->gt_heap, D3D12_QUERY_TYPE_TIMESTAMP, c->gt_base);
         c->gt_n = 1;
@@ -1540,6 +1541,12 @@ static uint64_t d12_gpu_ns(gpu_device* d, uint64_t* n)
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
     if (n) *n = dd->gt.n;
     return dd->gt.ns;
+}
+
+/* The timestamps on for a problem report's window (times_on), beside RSX_GPU_TIMES. */
+static void d12_times_on(gpu_device* d, int on)
+{
+    GPU_D3D12_DEV(d)->gt_want = on != 0;
 }
 
 static gpu_fence d12_signal(gpu_device* d);
@@ -1689,6 +1696,19 @@ static void dred_list(const void* list, uint32_t count, const UINT* lastp,
 /* On the first device removal, with GPU_DEVICE_BREADCRUMBS: the reason, the
  * command history around the last completed breadcrumb, and the page-fault
  * address. Today's dred_report, once per device. */
+/* (Reflex on D3D12 comes through Streamline, rsxc_fg.inc) */
+static int d12_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out)
+{
+    (void)d; (void)sc; (void)op; (void)a; (void)b; (void)out;
+    return 1;
+}
+
+static int d12_swap_images(gpu_device* d, gpu_swapchain sc, uint32_t count)
+{
+    (void)d; (void)sc; (void)count;
+    return 1;
+}
+
 static void d12_fault_report(gpu_device* d, const char* where)
 {
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
@@ -1799,6 +1819,7 @@ gpu_device* gpu_d3d12_create(const gpu_device_desc* desc)
     InitializeSRWLock(&dd->lock);
     InitializeSRWLock(&dd->signal_lock);
     InitializeSRWLock(&dd->lib_lock);
+    for (uint32_t i = 0; i < GPU_D3D12_LIB_STRIPES; i++) InitializeSRWLock(&dd->lib_name_lock[i]);
     InitializeSRWLock(&dd->pso_lock);
     dd->base.vt = &k_d3d12_vt;
     dd->flags = desc->flags;
@@ -1915,6 +1936,7 @@ gpu_texture gpu_d3d12_adopt_texture_of(gpu_device* d, ID3D12Resource* res)
     if (!(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.use |= GPU_USE_SAMPLED;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) td.use |= GPU_USE_RT;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) td.use |= GPU_USE_DS;
+    if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.use |= GPU_USE_STORAGE;
     return gpu_d3d12_adopt_texture(d, res, &td);
 }
 
@@ -2009,6 +2031,7 @@ gpu_device* gpu_d3d12_create_on(void* device, void* queue, const gpu_device_desc
     InitializeSRWLock(&dd->lock);
     InitializeSRWLock(&dd->signal_lock);
     InitializeSRWLock(&dd->lib_lock);
+    for (uint32_t i = 0; i < GPU_D3D12_LIB_STRIPES; i++) InitializeSRWLock(&dd->lib_name_lock[i]);
     InitializeSRWLock(&dd->pso_lock);
     dd->base.vt = &k_d3d12_vt;
     if (!device_init_on(dd, &none, (ID3D12Device*)device, (ID3D12CommandQueue*)queue)) {
@@ -2038,6 +2061,7 @@ gpu_texture gpu_d3d12_texture_on(gpu_device* d, void* resource, gpu_texture_desc
     if (!(rd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) td.use |= GPU_USE_SAMPLED;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) td.use |= GPU_USE_RT;
     if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) td.use |= GPU_USE_DS;
+    if (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) td.use |= GPU_USE_STORAGE;
     if (out) *out = td;
     res->lpVtbl->AddRef(res);
     return gpu_d3d12_tex_add(GPU_D3D12_DEV(d), res, &td, 0);

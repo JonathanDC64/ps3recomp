@@ -191,6 +191,7 @@ static int present_at_flip_on(void)
 
 static void d3d12_fifo_flip(void)
 {
+    s_jit.flips++;   /* (RSX_JITTER_FLIP, rsxc_jit.inc) */
     if (!present_at_flip_on() || !s_d3d.initialized) { s_fifo_flip_present = 0; return; }
     s_fifo_flip_present = 1;
     { extern unsigned cellGcm_flip_request_count(void); s_fifo_flip_req = cellGcm_flip_request_count(); }

@@ -40,6 +40,15 @@ typedef struct {
  * ahead into bounded queues. coding is SAIL_MOVIE_ARGB or SAIL_MOVIE_RGBA.
  * NULL if the file cannot be read or nothing in it can be decoded. */
 SailMovie* sail_movie_open(const char* host_path, int coding);
+
+/* A movie in an open format (WebM: VP8 or VP9 video, Opus or Vorbis sound;
+ * whatever FFmpeg's readers take) in place of the PAMF at original_path, for
+ * a mod. The title sees the original's picture size and sound layout: each
+ * picture is scaled to the original's size, the sound is made 48 kHz stereo
+ * (silence where the file has none). The frame rate is the file's. NULL when
+ * the runtime has no FFmpeg readers or the file can't be played; the
+ * original then plays as usual. */
+SailMovie* sail_movie_open_file(const char* host_path, const char* original_path, int coding);
 void sail_movie_info(const SailMovie* m, SailMovieInfo* out);
 
 /* The playback clock starts (frame 0 is due now). */

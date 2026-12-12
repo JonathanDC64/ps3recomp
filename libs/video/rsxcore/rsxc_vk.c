@@ -35,7 +35,7 @@
  * later. Built with PS3RECOMP_RSX_HAL_VULKAN; the route needs the spv target
  * (PS3RECOMP_RSX_HAL_SPV) at run time, and says so when it is not built.
  */
-#if defined(PS3RECOMP_RSX_HAL) && defined(PS3RECOMP_RSX_HAL_VULKAN) && (defined(_WIN32) || defined(__linux__))
+#if defined(PS3RECOMP_RSX_HAL) && defined(PS3RECOMP_RSX_HAL_VULKAN) && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
 
 #ifndef _WIN32
 #include "../../../runtime/platform/win32_compat.h"
@@ -68,7 +68,9 @@
  * Mesa fixed it in 3b1fece6ff52 (26.2.7 and 26.3), but LTS distributions
  * ship older. Without the mode, denormal handling is the driver's, as on
  * D3D12. RSX_SPV_DENORM=0 or 1 forces it off or on (where the device keeps
- * denormals). */
+ * denormals). RSX_SPV_FLOAT_PRESERVE=0 leaves SignedZeroInfNanPreserve out
+ * (an A/B knob): MoltenVK compiles a module that has it without Metal's fast
+ * maths. */
 static void rc_vk_spv_options(gpu_device* d)
 {
     VkPhysicalDeviceVulkan12Properties p12;
@@ -84,7 +86,8 @@ static void rc_vk_spv_options(gpu_device* d)
     p12.pNext = &p13;
     vkGetPhysicalDeviceProperties2(GPU_VK_DEV(d)->phys, &p2);
     unsigned opts = GPU_SC_SPV_DEFAULT & ~(GPU_SC_SPV_FLOAT_PRESERVE | GPU_SC_SPV_DENORM_PRESERVE);
-    if (p12.shaderSignedZeroInfNanPreserveFloat32) opts |= GPU_SC_SPV_FLOAT_PRESERVE;
+    if (p12.shaderSignedZeroInfNanPreserveFloat32 && ps3_env_int("RSX_SPV_FLOAT_PRESERVE", 1))
+        opts |= GPU_SC_SPV_FLOAT_PRESERVE;
     const int aco_gcn = p12.driverID == VK_DRIVER_ID_MESA_RADV && p13.minSubgroupSize >= 64;
     const int denorm = ps3_env_int("RSX_SPV_DENORM", -1);
     if (p12.shaderDenormPreserveFloat32 && (denorm > 0 || (denorm < 0 && !aco_gcn)))
@@ -92,6 +95,22 @@ static void rc_vk_spv_options(gpu_device* d)
     else if (p12.shaderDenormPreserveFloat32 && denorm < 0)
         printf("[VK] shaders without DenormPreserve: Mesa's ACO compiler before 26.2.7 miscompiles it on GCN "
                "GPUs like this one (RSX_SPV_DENORM=1 keeps it)\n");
+    /* MoltenVK: no NoContraction. Its SPIRV-Cross (MoltenVK 1.4.2 pins
+     * 6c09849f) writes every add, subtract and multiply that carries it as a
+     * call to an [[clang::optnone]] helper, which the Metal compiler does not
+     * inline: one call per operation in every vertex and fragment program.
+     * SPIRV-Cross 98cbb7c0 and 95fe5ad4 inline them (26.6 ms to 6.0 ms in
+     * its PR's M4 Pro scene), but no MoltenVK release has them yet. D3D12's
+     * programs carry no such marking either. The position stays Invariant
+     * (Metal's preserveInvariance), which is what keeps the passes that
+     * test depth for equality matching. RSX_SPV_NOCONTRACT=1 keeps it. */
+    if (p12.driverID == VK_DRIVER_ID_MOLTENVK) {
+        opts &= ~GPU_SC_SPV_NO_CONTRACT;
+        if (ps3_env_int("RSX_SPV_NOCONTRACT", -1) > 0)   /* the knob wins (gpu_sc_spv_options) */
+            printf("[VK] MoltenVK: shaders keep NoContraction (RSX_SPV_NOCONTRACT=1)\n");
+        else
+            printf("[VK] MoltenVK: shaders without NoContraction (RSX_SPV_NOCONTRACT=1 keeps it)\n");
+    }
     if (!(d->caps.bits & GPU_CAP_ROBUST2)) opts |= GPU_SC_SPV_FETCH_CLAMP;
     gpu_sc_spv_set_options(opts);
 }
@@ -119,7 +138,16 @@ static gpu_device* rc_be_create(const gpu_device_desc* dd)
     if (!start_step("loader", 1) || !start_step("instance", 1) || !start_step("adapter", 1) ||
         !start_step("features", 1))
         return NULL;
-    gpu_device* const d = gpu_vk_create(dd);
+    gpu_device_desc dn = *dd;
+#if defined(_WIN32) || defined(__linux__)
+    /* RSX_AA=5 (rsxc_dlss.inc): what NVIDIA's DLSS needs on an NVIDIA device, made with the device as Vulkan
+     * requires (it changes nothing else); RSX_DLSS_VK_EXT=0 leaves it out. */
+    if (ps3_env_int("RSX_DLSS_VK_EXT", 1)) dn.flags |= GPU_DEVICE_NGX;
+    /* NVIDIA Reflex (rsxc_fgvk.inc: while DLSS frame generation runs); nothing changes until it is used.
+     * RSX_REFLEX_VK_EXT=0 leaves it out (a diagnostic). */
+    if (ps3_env_int("RSX_REFLEX_VK_EXT", 1)) dn.flags |= GPU_DEVICE_LOW_LATENCY;
+#endif
+    gpu_device* const d = gpu_vk_create(&dn);
     if (d) rc_vk_spv_options(d);
     return d;
 }
@@ -173,6 +201,31 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { (void)d; (void)t; retur
 /* None of today's cache files (rsxc_shadercache.inc; the file's comment
  * says why). The spv target keeps its own, in <cache>/gpu/spv/. */
 static const int rc_be_cache_files = 0;
+
+/* RSX_AA=4 (rsxc_ffx.inc): AMD's FidelityFX upscaler through its Vulkan backend (AMD's _vk DLLs on Windows, our
+ * build of AMD's source on Linux and the Mac). */
+static const int rc_be_ffx = 1;
+#define RC_FFX_VK 1
+
+/* The menu's upscaler reason and what drew the last scene, from this instance (rsxc_up_why_vk, rsxc_up_drawing_vk;
+ * rsx_out.c asks the renderer that runs). */
+#define RC_UP_NAME(name) name##_vk
+
+/* RSX_AA=5 (rsxc_dlss.inc): NVIDIA's DLSS through the bridge's Vulkan half, on Windows and Linux (the device is made
+ * with what it needs: rc_be_create). No NVIDIA card on a Mac: TAA there. */
+#if defined(_WIN32) || defined(__linux__)
+static const int rc_be_dlss = 1;
+#else
+static const int rc_be_dlss = 0;
+#endif
+
+/* RSX_FG (rsxc_fgvk.inc): frame generation made without a swap chain of the engine's, and our own pacing; FSR's on
+ * every platform, DLSS's on Windows and Linux (rsxc_dlss.inc's DLSS_VK: no NVIDIA card on a Mac). RC_FG_SLOTS: the
+ * pacer's command recorders, after the frames' and the overlay's (4x has up to six lists a game frame: the made frame,
+ * the two after it, three shows, and the image carried back; one used again waits for its last use to finish). */
+#define RC_FG_VK 1
+#define RC_FG_SLOTS 8
+#define RC_FG_NAME(name) name##_vk   /* (its getters for the menu: rsx_out.c asks the renderer that runs) */
 
 /* Step VC2: the pipeline library is the device's VkPipelineCache
  * (rsxc_psolib.inc, the backend's gpu_pipeline_cache_load/_save), in
@@ -294,4 +347,4 @@ const char* rsxc_vk_start_failed(void) { return s_rc_start_failed; }
  * the rest above have nothing for a D3D12 one. */
 const rsx_route_gpu rsxc_route_gpu_vk = { rc_set_overlay_gpu, rc_gpu_device, rc_overlay_gpu_flush };
 
-#endif /* PS3RECOMP_RSX_HAL && PS3RECOMP_RSX_HAL_VULKAN && (_WIN32 || __linux__) */
+#endif /* PS3RECOMP_RSX_HAL && PS3RECOMP_RSX_HAL_VULKAN && (_WIN32 || __linux__ || __APPLE__) */

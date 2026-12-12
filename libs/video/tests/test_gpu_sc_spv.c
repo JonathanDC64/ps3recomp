@@ -60,6 +60,7 @@
 #include <time.h>
 #endif
 
+#include "ps3emu/ps3_knob.h"        /* ps3_env_gen: a knob's next read sees a setenv */
 #include "rsxcore/rsxc_shader.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_shader.h"
@@ -69,6 +70,7 @@
 #include "rsx_smaa.h"
 #include "rsx_smaa_src.h"
 #include "rsx_prog_gen.h"
+#include "rsx_fx_texts.h"
 
 /* Guest memory, which host_stubs.c (the runtime's host side) names; no guest
  * runs here. */
@@ -1110,6 +1112,37 @@ static void test_generator(uint64_t seed, int nfp, int nvp)
     free(uc);
 }
 
+/* RSX_FX's variants (rsxc_shader_fx) of two texts shaped like the programs they are made for
+ * (rsx_fx_texts.h): the plain text and each variant compile and pass the guest checks, the variants'
+ * helpers taking the textures and samplers as arguments, where the edits (E5) have made them one
+ * declaration a unit. */
+static void test_fx_variants(void)
+{
+    static const struct { const char* what; const char* text; u32 fxv; } c[] = {
+        { "fx box 101%", k_fx_box_text, FXV_BOX | 101u },
+        { "fx box 200%", k_fx_box_text, FXV_BOX | 200u },
+        { "fx box 800%", k_fx_box_text, FXV_BOX | 800u },
+        { "fx line", k_fx_line_text, FXV_LINE },
+        { "fx all 150%", k_fx_spread_text, FXV_BOX | FXV_ALL | 150u },
+        { "fx all 200%", k_fx_spread_text, FXV_BOX | FXV_ALL | 200u },
+        { "pcf 100%, 2x2 cells", k_fx_pcf_text, FXV_PCF_MAKE(100, 2, 15) },
+        { "pcf 400%, 1 cell", k_fx_pcf_text, FXV_PCF_MAKE(400, 1, 15) },
+    };
+    char* v = (char*)malloc(TEXT_CAP);
+    for (unsigned i = 0; i < sizeof c / sizeof c[0]; i++) {
+        if (!i || c[i].text != c[i - 1].text) {
+            char what[64];
+            snprintf(what, sizeof what, "%s, the plain text", c[i].what);
+            guest_job(GPU_SC_PS, c[i].text, what);
+        }
+        snprintf(v, TEXT_CAP, "%s", c[i].text);
+        snprintf(g_ctx, sizeof g_ctx, "%s", c[i].what);
+        CHECK(rsxc_shader_fx(v, TEXT_CAP, c[i].fxv) > 0, "the variant changed nothing");
+        guest_job(GPU_SC_PS, v, c[i].what);
+    }
+    free(v);
+}
+
 /* ---- what the target refuses ---------------------------------------------------- */
 static void expect_refused(gpu_sc_stage st, const char* text, const gpu_layout_desc* L, const char* says,
                            const char* what)
@@ -1530,6 +1563,21 @@ int main(int argc, char** argv)
     CHECK(gpu_sc_spv_options() == GPU_SC_SPV_DEFAULT, "the default options");
     gpu_sc_spv_set_options(GPU_SC_SPV_ALL);
     CHECK(gpu_sc_spv_options() == GPU_SC_SPV_ALL, "set_options");
+    /* RSX_SPV_NOCONTRACT: unset (or negative) gives the options as the backend
+     * set them, 0 leaves NoContraction out, 1 keeps it where the backend left
+     * it out (MoltenVK). Bumping ps3_env_gen makes the knob read again. */
+    {
+        const unsigned nc = GPU_SC_SPV_NO_CONTRACT, all = GPU_SC_SPV_ALL;
+        set_env("RSX_SPV_NOCONTRACT", "0"); ps3_env_gen++;
+        CHECK(gpu_sc_spv_options() == (all & ~nc), "RSX_SPV_NOCONTRACT=0 leaves NoContraction out");
+        gpu_sc_spv_set_options(all & ~nc);
+        set_env("RSX_SPV_NOCONTRACT", "1"); ps3_env_gen++;
+        CHECK(gpu_sc_spv_options() == all, "RSX_SPV_NOCONTRACT=1 keeps NoContraction");
+        set_env("RSX_SPV_NOCONTRACT", "-1"); ps3_env_gen++;
+        CHECK(gpu_sc_spv_options() == (all & ~nc), "RSX_SPV_NOCONTRACT unset: the backend's options");
+        gpu_sc_spv_set_options(all);
+        CHECK(gpu_sc_spv_options() == all, "RSX_SPV_NOCONTRACT unset: the backend's options (all)");
+    }
     printf("spv: %s\n", gpu_spv_compiler());
     if (corpus) return run_corpus(corpus, tsv, threads);
 
@@ -1539,6 +1587,7 @@ int main(int argc, char** argv)
     test_goldens();
     test_builtins();
     test_refusals();
+    test_fx_variants();
     test_generator(seed, nfp, nvp);
     printf("generated: %u texts, %u failing, %u the decompiler writes wrong (FXC refuses them too); "
            "CPU edit+glslang %.1f ms a text\n", g_gen_texts, g_gen_fail, g_gen_skipped,

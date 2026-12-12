@@ -54,6 +54,8 @@
 #define GPU_D3D12_MAX_IMAGES     8u      /* a swap chain's buffers */
 #define GPU_D3D12_CPU_HEAP_SIZE  1024u   /* RTVs or DSVs in each of the backend's CPU heaps */
 #define GPU_D3D12_CPU_HEAPS      64u
+#define GPU_D3D12_LIB_STRIPES    32u     /* the pipeline library's name locks (lib_name_lock) */
+#define GPU_D3D12_LIB_SKIP_MAX   64u     /* pipelines made without the library (lib_skip) */
 
 /* FNV-1a 64, as today's renderer names its pipelines (fnv_bytes). */
 #define GPU_D3D12_FNV_BASIS 14695981039346656037ull
@@ -141,6 +143,8 @@ typedef struct gpu_d3d12_swap {
     gpu_format       format;
     uint32_t         dxgi_flags;   /* DXGI_SWAP_CHAIN_FLAG_* it was made with */
     int             exclusive;   /* in DXGI fullscreen (gpu_swap_exclusive) */
+    DXGI_SWAP_CHAIN_DESC1 plain; /* the plain swap chain's description at creation (gpu_d3d12_swap_replace builds the next one from it) */
+    int             plain_ok;
     gpu_texture      image[GPU_D3D12_MAX_IMAGES];
 } gpu_d3d12_swap;
 
@@ -213,10 +217,18 @@ typedef struct gpu_d3d12_device {
 
     /* Pipelines: kept until the device goes (but GPU_PIPELINE_STORE_ONLY
      * ones, released once stored); the library is today's
-     * ID3D12PipelineLibrary, under its own lock. */
+     * ID3D12PipelineLibrary, under its own lock: shared for a load (with the
+     * name's stripe, exclusive), exclusive for a store and a new library
+     * (gpu_d3d12_pipe.c, lib_stripe). */
     SRWLOCK                lib_lock;
+    SRWLOCK                lib_name_lock[GPU_D3D12_LIB_STRIPES];
     ID3D12PipelineLibrary* lib;
     plat_file_map          lib_blob;         /* its file, mapped: the library reads from it while it lives */
+    /* Names a run crashed inside the library on (gpu_d3d12_crash_note): never
+     * loaded from it or stored in it, made by the driver each time. Set by
+     * pipeline_cache_load, read without lock (before pipelines are made). */
+    uint64_t               lib_skip[GPU_D3D12_LIB_SKIP_MAX];
+    uint32_t               nlib_skip;
     SRWLOCK                pso_lock;
     ID3D12PipelineState**  pso;
     uint32_t               npso, pso_cap;
@@ -233,6 +245,7 @@ typedef struct gpu_d3d12_device {
     const uint64_t*      gt_map;
     double               gt_ns_tick;
     int                  gt_tried;
+    int                  gt_want;   /* times_on: a problem report wants them too (render thread) */
     gpu_times            gt;
 
     /* Test hooks: descriptors written by the table writes (the memo skips

@@ -35,6 +35,7 @@
 #include "ppu_tls.h"   /* PPU_THREAD_LOCAL, without a second ppu_context */
 #include "ps3emu/ppu_lift.h"   /* ppu_context, the vm_* prototypes, function_table: the lift's fixed part */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */
+#include "ps3emu/ppu_patch.h"   /* patch files: ppu_patch_load once the segments are in */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
@@ -3402,11 +3403,11 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                  * garbage value -> pinpoints where the leaked (truncated host)
                  * pointer is stored, so we can identify the struct + leaky HLE. */
                 { static int once = 0; if (!once) { once = 1;
-                    /* scan main RAM + the 0x40000000 object-heap region (where the
-                     * crash 'this'=0x400240A8 lives) + the 0x30000000 libsre region. */
+                    /* scan main RAM + the sys_memory window's start (0x40000000 by default; the object-heap
+                     * region where the crash 'this'=0x400240A8 lives) + the 0x30000000 libsre region. */
                     const uint32_t ranges[][2] = {
                         {0x00010000u, 0x0FF00000u}, {0x30000000u, 0x30200000u},
-                        {0x40000000u, 0x40400000u}, {0x0F800000u, 0x10000000u} };
+                        {vm_sysmem_base(), vm_sysmem_base() + 0x400000u}, {0x0F800000u, 0x10000000u} };
                     char ram[1400]; int rp = snprintf(ram, sizeof ram, "      RAMSCAN 0x%08X at:", bad);
                     int hits = 0;
                     for (int R = 0; R < 4 && rp < 1300; R++)
@@ -3606,22 +3607,42 @@ extern "C" void lv2_syscall(ppu_context* ctx)
     case 352: {   /* sys_memory_get_user_memory_size(sys_memory_info_t* info)
                    * info = { u32 total_user_memory; u32 available_user_memory } */
         uint32_t info = (uint32_t)ctx->gpr[3];
-        if (info) { vm_write32(info + 0, 0x10000000u);   /* 256 MB total */
-                    vm_write32(info + 4, 0x0C000000u); } /* 192 MB available */
+        /* 256 MB total, 192 MB available; with a bigger window (PS3_SYSMEM_MB, PS3_SYSMEM_HIGH_MB, vm.h), its size
+         * (both ranges) for both, so a title that checks one block against "available" may ask for most of it. */
+        const uint32_t win = vm_sysmem_size() + vm_sysmem_high_size();
+        const bool big = win > 0x10000000u;
+        if (info) { vm_write32(info + 0, big ? win : 0x10000000u);
+                    vm_write32(info + 4, big ? win : 0x0C000000u); }
         ctx->gpr[3] = 0;
         return;
     }
     case 330: {   /* sys_mmapper_allocate_address(u64 size, u64 flags,
                    * u64 alignment, u32* alloc_addr) -> reserve guest VA range */
         static uint32_t s_next_va = 0x11000000u;   /* just past the loaded image */
-        uint32_t size  = (uint32_t)ctx->gpr[3];
-        uint32_t align = (uint32_t)ctx->gpr[5];
+        const uint64_t size64 = ctx->gpr[3];
+        uint64_t align = ctx->gpr[5];
         uint32_t out   = (uint32_t)ctx->gpr[6];
         if (align < 0x100000u) align = 0x100000u;   /* 1 MB min */
-        s_next_va = (s_next_va + align - 1) & ~(align - 1);
-        uint32_t va = s_next_va;
-        s_next_va += (size + 0xFFFFFu) & ~0xFFFFFu;
-        if (out) vm_write32(out, va);
+        /* Ranges come from [0x11000000, the first fixed area above it): the HLE window (VM_HLE_INJECT_BASE, a port
+         * may move it) or the sys_memory window (vm_sysmem_base), whichever is lower. One that doesn't fit is
+         * refused, as lv2 does when no room is left (CELL_ENOMEM), instead of being handed out over those areas:
+         * a 512 MB request at 256 MB alignment used to come back as 0x20000000-0x40000000. */
+        uint64_t lim = vm_sysmem_base();
+        if (VM_HLE_INJECT_BASE > 0x11000000u && VM_HLE_INJECT_BASE < lim) lim = VM_HLE_INJECT_BASE;
+        /* (A size or alignment past the limit is refused before the sums: rounding a size near 2^64 up to 1 MB,
+         * or aligning to one, would wrap to a small number that fits.) */
+        const bool sane = size64 <= lim && align <= lim;
+        const uint64_t va = sane ? ((uint64_t)s_next_va + align - 1) & ~(align - 1) : 0;
+        const uint64_t end = sane ? va + ((size64 + 0xFFFFFu) & ~(uint64_t)0xFFFFFu) : 0;
+        if (!sane || end > lim) {
+            fprintf(stderr, "[mmapper] sys_mmapper_allocate_address: %llu MB at %llu MB alignment doesn't fit below "
+                    "0x%08llX (next free 0x%08X): refused (CELL_ENOMEM)\n", (unsigned long long)(size64 >> 20),
+                    (unsigned long long)(align >> 20), (unsigned long long)lim, s_next_va);
+            ctx->gpr[3] = 0x80010004u;   /* CELL_ENOMEM */
+            return;
+        }
+        s_next_va = (uint32_t)end;
+        if (out) vm_write32(out, (uint32_t)va);
         ctx->gpr[3] = 0;
         return;
     }
@@ -3924,8 +3945,10 @@ extern "C" uint32_t ppu_load_elf(const char* path)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
         loaded++;
     }
-    free(file);
     fprintf(stderr, "[ppu] loaded %d PT_LOAD segments, entry OPD 0x%08X\n", loaded, entry);
+    /* Patch files (PS3_PATCHES, ppu_patch.h): their data changes, before any guest code runs */
+    ppu_patch_load(file, (size_t)sz, vm_base);
+    free(file);
 
     /* Arm PPU_GUARD_EA here as well as in lv2_syscall. The syscall path only
      * runs once the guest CRT is already going, which misses anything the CRT

@@ -64,6 +64,9 @@ extern const char* ppu_vfs_root;   /* host dir that PS3 mount points map into */
 extern int     g_sys_process_exit_called;
 extern int32_t g_sys_process_exit_code;
 void     cellGame_init_from_paramsfo(const char* sfo_path);  /* libs/system/cellGame.c */
+const char* cellGame_get_title_id(void);
+const char* cellGame_get_app_ver(void);
+void     ppu_patch_set_title(const char* title_id, const char* app_version);  /* runtime/patch/ppu_patch.cpp */
 /* Optional hook: load real system PRX modules (libsre = cellSpurs/cellSync) into
  * guest RAM and register their exports. Weak default is a no-op; a title that
  * links a lifted PRX defines a strong version. Called after the lifted function
@@ -104,6 +107,7 @@ void     ps3_title_window_only_init(void) {}
 #include <signal.h>
 #include "ps3emu/ps3_knob.h"
 #include "ps3emu/net_upnp.h"   /* net_upnp_unmap_bounded: a router forward, removed at the window's close */
+#include "ps3emu/psnr_host.h"  /* psnr_host_unregister_all: a hosted room, unregistered then too */
 
 #ifdef _WIN32
 #include <windows.h>
@@ -358,8 +362,10 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
  * PS3RECOMP_RSX_D3D12_VKD3D), Metal on Apple, and the null backend's headless
  * software path anywhere else -- the same selection runtime/host/host_posix.c
  * makes, so the ticker below is backend-agnostic and a POSIX host gets a
- * frame clock instead of no clock at all. */
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D)
+ * frame clock instead of no clock at all. A Mac built with the portable
+ * renderer goes through its route switch too (rsx_out.c has it there with the
+ * Vulkan backend alone). */
+#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL))
 #if defined(PS3RECOMP_RSX_HAL)
 /* Built with the portable renderer: the route switch picks the new path (its
  * D3D12 the default on Windows) or the legacy renderer at run time
@@ -630,6 +636,8 @@ static DWORD WINAPI vblank_clock(LPVOID)
 {
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), "vblank clock");   /* the report's CPU table */
+#elif defined(__APPLE__)
+    pthread_setname_np("vblank clock");   /* (Darwin names only the calling thread) */
 #endif
     if (uint32_t sp = sys_ppu_thread_alloc_host_stack(0x10000u)) ppu_guest_call_set_stack(sp);
     else fprintf(stderr, "[vblank] no guest stack for the clock thread; sharing the callback stack%c", 10);
@@ -710,6 +718,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
 {
 #if defined(__linux__)
     pthread_setname_np(pthread_self(), "RSX");   /* the report's CPU table */
+#elif defined(__APPLE__)
+    pthread_setname_np("RSX");
 #endif
     /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
      * gave cellGame, else a neutral name. It used to fall back to a specific
@@ -745,9 +755,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
     /* RSX_CORE: this thread, which runs the FIFO and draws, alone on one CPU
      * of a core, and the rest of the process off that core, its second
      * hardware thread included (plat_core_reserve). 1: on; auto: only with
-     * SMT and at least 4 cores; 0 or unset: where the system puts it. Linux
+     * SMT and at least 6 cores; 0 or unset: where the system puts it. Linux
      * only for now. On a Steam Deck this thread holds the frame, and it ran
-     * 4-8% faster so.
+     * 4-8% faster so (RSX_CORE=1 there: auto leaves 4 cores alone, as a
+     * 4-core laptop's sound fell behind with only 3 for the rest).
      * It starts at the guest's first flip, not here: until then this thread
      * starts the pipeline builders the title's startup work feeds, and a
      * thread starts on its starter's CPUs, so they would all have shared its
@@ -861,7 +872,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
                 /* A router forward the game asked for (net_upnp, a hosted game's port):
                  * removed now, as TerminateProcess runs no atexit handlers. A router that
                  * doesn't answer within 1.5 s keeps it until its lease ends. Nothing to do
-                 * without one. */
+                 * without one. A room a hosted game registered with the endpoint (seamless
+                 * co-op without a port forward) is unregistered first: two datagrams, at once,
+                 * so its room code finds nothing (otherwise the endpoint forgets it in 60 s). */
+                psnr_host_unregister_all();
                 net_upnp_unmap_bounded(1500);
                 fflush(stdout); fflush(stderr);
                 TerminateProcess(GetCurrentProcess(), 0);
@@ -904,7 +918,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
             core_on = cpu >= 0;
             core_mode = 0;
             if (core_on) fprintf(stderr, "[rsx] RSX_CORE=%s: this thread on CPU %d, the rest off its core%c", core_env, cpu, 10);
-            else fprintf(stderr, "[rsx] RSX_CORE=%s: not used here (Linux with SMT and 4 cores for auto)%c", core_env, 10);
+            else fprintf(stderr, "[rsx] RSX_CORE=%s: not used here (Linux with SMT and 6 cores for auto)%c", core_env, 10);
         }
     }
     return 0;
@@ -1710,6 +1724,89 @@ static void dbg_report_head(void)
         if (g_spu_image_runs[k]) dbg_printf("  image %2d: %llu run(s)%c", k, g_spu_image_runs[k], 10);
 }
 
+/* ps3_diag_report's part on the FIFO thread, for every platform: the
+ * counters are the portable renderer's own (rsx_commands.h) and the ticker's
+ * wait for commands, so the Windows report and the other one share it and
+ * say the same. Take a snapshot before the CPU sample and another after, then
+ * print the difference. */
+struct dbg_fifo_snap {
+    rsx_waits rw, rf;   /* the FIFO thread's and the replay thread's */
+    long long kick;     /* s_kick_wait_qpc */
+    long long t;        /* QueryPerformanceCounter at the snapshot */
+};
+
+static dbg_fifo_snap dbg_fifo_snapshot(void)
+{
+    dbg_fifo_snap s;
+    s.rw = g_rsx_waits;
+    s.rf = g_rsx_waits_rf;
+    s.kick = s_kick_wait_qpc;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    s.t = q.QuadPart;
+    return s;
+}
+
+/* Before the first snapshot: ask the renderer for the GPU's own time (its
+ * timestamps are on only while g_rsx_gpu_times_want is set), and wait, up to
+ * 300 ms, until it has timed a few recordings. A renderer that does not count,
+ * or a device with no timestamps, just times out. */
+static void dbg_gpu_times_start(void)
+{
+    const unsigned long long n0 = g_rsx_waits.gpu_busy_n + g_rsx_waits_rf.gpu_busy_n;
+    g_rsx_gpu_times_want = 1;
+    for (int i = 0; i < 60; i++) {
+        if (g_rsx_waits.gpu_busy_n + g_rsx_waits_rf.gpu_busy_n >= n0 + 4) break;
+        Sleep(5);
+    }
+}
+
+/* Where the FIFO thread's time went in the window: the waits the
+ * new path's renderer counts (rsx_commands.h) and the ticker's own wait
+ * for commands. The rest is its work: the FIFO's commands, recording
+ * the draws. Most of the window in the GPU waits says the GPU's side
+ * holds the frame (its work, the bus to it, or a present held back);
+ * most of it waiting for commands says the game's side does. The GPU's
+ * own time comes from timestamps the report turns on for its window
+ * (dbg_gpu_times_start): near 100% busy says the GPU's work holds the frame. */
+static void dbg_fifo_report(const dbg_fifo_snap& a, const dbg_fifo_snap& b)
+{
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    dbg_printf("%c--- the FIFO thread in that time (it reads the game's commands, draws and presents) ---%c", 10, 10);
+    dbg_printf("  waiting for the game's commands: %.1f ms%c",
+               (double)(b.kick - a.kick) * 1000.0 / (double)f.QuadPart, 10);
+    const double win_ns = (double)(b.t - a.t) * 1e9 / (double)f.QuadPart;
+    auto rsx_waits_say = [win_ns](const rsx_waits& x, const rsx_waits& y) {
+        dbg_printf("  waiting for the GPU to finish work: %.1f ms in %llu waits%c",
+                   (double)(y.gpu_us - x.gpu_us) / 1000.0, (unsigned long long)(y.gpu_n - x.gpu_n), 10);
+        dbg_printf("  presenting: %.1f ms in %llu presents%c",
+                   (double)(y.present_us - x.present_us) / 1000.0,
+                   (unsigned long long)(y.present_n - x.present_n), 10);
+        dbg_printf("  getting the window's next image: %.1f ms in %llu%c",
+                   (double)(y.acquire_us - x.acquire_us) / 1000.0,
+                   (unsigned long long)(y.acquire_n - x.acquire_n), 10);
+        dbg_printf("  batches drawn: %llu%c", (unsigned long long)(y.batches - x.batches), 10);
+        if (y.gpu_busy_n > x.gpu_busy_n) {
+            const double ns = (double)(y.gpu_busy_ns - x.gpu_busy_ns);
+            const double nb = (double)(y.batches - x.batches);
+            dbg_printf("  the GPU's own work: %.1f ms a batch drawn, busy %.0f%% of the time (%llu recordings timed)%c",
+                       ns / 1e6 / (nb > 1.0 ? nb : 1.0), win_ns > 0.0 ? ns / win_ns * 100.0 : 0.0,
+                       (unsigned long long)(y.gpu_busy_n - x.gpu_busy_n), 10);
+        } else {
+            dbg_printf("  the GPU's own work: not timed in this window (no GPU timestamps, or another thread drew)%c", 10);
+        }
+    };
+    if (b.rw.measured || b.rf.measured) {
+        rsx_waits_say(a.rw, b.rw);
+    } else {
+        dbg_printf("  (this renderer does not count its waits)%c", 10);
+    }
+    if (b.rf.measured) {   /* RSX_RF_THREAD: what that thread waited on, apart from the FIFO thread's */
+        dbg_printf("%c--- the replay thread in that time (RSX_RF_THREAD: it draws and presents the frames the FIFO"
+                   " thread recorded) ---%c", 10, 10);
+        rsx_waits_say(a.rf, b.rf);
+    }
+}
+
 #ifdef _WIN32   /* the console's Windows half, again: to the end of hang_watchdog */
 static void dbg_waits(unsigned sec, unsigned rows)
 {
@@ -2065,7 +2162,7 @@ extern "C" volatile long g_rsx_prof_toggle;
 extern "C" void rsx_prof_begin(const char* prefix);
 extern "C" int  rsx_prof_end(char* digest, size_t cap);
 extern "C" void rsx_prof_title(const char* note);
-#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D))
+#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || defined(__APPLE__))
 /* Built with the portable renderer: the session is the picked renderer's. */
 #  define rsx_prof_begin rsx_out_prof_begin
 #  define rsx_prof_end   rsx_out_prof_end
@@ -2266,49 +2363,20 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     memset(g_waits, 0, sizeof(ppu_waits_ent) * PPU_WAITS_N);
     g_waits_dropped = 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    const rsx_waits rw0 = g_rsx_waits, rf0 = g_rsx_waits_rf;   /* (the FIFO thread's and the replay thread's) */
-    const long long kick0 = s_kick_wait_qpc;
+    dbg_gpu_times_start();
+    const dbg_fifo_snap fifo0 = dbg_fifo_snapshot();
     const uint64_t w0 = ppu_waits_now();
     g_waits_armed = 1;
     dbg_cpu(sample_sec);
     g_waits_armed = 0;
     const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
-    const rsx_waits rw1 = g_rsx_waits, rf1 = g_rsx_waits_rf;
-    const long long kick1 = s_kick_wait_qpc;
+    const dbg_fifo_snap fifo1 = dbg_fifo_snapshot();
+    g_rsx_gpu_times_want = 0;
     Sleep(100);   /* calls in flight at the close land */
     dbg_printf("%c--- calls each guest thread finished in that time (a call still blocked is not here) ---%c", 10, 10);
     dbg_waits_report(win_ms, 30);
 
-    /* Where the FIFO thread's time went in the same window: the waits the
-     * new path's renderer counts (rsx_commands.h) and the ticker's own wait
-     * for commands. The rest is its work: the FIFO's commands, recording
-     * the draws. Most of the window in the GPU waits says the GPU's side
-     * holds the frame (its work, the bus to it, or a present held back);
-     * most of it waiting for commands says the game's side does. */
-    dbg_printf("%c--- the FIFO thread in that time (it reads the game's commands, draws and presents) ---%c", 10, 10);
-    dbg_printf("  waiting for the game's commands: %.1f ms%c",
-               (double)(kick1 - kick0) * 1000.0 / (double)f.QuadPart, 10);
-    auto rsx_waits_say = [](const rsx_waits& a, const rsx_waits& b) {
-        dbg_printf("  waiting for the GPU to finish work: %.1f ms in %llu waits%c",
-                   (double)(b.gpu_us - a.gpu_us) / 1000.0, (unsigned long long)(b.gpu_n - a.gpu_n), 10);
-        dbg_printf("  presenting: %.1f ms in %llu presents%c",
-                   (double)(b.present_us - a.present_us) / 1000.0,
-                   (unsigned long long)(b.present_n - a.present_n), 10);
-        dbg_printf("  getting the window's next image: %.1f ms in %llu%c",
-                   (double)(b.acquire_us - a.acquire_us) / 1000.0,
-                   (unsigned long long)(b.acquire_n - a.acquire_n), 10);
-        dbg_printf("  batches drawn: %llu%c", (unsigned long long)(b.batches - a.batches), 10);
-    };
-    if (rw1.measured || rf1.measured) {
-        rsx_waits_say(rw0, rw1);
-    } else {
-        dbg_printf("  (this renderer does not count its waits)%c", 10);
-    }
-    if (rf1.measured) {   /* RSX_RF_THREAD: what that thread waited on, apart from the FIFO thread's */
-        dbg_printf("%c--- the replay thread in that time (RSX_RF_THREAD: it draws and presents the frames the FIFO"
-                   " thread recorded) ---%c", 10, 10);
-        rsx_waits_say(rf0, rf1);
-    }
+    dbg_fifo_report(fifo0, fifo1);
 
     dbg_printf("%c--- host threads ---%c", 10, 10);
     dump_threads("report", self, 0);
@@ -2383,25 +2451,38 @@ static DWORD WINAPI hang_watchdog(LPVOID)
  * ready to run with no CPU free (the kernel's own counts, plat_thread_times),
  * the most of both first. A thread that answers late while it waited long for
  * a CPU was held up by the others; one that waited little, by what it waited
- * on. Each by the name the kernel has for it: a guest thread's host thread
- * carries the guest thread's name, an SPU group's its group's, cut to 15
- * characters (the main thread keeps the program's). macOS has no table yet. */
+ * on. runs/s is how often it was put on a CPU, and wait/run its wait each
+ * time: up to a few hundred microseconds is about what a CPU takes to wake;
+ * milliseconds, a CPU busy with other work. The line above the table has the
+ * whole machine (plat_system_cpu): CPUs busy beyond this process's are other
+ * programs'. Each thread by the name the kernel has for it: a guest thread's
+ * host thread carries the guest thread's name, an SPU group's its group's,
+ * cut to 15 characters (the main thread keeps the program's). On macOS Mach
+ * counts only the time on a CPU: waited% and wait/run show "-", runs/s too,
+ * and the ids are Mach's thread ids. */
 static void dbg_cpu_posix(unsigned sec)
 {
     enum { MAXT = 512, ROWS = 32 };
     static long tid[MAXT];
-    static uint64_t run0[MAXT], wait0[MAXT], run1[MAXT], wait1[MAXT];
-    static int kind[MAXT], ord[MAXT];
+    static uint64_t run0[MAXT], wait0[MAXT], run1[MAXT], wait1[MAXT], runs0[MAXT], runs1[MAXT];
+    static int kind[MAXT], ord[MAXT], counted[MAXT];
     const int nt = plat_threads_list(tid, MAXT);
-    for (int i = 0; i < nt; i++) kind[i] = plat_thread_times(tid[i], &run0[i], &wait0[i]);
+    for (int i = 0; i < nt; i++) {
+        kind[i] = plat_thread_times(tid[i], &run0[i], &wait0[i]);
+        counted[i] = plat_thread_runs(tid[i], &runs0[i]);
+    }
+    uint64_t sb0 = 0, st0 = 0, sb1 = 0, st1 = 0;
+    const int cpus = plat_system_cpu(&sb0, &st0);
     const int64_t t0 = plat_clock_now();
     plat_sleep_us((uint64_t)sec * 1000000u);
     const double wall_ns = (double)(plat_clock_now() - t0) * 1e9 / (double)plat_clock_freq();
+    const int cpus1 = plat_system_cpu(&sb1, &st1);
     if (nt <= 0) { dbg_printf("  (not on this platform yet)%c", 10); return; }
     int n = 0, waits_known = 1;
     double busy = 0;
     for (int i = 0; i < nt; i++) {
         if (!kind[i] || plat_thread_times(tid[i], &run1[i], &wait1[i]) != kind[i]) continue;   /* gone */
+        if (counted[i] && !plat_thread_runs(tid[i], &runs1[i])) counted[i] = 0;
         if (kind[i] < 2) waits_known = 0;
         busy += (double)(run1[i] - run0[i]);
         ord[n++] = i;
@@ -2414,7 +2495,12 @@ static void dbg_cpu_posix(unsigned sec)
         }
     dbg_printf("  %d threads, %.2f cores busy over %.1f s (cpu%% and waited%% = of one core)%s%c", n,
                busy / wall_ns, wall_ns / 1e9, waits_known ? "" : "; this kernel does not count waits", 10);
-    dbg_printf("  %-7s %6s %8s  %s%c", "host", "cpu%", "waited%", "thread", 10);
+    if (cpus > 0 && cpus1 == cpus && st1 > st0 && sb1 >= sb0) {
+        const double all = (double)(sb1 - sb0) / (double)(st1 - st0) * cpus, ours = busy / wall_ns;
+        dbg_printf("  the whole machine: %.2f of its %d CPUs busy, so other programs about %.2f%c", all, cpus,
+                   all > ours ? all - ours : 0.0, 10);
+    }
+    dbg_printf("  %-7s %6s %8s %7s %9s  %s%c", "host", "cpu%", "waited%", "runs/s", "wait/run", "thread", 10);
     for (int r = 0; r < n && r < ROWS; r++) {
         const int i = ord[r];
         const double cpu = 100.0 * (double)(run1[i] - run0[i]) / wall_ns;
@@ -2422,11 +2508,22 @@ static void dbg_cpu_posix(unsigned sec)
         if (cpu + waited < 0.5) break;
         char nm[32], who[64];
         snprintf(who, sizeof who, "%s%s", plat_thread_name(tid[i], nm, sizeof nm) ? nm : "?",
-                 tid[i] == (long)getpid() ? " (the main thread)" : "");
-        char wcol[16];
+                 tid[i] == plat_main_thread_id() ? " (the main thread)" : "");
+        char wcol[16], rcol[16], pcol[16];
         if (kind[i] == 2) snprintf(wcol, sizeof wcol, "%.1f", waited);
         else snprintf(wcol, sizeof wcol, "-");
-        dbg_printf("  %-7ld %6.1f %8s  %s%c", tid[i], cpu, wcol, who, 10);
+        const uint64_t runs = counted[i] && runs1[i] >= runs0[i] ? runs1[i] - runs0[i] : 0;
+        if (runs) {
+            const double per_us = (double)(wait1[i] - wait0[i]) / (double)runs / 1e3;
+            snprintf(rcol, sizeof rcol, "%.0f", (double)runs * 1e9 / wall_ns);
+            if (kind[i] != 2) snprintf(pcol, sizeof pcol, "-");
+            else if (per_us < 1000.0) snprintf(pcol, sizeof pcol, "%.0f us", per_us);
+            else snprintf(pcol, sizeof pcol, "%.1f ms", per_us / 1e3);
+        } else {
+            snprintf(rcol, sizeof rcol, "-");
+            snprintf(pcol, sizeof pcol, "-");
+        }
+        dbg_printf("  %-7ld %6.1f %8s %7s %9s  %s%c", tid[i], cpu, wcol, rcol, pcol, who, 10);
     }
 }
 
@@ -2447,14 +2544,19 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     memset(g_waits, 0, sizeof(ppu_waits_ent) * PPU_WAITS_N);
     g_waits_dropped = 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    dbg_gpu_times_start();
+    const dbg_fifo_snap fifo0 = dbg_fifo_snapshot();
     const uint64_t w0 = ppu_waits_now();
     g_waits_armed = 1;
     dbg_cpu_posix(sample_sec);
     g_waits_armed = 0;
     const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
+    const dbg_fifo_snap fifo1 = dbg_fifo_snapshot();
+    g_rsx_gpu_times_want = 0;
     Sleep(100);   /* calls in flight at the close land */
     dbg_printf("%c--- calls each guest thread finished in that time (a call still blocked is not here) ---%c", 10, 10);
     dbg_waits_report(win_ms, 30);
+    dbg_fifo_report(fifo0, fifo1);
 
     dbg_printf("%c--- SPU history, the last 60 events ---%c", 10, 10);
     dbg_spuhist(0, 60);
@@ -2543,6 +2645,10 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
  * or the whole PC), it went at 0x7FFF0000. There a guest string's host
  * address is below 4 GB, so cellSaveDataAutoSave2's name, translated twice,
  * pointed elsewhere, and Demon's Souls could never write a new save. */
+extern "C" uint32_t vm_rsx_local_base(void);   /* runtime/memory/vm.h */
+extern "C" uint32_t vm_rsx_local_size(void);
+extern "C" uint32_t vm_rsx_local_wb_size(void);
+
 static uint8_t* vm_reserve(void)
 {
 #ifndef MEM_RESERVE_PLACEHOLDER
@@ -2551,7 +2657,11 @@ static uint8_t* vm_reserve(void)
 #define MEM_PRESERVE_PLACEHOLDER 0x00000002
 #endif
     typedef PVOID (WINAPI *va2_fn)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
-    const uint64_t lo = 0xC0000000ull, n = 0x10000000ull, A = 0x100000000ull;
+    /* RSX local memory is a reservation of its own: 0xC0000000-0xD0000000, or from lower down with PS3_LOCAL_MB
+     * (vm.h). The GPU write-back maps its first part, at most 256 MB (vm_rsx_local_wb_size), which commits every
+     * page there, so a bigger local memory is two: that part, and the rest, committed only on first touch. */
+    const uint64_t lo = vm_rsx_local_base(), n = vm_rsx_local_size(), A = 0x100000000ull;
+    const uint64_t w = vm_rsx_local_wb_size();
     va2_fn va2 = (va2_fn)(void*)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
     /* A placeholder 4 GB bigger than needed. The part on the boundary is
      * kept, and the head and the tail go back. A placeholder splits and frees
@@ -2573,13 +2683,16 @@ static uint8_t* vm_reserve(void)
     }
     if (b && VirtualFree(b, lo + n, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
         VirtualFree(b, lo, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
+        (w == n || VirtualFree(b + lo, w, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) &&
         va2(NULL, b, lo, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) &&
-        va2(NULL, b + lo, n, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) &&
+        va2(NULL, b + lo, w, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0) &&
+        (w == n || va2(NULL, b + lo + w, n - w, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0)) &&
         va2(NULL, b + lo + n, VM_SIZE - lo - n, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0))
         return b;
     if (b) {   /* a step failed: give back the pieces (a base not made yet fails harmlessly) */
         VirtualFree(b, 0, MEM_RELEASE);
         VirtualFree(b + lo, 0, MEM_RELEASE);
+        if (w != n) VirtualFree(b + lo + w, 0, MEM_RELEASE);
         VirtualFree(b + lo + n, 0, MEM_RELEASE);
     }
     /* One reservation: see where a 4 GB larger one lands, give it back and
@@ -2615,7 +2728,16 @@ static void start_test_stops(void)
     }
 }
 
+#if defined(__APPLE__)
+/* macOS runs windows on the first thread only: the body below goes to a
+ * thread of its own, and the first thread runs the game window's (plat.h,
+ * plat_main). */
+static int boot_main(int argc, char** argv);
+int main(int argc, char** argv) { return plat_main(boot_main, argc, argv); }
+static int boot_main(int argc, char** argv)
+#else
 int main(int argc, char** argv)
+#endif
 {
 #ifdef _WIN32
     /* A DLL loaded by name comes from this program's folder or System32 only, never from the working folder or
@@ -2738,9 +2860,6 @@ int main(int argc, char** argv)
     if (ps3_game_load() != 0) { printf("game module load failed\n"); return 1; }
 #endif
 
-    uint32_t entry = ppu_load_elf(elf);
-    if (!entry) { printf("load failed\n"); return 1; }
-
     derive_vfs_root(elf);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
 
@@ -2750,7 +2869,9 @@ int main(int argc, char** argv)
      * placeholder -- and that id is what cellGame / cellSaveData / trophy build
      * their /dev_hdd0/game/<id> paths from, so saves landed in a directory
      * belonging to no title. Same shape as the live-draw engine before 1a050be:
-     * a working facility with no caller in the shared harness. */
+     * a working facility with no caller in the shared harness. Read before the
+     * program loads: its patch files (ppu_patch.h) pick patches by the title ID
+     * and version. */
     {
         /* PARAM.SFO sits in a different place depending on how the VFS is rooted.
          * A disc-style root has it under PS3_GAME/; a title whose content is
@@ -2774,7 +2895,11 @@ int main(int argc, char** argv)
         if (!found)
             snprintf(sfo, sizeof sfo, "%s/PS3_GAME/PARAM.SFO", ppu_vfs_root);
         cellGame_init_from_paramsfo(sfo);
+        ppu_patch_set_title(found ? cellGame_get_title_id() : "", cellGame_get_app_ver());
     }
+
+    uint32_t entry = ppu_load_elf(elf);
+    if (!entry) { printf("load failed\n"); return 1; }
 
     fprintf(stderr,"[boot-dbg] before ppu_recomp_register\n"); fflush(stderr);
     ppu_recomp_register();   /* lifted function table -> address map */

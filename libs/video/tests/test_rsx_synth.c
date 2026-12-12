@@ -144,14 +144,14 @@ void cellGcm_replay_method(uint32_t mfull, uint32_t data);
  * -------------------------------------------------------------------------*/
 typedef struct { const char* scene; uint64_t pass1, pass2; } Golden;
 static const Golden k_golden[] = {
-    { "clears",    0x83f1ad48a9c74665ull, 0x05851a624588244eull },
-    { "draws",     0x41bc3a52e35ce4b0ull, 0x652a6cada934afe3ull },
-    { "states",    0x6460811fc0b79f7cull, 0xeaac6e68b18102b2ull },
-    { "textures",  0x1ecd33b81cb99730ull, 0x86ee755bbcccfc05ull },
-    { "offscreen", 0xe9797a9b9fb94278ull, 0x12365db1b92ce390ull },
-    { "zpass",     0xb442d1e1571e2f25ull, 0xcaa0420a14ec0ef6ull },
-    { "frames",    0x5a4d97011f1d52c0ull, 0x843cb180c72d5818ull },
-    { "mainmem",   0xad010a8e6da50e79ull, 0xcc5b25fa0716a93full },
+    { "clears",    0xc92143b7007d357eull, 0x5db05d7eabc6584dull },
+    { "draws",     0x5883d76194f3cbb1ull, 0xd31eb365502d919eull },
+    { "states",    0x8230898b8495f7faull, 0xb5bfbd1111331de2ull },
+    { "textures",  0x0e754fc7981164feull, 0x8f7a1e2f74833066ull },
+    { "offscreen", 0x1f5ececd4cee63f3ull, 0xfb2d9a9d4dee8e63ull },
+    { "zpass",     0x0223c19ae6a0ee1dull, 0x1bf2342f50e149f3ull },
+    { "frames",    0xb0154a56fcd13d58ull, 0x43616e75fb1394d0ull },
+    { "mainmem",   0xfd13c9cb0a2a7311ull, 0xc6a993cb3a399ad2ull },
 };
 
 /* ---------------------------------------------------------------------------
@@ -981,6 +981,9 @@ static void scene_frames(int k)
     layout_std(VB_AT(6));
     states_default();
     const u32 rw = k == 3 ? 256u : 128u;
+    /* The fourth frame's target is made again over bytes in guest memory, so
+     * it is filled from them; the first frame's, over zeros, is cleared. */
+    if (k == 3) bytes(LOCAL_EA + RT_A, rw * 4 * 128, 300);
     surface(RT_A, rw * 4, RT_Z, rw, 128, SURF_ARGB8 | SURF_Z24S8, CELL_GCM_SURFACE_TARGET_0, 0);
     viewport(rw, 128);
     clear(CLEAR_ALL, 0, 0xFFFFFF00u);
@@ -1036,7 +1039,7 @@ static const Scene k_scene[] = {
     { "textures",  1, scene_textures,  "copy_buf_to_tex:16 texture_create:13 table_write_sampler:16 draw:5" },
     { "offscreen", 2, scene_offscreen, "texture_create:3 pass_begin:12 draw:10" },
     { "zpass",     2, scene_zpass,     "query_begin:8 query_end:8 query_resolve:2" },
-    { "frames",    4, scene_frames,    "draw:42 draw_indexed:4 copy_buf_to_tex:5 texture_destroy:1" },
+    { "frames",    4, scene_frames,    "draw:42 draw_indexed:4 copy_buf_to_tex:4 clear_color:9 texture_destroy:1" },
     { "mainmem",   1, scene_mainmem,   "draw:2 draw_indexed:1 copy_buf_to_tex:1" },
 };
 enum { NSCENES = sizeof k_scene / sizeof k_scene[0], NPASSES = 2 };
@@ -1944,6 +1947,20 @@ static int stores_test(const char* exe, const char* out, const char* route, cons
     store_child(exe, out, "F", route, ce, user, nuser, NULL, NULL, &r);
     snprintf(what, sizeof what, "guest-FP pipelines compiled %ld (loaded %ld)", r.fp_compiled, r.fp_loaded);
     store_check(r.fp_compiled == 0 && r.fp_loaded > 0, "F", what);
+
+    if (vk) {   /* K: kept pipelines (a Mac's drivers, PS3_PSO_KEEP=1): E's mark dropped, the rows built again */
+        const char* ku[64];
+        int nk = 0;
+        for (int i = 0; i < nuser && nk < 62; i++) ku[nk++] = user[i];
+        ku[nk++] = "PS3_PSO_KEEP=1";
+        store_child(exe, out, "K", route, ce, ku, nk, "RSX_SYNTH_PLAY=0", rows_env, &r);
+        snprintf(what, sizeof what, "index rows with pipelines kept: %ld built, %ld there already, %ld not built, of %ld",
+                 r.ix[0], r.ix[1], r.ix[2], r.ix[3]);
+        store_check(r.ix[3] == m && r.ix[2] == 0 && r.ix[0] + r.ix[1] == m, "K", what);
+        snprintf(q, sizeof q, "%s/gpu/vulkan/index.built", ce);
+        store_check(GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES, "K",
+                    "no index mark: the next start builds the index again (its pipelines are not in the file)");
+    }
 
     store_child(exe, out, "G", route, cg, user, nuser, "RSX_SYNTH_PLAY=0", NULL, &r);
     snprintf(what, sizeof what, "another driver's library: %s; the manifest's build: %ld built, %ld there already, "

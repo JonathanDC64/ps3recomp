@@ -26,6 +26,12 @@ typedef struct RfJob {
     const RcZqEv* ev;           /* the batch's ZPASS events, as zq_counted_in reads them */
     int zq_nev, zq_on_start;
     RcZqEv ev_copy[ZQ_EV_MAX];  /* the events of a threaded batch: zq_hook goes on adding */
+    float mv_m[16];             /* RSX_MV: mv_pick's far-point matrix (s_mv_cm.m) ... */
+    int mv_far;                 /* ... when there is one (with no twins this batch: every pixel is far) */
+    float mv_cam[16];           /* RSX_MV: this batch's camera (its first candidate's c0-c3), the one mv_m is from ... */
+    int mv_cam_ok;              /* ... when it had a candidate */
+    u32 mv_bn, mv_sn;           /* RSX_MV: this batch's number, and the last scene's (its velocity's), s_mv_cm bn + 1, sn */
+    float jit[2];               /* RSX_JITTER: the scene's offset this batch, T host pixels (0 0: none) */
 } RfJob;
 static RfJob s_rf_job;
 static int s_rf_at_flip;        /* render_frame is at a guest flip (d3d12_fifo_flip) */
@@ -90,6 +96,7 @@ static void rf_vp_pass(RfJob* const j)
     const gpu_pass disp_pass = j->disp_pass;
     D3D12DrawRecord* const draws = j->draws;
     RF_CP(5);
+    if (j->present) up_presented();   /* (up_drew's clock: every presented batch, a 2D one too) */
     /* VP pass: real decompiled vertex program + atlas alpha-test PS. Feeds raw
      * float4 attrib0 from vp_vb and the vp_c[] constant bank. */
     if (s_d3d.vp_ready && j->n > 0) {
@@ -144,6 +151,9 @@ static void rf_vp_pass(RfJob* const j)
             int cur_z = -1;                        /* zeta: -1 = shared buffer  */
             int cur_zro = 0;                       /* cur_z bound read-only     */
             int cur_nocol = 0;                     /* depth-only pass bound     */
+            int cur_mv = 0;                        /* RSX_MV: the velocity target bound after them */
+            int mv_clr = 0;                        /* ... and cleared, this batch */
+            u32 mv_sw = 0, mv_twins = 0;           /* RSX_MV_LOG */
             double _rec0 = perf_on() ? perf_now() : 0.0;
             int seen_small_vp = 0, captured = 0;
             /* DRAW_SKIP=a-b (live, diagnostic): leave out the frame's ops a..b
@@ -168,6 +178,112 @@ static void rf_vp_pass(RfJob* const j)
                 aa_t = aa_pick(draws, j->n, &aa_before, &why);
                 aa_log(draws, j->n, aa_t, aa_before, why);
             }
+            /* RSX_AA=5: DLSS's start and its feature, made in a frame with no
+             * 3D scene so the first DLSS frame does not wait (rsxc_dlss.inc);
+             * NGX's create leaves its own heaps and state on the list. */
+            if (j->present && aa_t < 0 && aa_mode() == 5 && taa_wants() && dlss_prewarm()) vp_pass_binds(rc, vpso, j);
+            /* RSX_UI_RES (rsxc_ui.inc): where the scene ends and the HUD,
+             * drawn at the display buffers' size, begins. ui_done: the slot
+             * this batch moved to T' (the draws after it keep it there). The
+             * split comes at or after the AA pass, the motion blur and AO,
+             * which work on T at the render size: it is held back past them
+             * and logged below, once they are picked. */
+            int ui_t = -1, ui_done = -1;
+            u32 ui_before = 0;
+            if (ui_on() && j->present)   /* (2D frames too: ui_pick_2d) */
+                ui_t = ui_pick(draws, j->n, aa_t, aa_before, &ui_before);
+            /* RSX_AA=3, TAA (rsxc_taa.inc), 4, FSR (rsxc_ffx.inc), and 5, DLAA (rsxc_dlss.inc): the scene
+             * and its camera, on aa_pick's target. A presented scene it does not
+             * run on starts its history again. */
+            SceneCam taa_sc;
+            int taa = 0;
+            if (aa_t >= 0 && taa_wants()) {
+                int why = SC_RUN;
+                taa = scene_pick(draws, j->n, j->par, &taa_sc, &why) && taa_sc.t == aa_t;
+            }
+            int taa_hok = 0, taa_ran = 0;   /* (taa_ran: an engine of the scene (TAA, FSR, DLSS) drew this batch) */
+            if (taa) taa_hok = taa_take();
+            else if (j->present && j->n >= AA_MIN_SCENE) taa_forget();
+            /* RSX_MBLUR: the draw its blur replaces (rsxc_mblur.inc), or ~0u. */
+            const u32 mb_at = mb_pick(draws, j->n, j->present);
+            /* The batch's 3D scene and its camera (rsxc_scene.inc): looked
+             * for only while a pass or RSX_SCENE_LOG asks. RSX_AO: its pass,
+             * on the scene's target before op ao_before (rsxc_ao.inc). */
+            SceneCam scam;   /* (scene_pick's, when it ran) */
+            int ao_before = -1;
+            if (!knob_ao()) {
+                s_ao.log_valid = 0;
+                s_ao.hist_ok = 0;
+            }
+            if (!knob_cs()) s_cs.log_valid = 0;
+            s_cs.go = 0;
+            if ((knob_scene_log() > 0 || knob_ao() || knob_cs()) && j->present && j->n >= AA_MIN_SCENE) {
+                int why = SC_RUN;
+                const int ok = scene_pick(draws, j->n, j->par, &scam, &why);
+                if (knob_scene_log() > 0) scene_log(&scam, ok, why, j->n);
+                if (ok && (knob_ao() || knob_cs())) ao_before = ao_point(draws, j->n, &scam);
+                if (knob_ao()) {
+                    ao_log(draws, j->n, &scam, ao_before, !ok ? s_sc_why[why] : ao_before < 0 ? k_ao_no_point : NULL);
+                    if (ao_before < 0) s_ao.hist_ok = 0;   /* (the next AO'd scene is not the last's) */
+                }
+                /* RSX_CS: contact shadows at the same point (rsxc_cs.inc) */
+                if (knob_cs()) {
+                    if (ao_before >= 0) cs_begin(draws, j->n, &scam, ao_before, j->par);
+                    else cs_log(!ok ? s_sc_why[why] : k_ao_no_point);
+                }
+            }
+            /* RSX_UI_RES: not before what needs T at the render size, the blur
+             * (it draws as T's own pass) and AO. */
+            if (ui_on() && j->present) {
+                if (ui_t >= 0 && ui_before > 0) {   /* (a 2D frame splits at op 0) */
+                    if (ao_before >= 0 && ui_before < (u32)ao_before) ui_before = (u32)ao_before;
+                    if (mb_at != ~0u && ui_before <= mb_at) ui_before = mb_at + 1;
+                    if (ui_before >= j->n) { ui_t = -1; s_ui_why = "the split comes after the batch's last op"; }
+                }
+                if (ui_t >= 0 || j->n >= AA_MIN_SCENE)   /* (not the one-op batches) */
+                    ui_log(ui_t, ui_before, j->n);
+            }
+            /* RSX_UPSCALE with FSR or DLSS (rsxc_up.inc): the upscaler takes
+             * T's picture at the render size and makes the UI-sized one in its
+             * own target, which up_land puts into T' right after the split.
+             * It runs where the split does, so that what is drawn into T
+             * between aa_pick's op and the split (the split is held past the
+             * depth-tested and MRT draws into T) is in what it upscales. A
+             * batch whose split does not come, or does not come on T, gets
+             * the title's native AA (TAA) at the render size and the plain
+             * scale, as RSX_UPSCALE with RSX_AA=3 does. */
+            u32 up_w = 0, up_h = 0;
+            int up_skip = 0;   /* FSR and DLSS are not asked this batch: TAA runs */
+            s_up.pend = 0;
+            if (taa && up_on() && aa_mode() >= 4 && !up_settled()) {
+                up_skip = 1;   /* (a window resize: the render targets follow the display buffers one batch later, and the
+                                * old render size against the new output makes no upscaler: TAA now, nothing remembered) */
+            } else if (taa && ui_t >= 0 && ui_t == aa_t && up_on() && aa_mode() >= 4) {
+                if (ui_before > aa_before) aa_before = ui_before;
+                up_w = s_d3d.host_w; up_h = s_d3d.host_h;
+            } else if (taa && up_on() && aa_mode() >= 4) {
+                up_skip = 1;   /* (not natively at the render size: that remakes their context every other batch) */
+                static int said;
+                if (!said) {
+                    said = 1;
+                    printf("[UPSCALE] no split on the scene's target in a batch: TAA at the render size, scaled plainly "
+                           "(said once)\n");
+                }
+            }
+            /* RSX_UI_RES's safety net (rsxc_ui.inc): whatever the picks decided, a
+             * frame-sized target still at the render scale at the display copy is
+             * scaled up there, not copied 1:1 into the larger display buffer. */
+            if (ui_on() && j->present) {
+                u32 net_before = 0;
+                const int net_t = ui_net(draws, j->n, &net_before);
+                if (net_t >= 0 && net_t != ui_t) {
+                    ui_net_log(net_t, net_before, j->n, ui_t >= 0);
+                    if (ui_t < 0) {   /* (a batch has one split: the pick's on another target stays) */
+                        ui_t = net_t;
+                        ui_before = net_before;
+                    }
+                }
+            }
             /* Read once for the loop (step C7): the device, the texture pool and
              * the constant buffers' addresses, made at init and fixed through a
              * frame, so a draw's binds look nothing up (today's took gh_base and
@@ -186,32 +302,104 @@ static void rf_vp_pass(RfJob* const j)
              * frame's half of vp_vb, or of vf_buf (also every fetch draw's). */
             for (u32 d = 0; d < j->n && d < MAX_DRAWS; d++) {
                 const D3D12DrawRecord* dr = &draws[d];
+#ifdef RC_FG_VK
+                if (!(d & 7)) {   /* (the pacer's held frame, when it is due: the replay can take most of a frame) */
+                    s_fgv_tick_from = 5;
+                    fg_tick();
+                    s_fgv_tick_from = 0;
+                }
+#endif
                 if (!dr->is_vp) continue;
                 /* The pass binds its own pipeline. Then the VP pass's state
                  * goes back: its root signature, which drops every root
                  * argument (vf_buf's is set again here, the rest per draw
                  * below), its topology, and the targets bound now. */
+                int rebind = 0, mb_done = 0;
+                if (ao_before >= 0 && d >= (u32)ao_before) {   /* (before AA's: AA smooths its result) */
+                    const int ao_ran = knob_ao() &&
+                        ao_run(&scam, j->par, j->jit, j->mv_m, j->mv_far, j->mv_cam, j->mv_cam_ok, j->mv_bn, j->mv_sn, mv_clr);
+                    rebind = ao_ran;
+                    if (cs_run(&scam, j->jit, ao_ran)) rebind = 1;
+                    ao_before = -1;
+                }
                 if (aa_t >= 0 && d >= aa_before) {
-                    if (aa_run_rt(aa_t)) {
-                        gpu_cmd_set_layout(rc, s_d3d.vp_layout);
-                        if (s_vf_cap) {   /* the chunk bound before */
-                            gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
-                            vf_in = s_vf_cap;
-                        }
-                        gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
-                        s_vp_topo_strip = 0;
-                        gpu_pass ap;
-                        ap.nrt = 0;
-                        if (!cur_nocol) {
-                            ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
-                            for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
-                                ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
-                        }
-                        ap.ds = cur_z < 0 ? s_rc_depth_dsv
-                              : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
-                        gpu_cmd_pass_begin(rc, &ap);
+                    s_shp_go = taa && shp_plan(&taa_sc, ui_t);   /* RSX_SHARPEN: the engines leave sharpening to the pass only when it will draw */
+                    int ran = 0;   /* the engine that ran (up_drew: 3 TAA, 4 FSR, 5 DLSS, or aa_mode's 1 or 2) */
+                    if (taa) {
+                        if (aa_mode() == 4 && !up_skip && fg_ran(ffx_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 4;
+                        else if (aa_mode() == 5 && !up_skip && fg_ran(dlss_run(&taa_sc, j->par, j->jit, j->mv_m, j->mv_far, mv_clr, taa_hok, up_w, up_h), &taa_sc, ui_t == taa_sc.t)) ran = 5;
+                        else if (fg_ran_taa(taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok), &taa_sc, j->jit, j->mv_m, ui_t == taa_sc.t)) ran = 3;
                     }
+                    if (!ran && aa_run_rt(aa_t)) ran = aa_mode() == 2 ? 2 : 1;   /* (FXAA where TAA has no camera; SMAA may fall to it) */
+                    if (ran) rebind = 1;
+                    taa_ran = ran >= 3;   /* (TAA, FSR or DLSS: the sharpen pass follows them only) */
+                    up_drew(ran, ran >= 4 ? up_w : 0, ran >= 4 ? up_h : 0, aa_t);
+                    /* RSX_SHARPEN (rsxc_sharp.inc): with no UI split the scene is final in T, where the engine
+                     * left it; with one it is final in T' after the split (below), so the pass waits for it */
+                    if (taa_ran && ui_t < 0 && s_up.pend == 0 && s_shp_go && shp_run(&taa_sc, taa_sc.t)) rebind = 1;
+                    if (ui_t < 0) s_shp_go = 0;
                     aa_t = -1;
+                }
+                /* RSX_MBLUR: its passes in place of the title's blur (when they
+                 * cannot run, the title's draw goes ahead as before) */
+                if (d == mb_at) {
+                    mb_done = mb_run(dr, j->par, j->mv_m, j->mv_far, mv_clr);
+                    rebind |= mb_done;
+                }
+                if (rebind) {
+                    gpu_cmd_set_layout(rc, s_d3d.vp_layout);
+                    if (s_vf_cap) {   /* the chunk bound before */
+                        gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, vf_lo >> s_vf_shift, j->par));
+                        vf_in = s_vf_cap;
+                    }
+                    gpu_cmd_set_topology(rc, GPU_TOPO_TRIANGLELIST);
+                    s_vp_topo_strip = 0;
+                    gpu_pass ap;
+                    ap.nrt = 0;
+                    if (!cur_nocol) {
+                        ap.rt[ap.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
+                        for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
+                            ap.rt[ap.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                        if (cur_mv) ap.rt[ap.nrt++] = s_mvt.rtv;
+                    }
+                    ap.ds = cur_z < 0 ? s_rc_depth_dsv
+                          : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
+                    gpu_cmd_pass_begin(rc, &ap);
+                }
+                /* RSX_UI_RES: T scaled into T' here, and the slot points at
+                 * T' for the rest of the frame. The split pass bound its own
+                 * state: the VP pass's goes back as after a submit split, and
+                 * the next draw binds its targets again (cur_rt -2). */
+                if (ui_t >= 0 && d >= ui_before) {
+                    const int split_ok = ui_split(rc, ui_t);
+                    int redo = 0;
+                    if (!split_ok && s_up.pend && !s_d3d.off_rt[ui_t].ui_in) {
+                        /* RSX_UPSCALE: the split failed after the upscaler ran, and T is still
+                         * the raw render: TAA on it now, and the upscaler's history starts again */
+                        s_up.pend = 0;
+                        up_forget();
+                        s_shp_go = 0;   /* no pass on this frame: TAA sharpens as it does by default */
+                        redo = taa_run(&taa_sc, j->par, j->mv_m, j->mv_far, mv_clr, taa_hok);
+                    }
+                    if (split_ok || redo) {
+                        if (s_up.pend) up_land(rc, ui_t);   /* RSX_UPSCALE: the upscaler's picture into T' */
+                        if (split_ok && taa_ran && s_shp_go && ui_t == taa_sc.t) shp_run(&taa_sc, ui_t);   /* RSX_SHARPEN: on the finished scene, before the HUD */
+                        if (split_ok) fg_split(ui_t);   /* RSX_FG: T' (no HUD yet, sharpened) as the HUD-less picture; nothing without it */
+                        vp_pass_binds(rc, vpso, j);
+                        vb_chunk = 0; vb_lo = 0; vb_hi = s_vb.half;
+                        vf_lo = 0; vf_in = s_vf_cap;
+                        if (split_ok) ui_done = ui_t;
+                        cur_rt = -2;
+                    } else if (s_d3d.off_rt[ui_t].ui_in)
+                        ui_done = ui_t;   /* already at T': a 2D frame after another */
+                    s_up.pend = 0;
+                    s_shp_go = 0;
+                    ui_t = -1;
+                }
+                if (mb_done) {   /* the blur drew T in place of the title's draw */
+                    s_last_drawn_slot = off_rt_find(dr->rt_off);
+                    s_last_drawn_off = dr->rt_off;
+                    continue;
                 }
                 if (d >= skip_a && d <= skip_b && !dr->is_clear) continue;
                 /* The reduced-viewport passes (this title's reflection, drawn
@@ -237,6 +425,12 @@ static void rf_vp_pass(RfJob* const j)
                  * on offset alone and slots share offsets at different sizes,
                  * so the composite cannot just look the source up by address. */
                 if (want >= 0) { s_last_drawn_slot = want; s_last_drawn_off = dr->rt_off; }
+                /* RSX_UI_RES: a target still at T' from an earlier batch, drawn
+                 * into before this batch's split (a new scene): back to its own. */
+                if (want >= 0 && s_d3d.off_rt[want].ui_in && want != ui_done) {
+                    ui_swap(&s_d3d.off_rt[want]);
+                    cur_rt = -2;
+                }
                 int wantm[3];
                 for (int _m = 0; _m < 3; _m++)
                     wantm[_m] = dr->rt_mrt[_m] ? off_rt_find(dr->rt_mrt[_m]) : -1;
@@ -244,8 +438,17 @@ static void rf_vp_pass(RfJob* const j)
                  * depth surface (or not using depth) keep the shared buffer. */
                 int wz = dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))
                        ? zeta_find(dr->zeta) : -1;
-                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u))
-                    wz = cur_z;   /* depth unused: don't rebind just to drop it */
+                if (wz < 0 && cur_z >= 0 && !(dr->depth & 1u) && !(dr->clr_flags & 3u)) {
+                    /* depth unused: don't rebind just to drop it. Not when that depth surface is
+                     * smaller than the target (RSX_UI_RES: the scene's, at the render scale, kept
+                     * for the display copy that follows a split at the display buffers' size):
+                     * D3D12 and Vulkan clip the draw to the smallest attachment, and the picture
+                     * came out cut to the render scale, the rest black. The shared buffer covers
+                     * every target (depth_buffer_fit). */
+                    const u32 tw = want >= 0 ? s_d3d.off_rt[want].hw : s_d3d.host_w;
+                    const u32 th = want >= 0 ? s_d3d.off_rt[want].hh : s_d3d.host_h;
+                    if (dr->ctgt == 0 || (s_zeta[cur_z].hw >= tw && s_zeta[cur_z].hh >= th)) wz = cur_z;
+                }
                 /* A draw that samples the depth surface it is bound to and does
                  * not write depth (Demon's Souls's light shafts test against
                  * the scene depth and fade by it) binds it read-only, so it can
@@ -254,14 +457,33 @@ static void rf_vp_pass(RfJob* const j)
                 if (wz >= 0 && !(dr->depth & 2u) && !(dr->clr_flags & 3u))
                     for (int _u = 0; _u < RSX_FP_UNITS; _u++)
                         if (dr->tex_z[_u] == wz) { wro = 1; break; }
+                /* RSX_UI_RES: a draw into T' (the HUD) whose depth surface is
+                 * the scene's, at the render scale, binds the shared buffer,
+                 * which covers the display buffers' size (depth_buffer_fit). */
+                if (want >= 0 && s_d3d.off_rt[want].ui_in && wz >= 0 &&
+                    (s_zeta[wz].hw != s_d3d.off_rt[want].hw || s_zeta[wz].hh != s_d3d.off_rt[want].hh)) {
+                    wz = -1; wro = 0;
+                }
                 /* Colour target NONE: a depth-only pass. It binds no colour
                  * target and takes the depth surface's size -- bound to the
                  * backbuffer, the 2048x2048 shadow atlas was clipped to the
                  * window and its cascade viewports fell back to full-target. */
                 const int nocol = dr->ctgt == 0;
-                if (want != cur_rt || wantm[0] != cur_m[0] ||
-                    wantm[1] != cur_m[1] || wantm[2] != cur_m[2] || wz != cur_z ||
-                    wro != cur_zro || nocol != cur_nocol) {
+                /* RSX_MV: a twin draw (rsxc_mv.inc's mv_pick) has the velocity
+                 * target after its own; a clear of the bound target keeps it, a
+                 * clear of another drops it (it is the scene target's size). A
+                 * twin with no velocity target is left out (its pipeline has
+                 * two; mvt_ready stops the twins after such a failure). */
+                int wmv = (want == cur_rt && !nocol) ? cur_mv : 0;
+                if (!dr->is_clear) {
+                    wmv = (dr->mv & 2u) && want >= 0 && !nocol &&
+                          mvt_ready(s_d3d.off_rt[want].hw, s_d3d.off_rt[want].hh);
+                    if ((dr->mv & 2u) && !wmv) continue;
+                    if (dr->mv & 2u) mv_twins++;
+                }
+                const int same_tgt = want == cur_rt && wantm[0] == cur_m[0] && wantm[1] == cur_m[1] &&
+                                     wantm[2] == cur_m[2] && wz == cur_z && wro == cur_zro && nocol == cur_nocol;
+                if (!same_tgt || wmv != cur_mv) {
                     gpu_pass tp;   /* the op's targets (views: step C5a) */
                     tp.ds = wz < 0 ? s_rc_depth_dsv : wro ? zeta_dsv_ro(wz) : zeta_dsv(wz);
                     if (wz >= 0) zeta_transition(wz, wro ? ZETA_READ_STATE
@@ -282,6 +504,11 @@ static void rf_vp_pass(RfJob* const j)
                         off_rt_transition(wantm[_m], GPU_STATE_RENDER_TARGET);
                         tp.rt[tp.nrt++] = s_d3d.off_rt[wantm[_m]].rtv;
                     }
+                    if (wmv) {
+                        mvt_state(rc, GPU_STATE_RENDER_TARGET);
+                        tp.rt[tp.nrt++] = s_mvt.rtv;
+                        mv_sw++;
+                    }
                     if (nocol) {
                         tp.nrt = 0;
                         vp.width  = wz >= 0 ? (float)s_zeta[wz].hw : (float)s_d3d.host_w;
@@ -296,13 +523,21 @@ static void rf_vp_pass(RfJob* const j)
                     gpu_cmd_set_viewport(rc, &vp);
                     gpu_cmd_set_scissor(rc, &sc);
                     /* The shared buffer stands in for "no guest depth surface",
-                     * so it starts each target fresh; a zeta keeps its content. */
-                    if (wz < 0)
+                     * so it starts each target fresh; a zeta keeps its content.
+                     * (Not when only the velocity target came or went: the
+                     * same target goes on.) */
+                    if (wz < 0 && !same_tgt)
                         gpu_cmd_clear_depth(rc, s_rc_depth_dsv, GPU_CLEAR_DEPTH | GPU_CLEAR_STENCIL, 1.0f, 0,
                                             NULL);
                     cur_z = wz;
                     cur_zro = wro;
                     cur_nocol = nocol;
+                    cur_mv = wmv;
+                    if (wmv && !mv_clr) {   /* MV_UNSET where no twin draws */
+                        gpu_cmd_clear_color(rc, s_mvt.rtv, k_mv_unset, NULL);
+                        mv_clr = 1;
+                        s_mvt.drawn = 1;
+                    }
                     /* RT_CLEARDBG=2: magenta-clear the surface the DRAWS bind,
                      * at the moment they bind it. The guest's own clears may go
                      * to a different surface entirely (they do here: clears to
@@ -390,6 +625,7 @@ static void rf_vp_pass(RfJob* const j)
                         sp.rt[sp.nrt++] = cur_rt >= 0 ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
                         for (int _m = 0; _m < 3 && cur_m[_m] >= 0; _m++)
                             sp.rt[sp.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                        if (cur_mv) sp.rt[sp.nrt++] = s_mvt.rtv;
                     }
                     sp.ds = cur_z < 0 ? s_rc_depth_dsv : cur_zro ? zeta_dsv_ro(cur_z) : zeta_dsv(cur_z);
                     gpu_cmd_pass_begin(rc, &sp);
@@ -414,7 +650,8 @@ static void rf_vp_pass(RfJob* const j)
                                                      : GPU_FORMAT_R8G8B8A8_UNORM,
                                           dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
                                           dr_cube_mask(dr), dr->d2c_mask,
-                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr));
+                                          s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr),
+                                          dr_mvt(dr));
                         if (dpso.v && look.v != dpso.v) {
                             static int n = 0;
                             if (n < 8) {
@@ -426,6 +663,14 @@ static void rf_vp_pass(RfJob* const j)
                         }
                         dpso = look;
                     }
+                }
+                if (cur_mv && !dpso.v) {   /* RSX_MV: the fallback has no velocity half */
+                    static int said = 0;
+                    if (said < 8 && ++said)
+                        fprintf(stderr, "[MV] draw %u skipped: its fragment program has no pipeline with or"
+                                        " without the velocity half (frame %llu)%c",
+                                d, (unsigned long long)s_d3d.frame_count, 10);
+                    continue;
                 }
                 gpu_cmd_set_pipeline(rc, dpso.v ? dpso : vpso);
                 /* Per-draw viewport: the guest rect when sane, else the
@@ -480,6 +725,11 @@ static void rf_vp_pass(RfJob* const j)
                     }
                     int rt = dr->tex_rt[_u];
                     if (rt < 0) continue;
+                    /* RSX_UI_RES: the pre-pass wrote the texture the slot had
+                     * then; T or T' may have changed places since. */
+                    if (GPU_VALID(s_d3d.off_rt[rt].ui_tex))
+                        srv_write(draw_srv(d) + (u32)_u, s_d3d.off_rt[rt].tex,
+                                  (gpu_format)s_d3d.off_rt[rt].dxgi, GPU_SWIZZLE_IDENTITY);
                     if (rt != cur_rt &&
                         rt != cur_m[0] && rt != cur_m[1] && rt != cur_m[2]) {
                         off_rt_transition(rt, GPU_STATE_PIXEL_SHADER_RESOURCE);
@@ -529,6 +779,7 @@ static void rf_vp_pass(RfJob* const j)
                       bp.rt[0] = (cur_rt >= 0) ? s_d3d.off_rt[cur_rt].rtv : s_rc_rt_rtv[fi];
                       for (int _m = 0; _m < 3; _m++)
                           if (cur_m[_m] >= 0) bp.rt[bp.nrt++] = s_d3d.off_rt[cur_m[_m]].rtv;
+                      if (cur_mv) bp.rt[bp.nrt++] = s_mvt.rtv;
                       bp.ds = s_rc_depth_dsv;
                       gpu_cmd_pass_begin(rc, &bp);
                   } }
@@ -541,15 +792,17 @@ static void rf_vp_pass(RfJob* const j)
                     gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, dr->fdesc >> s_vf_shift, j->par));
                 } else if (dr->uvc && !dr->fetch) vf_in = 0;
                 { int zq = -1;
+                  const u32 zq0 = j->par * ZQ_MAX;   /* (the batch's half of the pool) */
                   if (g_rsx_report_hook && (j->zq_nev || j->zq_on_start) &&
-                      s_zq_n < ZQ_MAX && zq_counted_in(j->ev, j->zq_nev, j->zq_on_start, dr->cb_slot) && zq_ready()) {
-                      zq = s_zq_n++;
-                      s_zq_rec[zq] = dr->cb_slot;
-                      s_zq_area[zq] = tgt_sx * tgt_sy;
+                      s_zq_n[j->par] < ZQ_MAX && zq_counted_in(j->ev, j->zq_nev, j->zq_on_start, dr->cb_slot) &&
+                      zq_ready()) {
+                      zq = s_zq_n[j->par]++;
+                      s_zq_rec[j->par][zq] = dr->cb_slot;
+                      s_zq_area[j->par][zq] = tgt_sx * tgt_sy;
                       /* The batch's queries are reset before its first one
                        * (Vulkan's rule; nothing on D3D12). */
-                      if (!zq) gpu_cmd_query_reset(rc, s_zq_pool, 0, ZQ_MAX);
-                      gpu_cmd_query_begin(rc, s_zq_pool, (u32)zq);
+                      if (!zq) gpu_cmd_query_reset(rc, s_zq_pool, zq0, ZQ_MAX);
+                      gpu_cmd_query_begin(rc, s_zq_pool, zq0 + (u32)zq);
                   }
                 if (dr->uvc) {
                     /* Step V5: the clamp's vertex-shader form, a list of its
@@ -598,7 +851,7 @@ static void rf_vp_pass(RfJob* const j)
                         gpu_cmd_draw(rc, dr->vertex_count, 1, vb_first, 0);
                 }
                   if (zq >= 0)
-                      gpu_cmd_query_end(rc, s_zq_pool, (u32)zq); }
+                      gpu_cmd_query_end(rc, s_zq_pool, zq0 + (u32)zq); }
                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
                  * "records exist" and "draws were submitted" are different
                  * claims, and every blank-output investigation conflates them. */
@@ -629,6 +882,10 @@ static void rf_vp_pass(RfJob* const j)
                 gpu_cmd_set_viewport(rc, &vp);
                 gpu_cmd_set_scissor(rc, &sc);
             }
+            /* RSX_MV_VIEW: the velocity target over the frame. */
+            if (j->present && (mv_clr || j->mv_far))   /* (no twins but the camera's matrix: all far) */
+                mv_view(rc, &disp_pass, j->par, j->mv_far ? j->mv_m : NULL, !mv_clr, s_d3d.host_w, s_d3d.host_h);
+            mv_pass_log(mv_sw, mv_twins);
         }
     }
 
@@ -753,6 +1010,7 @@ static void rf_after1(RfJob* const j)
     s_d3d.vp_vb_offset = 0;
     s_vb_cursor = 0;
     s_d3d.draw_count = 0;
+    bd_reset();   /* (RSX_BLEND_DEPTH: the batch's notes) */
     s_d3d.vp_parity ^= 1;  /* next frame's records go to the other half */
     s_vf_off = 0;
     s_vf_lo = s_vf_end = 0;   /* the next frame's first descriptor finds its chunk (rc_arena_fit) */
@@ -776,6 +1034,8 @@ static void rf_after1(RfJob* const j)
     s_d3d.vp_ib_offset = 0;
     s_vcb_last = ~0u;   /* the next frame's banks go to the other half */
     s_vcb_n = 0; s_fpcb_hi = 0;   /* numbered from 0 again, their chunks marked again */
+    sc_frame_next();
+    mv_batch_end();
     rc_arena_frame_end(&s_rc_vpcb);
     rc_arena_frame_end(&s_rc_fpcb);
     if (!GPU_VALID(s_rc_vp_ib) || s_vp_iwant > s_vp_icap) vp_ib_grow(s_vp_iwant);
@@ -1017,14 +1277,15 @@ static void rf_tail(RfJob* const j)
 
     RF_CP(7);
     rt_writeback_record();
-    if (s_zq_n)
-        gpu_cmd_query_resolve(rc, s_zq_pool, 0, (u32)s_zq_n, s_zq_rb_buf, 0);
+    if (s_zq_n[j->par])
+        gpu_cmd_query_resolve(rc, s_zq_pool, j->par * ZQ_MAX, (u32)s_zq_n[j->par], s_zq_rb_buf[j->par], 0);
 
     /* The game's frame, scaled into the window's buffer (and held for the
      * overlay's repaints). */
     if (j->present) {
         hold_frame(fi);
         blit_to_window(fi);
+        fg_tail();   /* (RSX_FG=2: the HUD-less rectangle alone, when no picture was given at a split) */
     }
 
     /* Close and execute */
@@ -1037,13 +1298,8 @@ static void rf_tail(RfJob* const j)
         dred_report("write-back wait");
         if (perf_on()) s_perf_gpu += perf_now() - _g;
     }
-    if (!j->threaded) {   /* (a threaded batch: rf_zq_handoff, on the FIFO thread) */
-        if (s_zq_n && (!write_color_on() || write_color_defer())) {
-            if (zq_defer_on()) {   /* stored by zq_hook or the next render_frame */
-                s_zq_pend = 1; s_zq_pend_nev = s_zq_nev; s_zq_pend_on = s_zq_on;
-            } else { wait_for_gpu(); zq_finish(s_zq_nev, s_zq_on); }
-        } else zq_finish(s_zq_nev, s_zq_on);
-    }
+    /* (The batch's occlusion reports queue at render_frame's end, once its
+     * fence is set: zq_batch_end.) */
 
     /* (The drain of the debug layer's message queue is not copied:
      * this route never enables the debug layer, so the queue holds nothing;
@@ -1180,7 +1436,7 @@ static void rf_tail(RfJob* const j)
       if (e && *e && strcmp(e, last) && j->present && s_hdr.active) {
           snprintf(last, sizeof last, "%s", e);
           s_cap_raw = 1;
-          cap_readback_write(s_rc_swap_image[s_rc_image], s_d3d.win_w, s_d3d.win_h, GPU_FORMAT_R16G16B16A16_FLOAT,
+          cap_readback_write(s_rc_swap_image[s_rc_image], s_d3d.win_w, s_d3d.win_h, hdr_swap_format(1, s_hdr.pq),
                              GPU_STATE_PRESENT, fi, e);
           s_cap_raw = 0;
       } }
@@ -1195,6 +1451,8 @@ static void rf_tail(RfJob* const j)
       }
       if (j->present && knob_present() && !s_session_locked && !window_hidden())   /* skipped for an offscreen-only batch */
           swap_present(1);
+      else if (j->present)
+          fg_unshown();   /* (RSX_FG_UNSHOWN, a diagnostic: frames made with nothing shown) */
       QueryPerformanceCounter(&_pq1);
       if (j->present) frame_log(_pq0.QuadPart, _pq1.QuadPart);
       if (j->present && !j->threaded) pso_lib_tick();   /* (a threaded batch: rf_handoff) */
@@ -1208,12 +1466,23 @@ static void rf_tail(RfJob* const j)
      * batch before this one, its last user, must be done first. (Without
      * frames in flight the next render_frame's drain covers it too.) */
     if (!j->threaded) batch_wait(s_rf_par ^ 1u);   /* (a threaded batch: rf_handoff) */
+    if (!j->threaded) {   /* (a threaded batch: rf_zq_handoff, on the FIFO thread) */
+        zq_batch_end(j->par, s_zq_n[j->par] != 0);
+        /* Stored now: the batch before this one's, which the wait above saw
+         * through, and this one's if the GPU has finished it too -- or
+         * waiting for it, without RSX_ZPASS_DEFER or when the write-back's
+         * store has waited for the GPU anyway (RSX_WRITE_COLOR_DEFER=0). */
+        zq_store_done(!zq_defer_mode() || (write_color_on() && !write_color_defer()));
+    }
     swap_resize();
 
     s_d3d.frame_count++;
 
     /* RPCS3-style titlebar stats, refreshed once a second: presented FPS,
-     * draw count of the last frame, and the backbuffer size. */
+     * draw count of the last frame, and the backbuffer size.
+     * RSX_TITLE_STATS=0 leaves the caption as the title alone (a title's
+     * build for players can set it); 1, the default, adds the numbers. Live:
+     * turned off, the caption goes back to the title at the next second. */
     {
         static ULONGLONG s_tt0 = 0;
         static u64 s_tframes = 0;
@@ -1222,16 +1491,24 @@ static void rf_tail(RfJob* const j)
         if (s_tt0 == 0) s_tt0 = tnow;
         if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
             extern char g_rsx_title_base[128];
+            static int stats = 1, shown = -1;   /* shown: what the caption has (-1: the window's own) */
+            PS3_KNOB(stats, ps3_env_int("RSX_TITLE_STATS", 1));
             char tb[256];
-            snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
-                     g_rsx_title_base,
-                     s_tframes * 1000.0 / (double)(tnow - s_tt0),
-                     s_dbg_last_draws, s_d3d.width, s_d3d.height);
+            if (stats)
+                snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
+                         g_rsx_title_base,
+                         s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                         s_dbg_last_draws, s_d3d.width, s_d3d.height);
+            else
+                snprintf(tb, sizeof(tb), "%s", g_rsx_title_base);
+            if (stats || shown != 0) {
 #ifdef _WIN32
-            SetWindowTextA(s_d3d.hwnd, tb);
+                SetWindowTextA(s_d3d.hwnd, tb);
 #else
-            win_set_title(tb);
+                win_set_title(tb);
 #endif
+            }
+            shown = stats ? 1 : 0;
             /* GCM_RATES=1: the same once-a-second sample on stderr, beside
              * the FIFO flip words decoded and how far RSX label 255 moved --
              * the fence a title like Demon's Souls paces its frames on. */
@@ -1280,12 +1557,17 @@ static void rf_pso_retry(RfJob* const j)
         D3D12DrawRecord* const dr = &j->draws[d];
         if (!dr->is_vp || dr->is_clear || !dr->fp_addr) continue;
         if (dr->pso.v && dr->pso_serial == s_rf_serial) continue;
-        dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
-                                dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
-                                           : GPU_FORMAT_R8G8B8A8_UNORM,
-                                dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                dr_cube_mask(dr), dr->d2c_mask,
-                                s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr));
+        for (;;) {
+            dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                    dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                               : GPU_FORMAT_R8G8B8A8_UNORM,
+                                    dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                    dr_cube_mask(dr), dr->d2c_mask,
+                                    s_uvc_vs && !dr->uvc ? 0u : dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr),
+                                    dr_mvt(dr));
+            if (dr->pso.v || !(dr->mv & 2u)) break;
+            dr->mv &= 1u;   /* RSX_MV: no twin, so drawn as before */
+        }
         dr->pso_serial = s_rf_serial;
     }
 }
@@ -1304,12 +1586,9 @@ static void rf_zq_handoff(RfJob* const j)
             counted = dr->is_vp && !dr->is_clear &&
                       zq_counted_in(j->ev, j->zq_nev, j->zq_on_start, dr->cb_slot);
         }
-    if (counted) {
-        s_zq_pend = 1;
-        s_zq_pend_nev = j->zq_nev;
-        s_zq_pend_on = s_zq_on;
-    } else {
-        zq_finish(j->zq_nev, s_zq_on);
+    /* (Its fence is set by its replay's end; zq_store_done waits that out.) */
+    zq_batch_end(j->par, counted);
+    if (!counted) {
         j->zq_nev = 0;
         j->zq_on_start = 0;
     }
@@ -1422,7 +1701,7 @@ static int rf_may_thread(const RfJob* j)
      * it too, so an image comparison looks at a threaded frame. To play, use 1. */
     if (dbg || perf_on() || (on < 2 && !s_rf_at_flip)) return 0;
     if ((on < 2 && (s_d3d.dump_frames_left > 0 || s_sc_dump_pending)) || s_composite_src) return 0;
-    if (!zq_defer_on() || (write_color_on() && !write_color_defer())) return 0;
+    if (!zq_defer_mode() || (write_color_on() && !write_color_defer())) return 0;
 #ifdef _WIN32
     if (!s_window_thread) return 0;    /* (the FIFO thread pumps the window) */
 #endif
@@ -1455,24 +1734,26 @@ static void render_frame(void)
      * before last, render_frame's end waited for: overwriting data a draw
      * still reads tears geometry (gcm/cube: triangles mixing stale and new
      * vertices -> missing/sliver polygons). Without frames in flight
-     * (RSX_FRAMES_IN_FLIGHT=0), or with the last batch's occlusion counts
-     * still to store, the GPU is drained here instead; without frames in
-     * flight, the texture staging, readback buffers and windows are then
-     * always half 0's (s_rf_buf). */
+     * (RSX_FRAMES_IN_FLIGHT=0), the GPU is drained here instead (and with
+     * occlusion counts still to store under RSX_ZPASS_DEFER=2); without
+     * frames in flight, the texture staging, readback buffers and windows
+     * are then always half 0's (s_rf_buf). */
     { LARGE_INTEGER _w0, _w1, _w2, _f;
       QueryPerformanceCounter(&_w0);
-      if (!frames_in_flight_on() || s_zq_pend) wait_for_gpu();
+      if (!frames_in_flight_on() || (zq_defer_mode() == 2 && s_zq_pqn)) wait_for_gpu();
       s_rf_par = (u32)s_d3d.vp_parity;
       s_rf_buf = frames_in_flight_on() ? s_rf_par : 0u;
       QueryPerformanceCounter(&_w1);
       /* Before the pre-pass below resets `used` and reassigns slots. */
       wb_store_done();
-      /* The last batch's counts, when no ZPASS method came since (zq_hook). */
-      if (s_zq_pend) { s_zq_pend = 0; zq_finish(s_zq_pend_nev, s_zq_pend_on); }
+      /* The earlier batches' occlusion counts the GPU is done with (zq_hook). */
+      zq_store_done(0);
       QueryPerformanceCounter(&_w2); QueryPerformanceFrequency(&_f);
       s_fl_wait_ms  = (double)(_w1.QuadPart - _w0.QuadPart) * 1000.0 / (double)_f.QuadPart;
       s_fl_store_ms = (double)(_w2.QuadPart - _w1.QuadPart) * 1000.0 / (double)_f.QuadPart; }
     rsx_scale_apply();
+    ui_res_apply();              /* RSX_UI_RES: the display buffers at the UI's size (rsxc_ui.inc) */
+    up_batch();                  /* RSX_UPSCALE: its line (rsxc_up.inc) */
     hdr_batch_start();           /* the targets HDR promotes in this batch */
     rc_grave_release();          /* what the previous frame dropped (step C8a: the one grave) */
     rc_ring_release();           /* the rings it outgrew (step C2) */
@@ -1659,10 +1940,31 @@ rtt_dump_done:;
      * once for the per-draw loops below: a loop whose body calls out would
      * read s_d3d.draws again for every draw. */
     D3D12DrawRecord* const draws = s_d3d.draws;
+    /* The depth surfaces a draw or a colour clear with a colour target uses
+     * this frame keep the render resolution's size; the others are shadow maps
+     * (RSX_SHADOW_SCALE, zeta_host_dim). A depth-only clear doesn't count: the
+     * shadow pass's may still have a colour target bound. Each use of a
+     * surface takes the same answer, so none is remade twice a frame. More
+     * than the list holds: all of them keep it. */
+    u32 zcol[32], nzcol = 0;
+    int zcol_full = 0;
+    if (zeta_shadow_pct())
+        for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+            const D3D12DrawRecord* dr = &draws[_d];
+            if (!dr->is_vp || !dr->zfmt || dr->ctgt == 0 || (dr->is_clear && !(dr->clr_flags & 0xF0u))) continue;
+            u32 _k = 0;
+            while (_k < nzcol && zcol[_k] != dr->zeta) _k++;
+            if (_k < nzcol) continue;
+            if (nzcol == 32) { zcol_full = 1; break; }
+            zcol[nzcol++] = dr->zeta;
+        }
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &draws[_d];
-        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u)))
-            zeta_get(dr->zeta, dr->rt_w, dr->rt_h);
+        if (dr->is_vp && dr->zfmt && ((dr->depth & 1u) || (dr->clr_flags & 3u))) {
+            int nocol = !zcol_full;
+            for (u32 _k = 0; nocol && _k < nzcol; _k++) nocol = zcol[_k] != dr->zeta;
+            zeta_get(dr->zeta, dr->rt_w, dr->rt_h, nocol);
+        }
         u32 _offs[4] = { dr->rt_off, dr->rt_mrt[0], dr->rt_mrt[1], dr->rt_mrt[2] };
         for (int _m = 0; _m < 4; _m++) {
             if (!dr->is_vp || !_offs[_m]) continue;
@@ -1685,6 +1987,8 @@ rtt_dump_done:;
     double _pre0 = perf_on() ? perf_now() : 0.0;
     tcj_dispatch();
     s_psj_defer = psj_threads() > 0;
+    mvb_collect();
+    s_mvb_pass = 1;
     for (int _i = 0; _i < VP_TEX_SLOTS; _i++) s_d3d.vp_tex[_i].used = 0;
     /* The port's images changed (rsx_texture_override.h): each texture of a shape it watches, and each holding
      * one of its images, asks again at its next bind. One read a frame; the walk only when they change. */
@@ -1695,10 +1999,22 @@ rtt_dump_done:;
           for (int _i = 0; _i < VP_TEX_SLOTS; _i++) {
               VPTexSlot* _t = &s_d3d.vp_tex[_i];
               if (GPU_VALID(_t->tex) && !_t->cube &&
-                  (_t->tov_lv || rsx_texture_override_watched(_t->w, _t->h, _t->fmt)))
+                  ((_t->tov_lv && !_t->tov_pack) || rsx_texture_override_watched(_t->w, _t->h, _t->fmt)))
                   _t->tov_redo = 1;
           }
       } }
+    /* The texture pack switched on or off (rsx_texture_pack_toggle): every texture asks again. */
+    { static u32 tp_seen = 0;
+      const u32 e = rsx_texture_pack_epoch();
+      if (e != tp_seen) {
+          tp_seen = e;
+          for (int _i = 0; _i < VP_TEX_SLOTS; _i++) {
+              VPTexSlot* _t = &s_d3d.vp_tex[_i];
+              if (GPU_VALID(_t->tex) && !_t->cube) _t->tov_redo = 1;
+          }
+      } }
+    /* RSX_MV: which draws get their motion-vector twin (rsxc_mv.inc). */
+    mv_pick(draws, s_d3d.draw_count);
     for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
         D3D12DrawRecord* dr = &draws[_d];
         if (!dr->is_vp || dr->is_clear) continue;
@@ -1915,12 +2231,16 @@ rtt_dump_done:;
                          * ones are viewed as stored, like an offscreen RT. */
                         const int _x8 = _tfmt == RSX_TEXFMT_R8G8B8A8 ||
                                         _tfmt == RSX_TEXFMT_R8G8 || _tcomp;
-                        /* (A port's image in the slot, tov_lv: RGBA8 with its own levels, under the
-                         * guest's swizzle: rsx_texture_override.h.) */
+                        /* (A port's image in the slot, tov_lv: RGBA8 or BC1-3 (tov_fmt) with its own levels,
+                         * under the guest's swizzle: rsx_texture_override.h.) */
                         const VPTexSlot* _ts = &s_d3d.vp_tex[ts];
                         if (_ts->tov_lv && _ts->tov_scale > _tov_s) _tov_s = _ts->tov_scale;
+                        /* this unit's least clamp margin with the image's extra half texel */
+                        if (_ts->tov_lv && _ts->tov_scale > 1.0f && fpcb_has(dr->cb_slot) && dr->cb_slot < MAX_DRAWS)
+                            uvclamp_margin(&dr->tex[_u], _ts->tov_scale,
+                                           &((float*)fpcb_ptr(dr->cb_slot, s_rf_par))[_u * 4 + 2]);
                         srv_write_ex(wslot, _ts->tex,
-                                  _ts->tov_lv ? GPU_FORMAT_R8G8B8A8_UNORM : rsx_texfmt_format(_tfmt),
+                                  _ts->tov_lv ? (gpu_format)_ts->tov_fmt : rsx_texfmt_format(_tfmt),
                                   (_bf == 0x81) ? 0x1000
                                   : _x8 ? rsx_remap_to_swizzle(dr->tex[_u].ctrl1, _bf)
                                         : GPU_SWIZZLE_IDENTITY,
@@ -1945,7 +2265,7 @@ rtt_dump_done:;
          * the units are bound; vp_record_cb wrote the guest texture's into the
          * draw's b1 block, which the GPU has not read yet (uvclamp_k_image). */
         if (_tov_s > 1.0f && fpcb_has(dr->cb_slot) && dr->cb_slot < MAX_DRAWS)
-            ((float*)fpcb_ptr(dr->cb_slot, s_rf_par))[FPCB_ALPHA * 4 + 3] = uvclamp_k_image(_tov_s);
+            ((float*)fpcb_ptr(dr->cb_slot, s_rf_par))[FPCB_ALPHA * 4 + 3] = uvclamp_k_image(dr, _tov_s);
         if (perf_on()) s_perf_srv += perf_now() - _sv0;
         double _ps0 = perf_on() ? perf_now() : 0.0;
         const int _pm0 = s_perf_pso_miss;
@@ -1956,7 +2276,18 @@ rtt_dump_done:;
                                     dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
                                                : GPU_FORMAT_R8G8B8A8_UNORM,
                                     dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr));
+                                    _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr),
+                                    dr_mvt(dr));
+            /* RSX_MV: a twin that cannot be made (and is not being built) is
+             * drawn as before. */
+            if ((dr->mv & 2u) && !dr->pso.v && s_psj_last < 0) {
+                dr->mv &= 1u;
+                dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                        dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                                   : GPU_FORMAT_R8G8B8A8_UNORM,
+                                        dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                        _cmask, dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr), 0u);
+            }
             dr->pso_serial = s_rf_serial;
             /* Step V5: a clamp draw in the vertex-shader form gets its table
              * of corners; with no room it is drawn without the clamp. */
@@ -1966,7 +2297,7 @@ rtt_dump_done:;
                                              dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
                                                         : GPU_FORMAT_R8G8B8A8_UNORM,
                                              dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
-                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr));
+                                             _cmask, dr->d2c_mask, 0, dr_hdrv(dr), dr_fxv(dr), 0u);
             }
             if (s_psj_last >= 0) {   /* filled in by psj_finish */
                 s_psj_fix[s_psj_fix_n].draw = _d;
@@ -1978,7 +2309,21 @@ rtt_dump_done:;
                          if (s_perf_pso_miss != _pm0) s_perf_pmiss += _pt; }
     }
     s_psj_defer = 0;
+    s_mvb_pass = 0;
     psj_finish();
+    /* RSX_MV: a twin whose pipeline failed on the build threads is drawn as
+     * before (its own looked up now, here). */
+    if (mv_on())
+        for (u32 _d = 0; _d < s_d3d.draw_count && _d < MAX_DRAWS; _d++) {
+            D3D12DrawRecord* dr = &draws[_d];
+            if (!(dr->mv & 2u) || dr->pso.v) continue;
+            dr->mv &= 1u;
+            dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                    dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                               : GPU_FORMAT_R8G8B8A8_UNORM,
+                                    dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                    dr_cube_mask(dr), dr->d2c_mask, dr_uvclamp(dr), dr_hdrv(dr), dr_fxv(dr), 0u);
+        }
     drawprint_batch();
     RF_CP(4); rf_pp_snap(s_rf_pp, s_rf_ppn);
 
@@ -2014,6 +2359,9 @@ rtt_dump_done:;
      * atlas it sampled, are gone: step C8a. No capture draws through them.) */
 
 
+    /* RSX_JITTER: the scene's draws moved by this batch's offset (rsxc_jit.inc). */
+    jit_apply(draws, s_d3d.draw_count, s_rf_par);
+
     /* The hand-off: everything before this line runs on the FIFO thread. */
     RfJob* const j = &s_rf_job;
     j->fi = fi;
@@ -2026,9 +2374,19 @@ rtt_dump_done:;
     j->present = s_present_this_frame;
     j->ib = s_rc_vp_ib;
     j->icap = s_vp_icap;
-    j->zq_nev = s_zq_nev;
+    /* The batch's ZPASS events follow the earlier batches' not stored yet;
+     * its queries go in its parity half, free of the last batch there. */
+    zq_half_free(j->par);
+    j->zq_nev = s_zq_nev - s_zq_pq_ev;
     j->zq_on_start = s_zq_on_start;
-    j->ev = s_zq_ev;
+    j->ev = s_zq_ev + s_zq_pq_ev;
+    j->mv_far = s_mv_cm.m_ok;
+    memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
+    j->mv_cam_ok = s_mv_cm.have[s_mv_cur];   /* (before this batch's mv_batch_end, in rf_after1) */
+    memcpy(j->mv_cam, s_mv_cm.cam[s_mv_cur], sizeof j->mv_cam);
+    j->mv_bn = s_mv_cm.bn + 1u;
+    j->mv_sn = s_mv_cm.sn;
+    j->jit[0] = s_jit.px[0]; j->jit[1] = s_jit.px[1];
     j->threaded = rf_may_thread(j);
     if (!j->threaded) {                    /* as before: all of it here, in this order */
         s_rf_inl++;
@@ -2040,7 +2398,7 @@ rtt_dump_done:;
         return;
     }
     s_rf_thr++;
-    memcpy(j->ev_copy, s_zq_ev, (size_t)s_zq_nev * sizeof j->ev_copy[0]);
+    memcpy(j->ev_copy, j->ev, (size_t)j->zq_nev * sizeof j->ev_copy[0]);
     j->ev = j->ev_copy;
     rf_pso_retry(j);
     rf_zq_handoff(j);

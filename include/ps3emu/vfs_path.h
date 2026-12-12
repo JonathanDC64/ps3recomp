@@ -185,6 +185,17 @@ static inline int ps3_vfs_mod_path(const char* rel, const char* mod, size_t mod_
     return 1;
 }
 
+/* A mod's file whatever the case of its folder and file names (libs/filesystem/vfs_any_case.c). Mods are made on
+ * Windows, where the case of a name never matters; on Linux and macOS it does. `path` is "<mod>/<file>" as
+ * ps3_vfs_mod_path gives it, `root_len` the length of its "<mod>" part, which is taken as it is. Each name after it
+ * is the one on disk that is the same name, exactly else in any case (ASCII; the first in byte order when two are).
+ * 1 and the path as it is on disk in out when every name is found and the last is a file, else 0. Meant for a path
+ * that did not stat as it is. Always 0 on Windows. */
+#ifdef __cplusplus
+extern "C"
+#endif
+int ps3_vfs_find_any_case(const char* path, size_t root_len, char* out, size_t cap);
+
 /* Where a refused guest path goes: a host path every file call fails on, with
  * anything appended to it too (Windows: characters no name may have; POSIX:
  * below a file that is not a directory). */

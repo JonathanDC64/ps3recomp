@@ -214,7 +214,7 @@ static void drawprint_write(const char* path, const char* hdr)
         }
         /* The bank and block the draw binds: the bytes are today's wherever
          * the chunks put them, so the hashes are too. */
-        u32 cb = (vpcb_has(dr->vcb_slot) && dr->vcb_slot < MAX_DRAWS)
+        u32 cb = (vpcb_has(dr->vcb_slot) && dr->vcb_slot < VP_CB_BANKS)
                      ? dp_hash(vpcb_ptr(dr->vcb_slot, par), VP_CB_STRIDE) : 0;
         u32 fcb = (fpcb_has(dr->cb_slot) && dr->cb_slot < MAX_DRAWS) ? dp_hash(fpcb_ptr(dr->cb_slot, par),
                      (size_t)(FPCB_K + s_fpk_n[dr->cb_slot]) * 16u) : 0;
@@ -537,14 +537,33 @@ static void frame_log(long long q0, long long q1)
  * at the start of a batch, with the GPU idle and the last write-back stored,
  * everything sized from it is dropped and made again at the new size. Colour
  * targets refill from guest memory, which the write-back keeps current at any
- * scale; depth surfaces start cleared, as a new one does. */
+ * scale; depth surfaces start cleared, as a new one does. The same when the
+ * threshold below which a target is not scaled moved (RSX_FX, RSX_FX_SCALE_MIN:
+ * rsx_scale_min_wanted), or the band above it with its cap (RSX_FX_SCALE_MAX:
+ * rsx_scale_band_wanted, rsx_scale_cap_wanted), unless the scale is 100% before
+ * and after, which they do not touch. */
+static void ui_display_dims(u32* w, u32* h);   /* (rsxc_ui.inc) */
 static void rsx_scale_apply(void)
 {
-    const u32 want = rsx_scale_wanted();
-    if (want == rsx_scale_pct()) return;
+    const u32 want = rsx_scale_wanted(), want_min = rsx_scale_min_wanted();
+    const u32 want_band = rsx_scale_band_wanted(), want_cap = rsx_scale_cap_wanted();
+    const int min_moved = want_min != rsx_scale_min() || want_band != s_scale_band || want_cap != s_scale_cap;
+    const int moved = min_moved && (want != 100 || rsx_scale_pct() != 100);
+    if (want == rsx_scale_pct() && !moved) {
+        s_scale_min = (int)want_min; s_scale_band = want_band; s_scale_cap = want_cap;
+        return;
+    }
     wb_store_all();   /* the GPU idle and every write-back stored before the targets go */
     s_scale_pct = want;
-    printf("[D3D12] RSX_SCALE: render targets at %u%%%c", want, 10);
+    s_scale_min = (int)want_min; s_scale_band = want_band; s_scale_cap = want_cap;
+    if (moved && want_band && want > 100)
+        printf("[D3D12] RSX_SCALE: render targets at %u%%, the ones of %u px or less at their guest size, "
+               "those of %u px or less at most %u%%%c", want, want_min, want_band, want_cap, 10);
+    else if (moved)
+        printf("[D3D12] RSX_SCALE: render targets at %u%%, the ones of %u px or less at their guest size%c",
+               want, want_band && want < 100 ? want_band : want_min, 10);   /* the band keeps its size below 100% */
+    else
+        printf("[D3D12] RSX_SCALE: render targets at %u%%%c", want, 10);
     for (int i = 0; i < MAX_OFF_RTS; i++) {
         OffRT* r = &s_d3d.off_rt[i];
         off_rt_drop_target(r);   /* the target and its staging (step C5a) */
@@ -560,8 +579,7 @@ static void rsx_scale_apply(void)
     gpu_buffer_destroy(s_rc_dev, s_rc_readback_buf, 0); s_rc_readback_buf.id = 0;   /* step C2 (GPU idle) */
     for (u32 i = 0; i < FRAME_COUNT; i++) rc_grave_tex(&s_rc_rt_tex[i]);   /* with their views (step C5a) */
     rc_grave_tex(&s_rc_depth_tex);
-    s_d3d.host_w = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.width);
-    s_d3d.host_h = rt_host_dim(s_d3d.width, s_d3d.height, s_d3d.height);
+    ui_display_dims(&s_d3d.host_w, &s_d3d.host_h);   /* the render scale's, or RSX_UI_RES's (rsxc_ui.inc) */
     /* (The shared depth buffer starts again at the display buffers' size: the
      * offscreen targets come back at the next pre-pass, which fits it to
      * them, depth_buffer_fit.) */

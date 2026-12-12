@@ -2,7 +2,7 @@
  * ps3recomp - cellPad HLE
  *
  * Gamepad input: initialization, reading button/analog state.
- * Backend: XInput on Windows, SDL2 GameController elsewhere.
+ * Backend: SDL3's gamepads (XInput on a Windows build without PS3RECOMP_PAD_SDL3).
  */
 
 #ifndef PS3RECOMP_CELL_PAD_H
@@ -248,14 +248,35 @@ int cellPad_host_controllers(char* out, int n);
  * Both are always terminated. 0 when there is no i-th. */
 int cellPad_host_controller(int i, char* id, int idn, char* name, int namen);
 
+/* One of the user's pads as cellPad_host_pads reads it. */
+typedef struct {
+    char id[16];         /* its PAD_CONTROLLER name: "controller1", "playstation2", ... */
+    u16  buttons;        /* CELL_PAD_CTRL_* */
+    u8   lx, ly, rx, ry; /* 0-255, centre 128, up = 0, through the deadzones the game's pad uses */
+    u8   l2, r2;         /* the triggers, 0-255 */
+    u8   extra;          /* the buttons beyond the PS3's (pad_map.h's PAD_EXTRA_*) */
+} CellPadHostPad;
+
+/* Every pad of the user's, read here and now, whatever reads them in this build (XInput, SDL, the Sony HID reader),
+ * up to max into out. Returns how many. For a title's own menus: it works before the title has called cellPadInit
+ * and under the host hold, and gives each pad the name PAD_CONTROLLER and cellPad_host_controller use. It doesn't
+ * look at PAD_FOCUS_ONLY or PS3_NO_USER_INPUT (cellPad_host_pads_on). */
+int cellPad_host_pads(CellPadHostPad* out, int max);
+
+/* What reads the pads in this build, for a title's settings: 1 SDL (SDL3: on Windows by default, always elsewhere), 0
+ * XInput (Windows with PS3RECOMP_PAD_SDL3=OFF). Sony's pads on Windows are read over HID either way. */
+int cellPad_host_reader_sdl(void);
+
 /* One stick (0 left, 1 right) of the pad on port 0, as the pad reports it: x and y -1 to 1 with down positive, before
  * any deadzone. Reads the devices when called, so it works before the title polls and under the host hold; for a
  * settings screen, once a frame at most. Returns which deadzone the pad goes through (for cellPad_host_stick_stage):
  * 1 XInput's or SDL's, 2 the HID reader's for a Sony pad, 0 no pad (x and y 0). */
 int cellPad_host_stick_raw(int stick, float* x, float* y);
 
-/* What the title would read for that stick position: x and y through the deadzones in force on that path, to the
- * pad's 0-255 bytes. stick -1 gives the default deadzone whatever PAD_DEADZONE_LEFT and _RIGHT say. */
+/* What the title would read for that stick position: x and y through the deadzones in force on that path (the axial
+ * one too, PAD_AXIAL_LEFT and _RIGHT), to the pad's 0-255 bytes. Not PAD_SMOOTH_LEFT and _RIGHT's smoothing, which
+ * depends on how the stick moves over time. stick -1 gives the default deadzone whatever PAD_DEADZONE_LEFT and _RIGHT
+ * and the axial ones say. */
 void cellPad_host_stick_stage(int path, int stick, float x, float y, unsigned char* out_x, unsigned char* out_y);
 
 /* The device whose button icons the title shows: the last one used on port 0, by pad_glyph.h's rules. 0 before
@@ -273,6 +294,15 @@ void cellPad_host_set_menu(int open);
  * title code that turns host input into stick moves, such as a stick flick
  * from the mouse. Dropped while the host hold is set. */
 void cellPad_host_stick(int stick, unsigned char x, unsigned char y, unsigned reads);
+
+/* A host port's pad as the last poll read it, before PAD_MAP and without the keyboard: bit i (0-15) the PS3 button
+ * i in CELL_PAD_CTRL_* order, and from bit 16 the buttons some pads have beyond those (pad_map.h: paddle1 to
+ * paddle4, misc, touchpad). 0 for an empty port. Port 0 is the one PAD_CONTROLLER chose. For a title's own reads of
+ * a button PAD_MAP gives a game button too, such as a button the player gave a move of the port's own. Any thread. */
+unsigned cellPad_host_pad_raw(int port);
+
+/* The bit of PAD_MAP's host button `name` ("r1", "paddle1") in that word; 0 for a name that isn't one. */
+unsigned cellPad_host_button_bit(const char* name);
 
 #ifdef __cplusplus
 }

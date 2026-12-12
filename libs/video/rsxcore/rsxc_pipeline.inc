@@ -109,7 +109,7 @@ static void vp_fp_desc(gpu_pipeline_desc* pd, gpu_shader vs, int fetch, gpu_shad
  * (until the list changes, or a new library removes the file: pso_lib_open).
  *
  * A row, tab-separated, in hex:
- *   vp vstart vfetch fp exp32 cube d2c clamp blend nrt rtfmt cmask cull depth [hdrv]
+ *   vp vstart vfetch fp exp32 cube d2c clamp blend nrt rtfmt cmask cull depth [hdrv [fxv]]
  * vp: FNV-1a 64 of the vertex program's words up to its END instruction, as
  *   the transform program store holds them (little-endian); vstart: the
  *   transform program start it was decompiled at; vfetch: 1 for the fetch
@@ -120,7 +120,10 @@ static void vp_fp_desc(gpu_pipeline_desc* pd, gpu_shader vs, int fetch, gpu_shad
  * The rest are vp_get_fp_pso's arguments. hdrv, only in a row with HDR on
  * (RSX_HDR), when it is not 0: the program's HDR variant (dr_hdrv), a read
  * clamp's mask cut to the units the program samples. A row without it builds
- * the plain text, as every row did before the field.
+ * the plain text, as every row did before the field. fxv, only in a row with
+ * RSX_FX on, when it is not 0: the program's effects-quality variant
+ * (dr_fxv, rsxc_shader_fx), after hdrv (written as 0 if the row has no HDR
+ * variant).
  * A program whose constants are in its text (rsxc_fp_baked) is not recorded.
  * PS3_PSO_INDEX=0 turns recording and building off. */
 static int pso_index_on(void)
@@ -190,7 +193,7 @@ static void pxr_load(void)
 }
 
 static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u32 cube, u32 d2c, int clamp,
-                           u32 blend, int nrt, gpu_format rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv)
+                           u32 blend, int nrt, gpu_format rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv, u32 fxv)
 {
     if (!pso_index_on() || !vs->code64 || rsxc_fp_baked() || !shader_cache_dir()[0]) return;
     const u32 used = rsx_fp_texture_units(fp_ucode, RSX_FP_MAX_BYTES);
@@ -203,7 +206,8 @@ static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u
                      (unsigned long long)rsx_fp_code_hash64(fp_ucode, RSX_FP_MAX_BYTES),
                      exp32 ? 1 : 0, cube, d2c, clamp ? 1 : 0, blend, nrt, (u32)rtfmt, cmask & 0xFu,
                      cull, depth);
-    if (n > 0 && n < (int)sizeof row && hdrv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
+    if (n > 0 && n < (int)sizeof row && (hdrv || fxv)) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
+    if (n > 0 && n < (int)sizeof row && fxv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", fxv);
     if (n <= 0 || n >= (int)sizeof row) return;
     AcquireSRWLockExclusive(&s_pxr_lock);
     if (!s_pxr_loaded) pxr_load();
@@ -410,7 +414,7 @@ static DWORD WINAPI pxi_build_thread(LPVOID gs_id)
         printf("[D3D12] pipeline index: %ld built, %ld there already, %ld not built, of %u, in %.0f ms\n",
                s_pxb_built, s_pxb_had, s_pxb_failed, s_pxb_n, 1000.0 * (perf_now() - s_pxb_t0));
         pxi_why_print(s_pxb_why, "pipeline index", s_pxb_failed);
-        if (done == s_pxb_n && s_pxb_hash) {
+        if (done == s_pxb_n && s_pxb_hash && !(s_rc_dev->caps.bits & GPU_CAP_PIPELINES_KEPT)) {
             char path[MAX_PATH + 32], txt[24];
             pso_lib_path(path, sizeof path, "index.built");   /* (the GPU layer's library's own) */
             pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx\n",
@@ -511,7 +515,8 @@ static void pso_builds_finish(void)
     if (!s_pso_lib_on || !GPU_VALID(s_d3d.vp_layout)) return;
     for (;;) {
         pso_builds_step();
-        if (!s_pso_pre_live && s_gmb_started && !s_gmb_live && (!s_pxb_ready || (s_pxb_started && !s_pxb_live)))
+        if (!s_pso_pre_live && s_gmb_started && !s_gmb_live && (!s_pxb_ready || (s_pxb_started && !s_pxb_live)) &&
+            !s_pso_warm_live)
             break;
         Sleep(1);
     }
@@ -521,12 +526,13 @@ static void pso_builds_finish(void)
 static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                 gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
                                 u32 depth, u32 cube_mask, u32 d2c_mask, u32 uvclamp,
-                                u32 hdrv)
+                                u32 hdrv, u32 fxv, u32 mv)
 {
     s_psj_last = -1;
     s_fp_vs4 = 0;
     vp_pso_knobs_check();
     if (nrt < 0) nrt = 0; if (nrt > 4) nrt = 4;
+    if (uvclamp || nrt != 1) mv = 0;   /* RSX_MV twins: one colour target, no clamp form */
     if (rtfmt == 0) rtfmt = GPU_FORMAT_R8G8B8A8_UNORM;
     extern uint8_t* vm_base;
     extern u32 cellGcmResolveOffset(u32);
@@ -572,14 +578,24 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.gen = s_d3d.vp_gen; key.blend = blend; key.nrt = nrt;
     key.rtfmt = (u32)rtfmt; key.exp32 = exp32; key.ucode_hash = uhash;
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
-    key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv;
+    key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv; key.fxv = fxv;
+    key.mv = mv != 0;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
+      /* RSX_SHADOW_SOFT: a soft-edge variant still building in the background
+       * (2), or one that failed, draws with the original program. Its fxv is
+       * 0: dr_fxv gives a shadow-sampling program the variant alone. */
+      if (hit && (key.fxv & FXV_PCF) && !hit->pso.v && hit->pending != 1)
+          return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                               d2c_mask, uvclamp, hdrv, 0u, mv);
       if (hit) {
-          if (hit->pending) s_psj_last = (int)(hit - s_d3d.vp_fp);
+          if (hit->pending == 1) s_psj_last = (int)(hit - s_d3d.vp_fp);   /* (2: a twin built in the background, mvb_add) */
           s_fp_vs4 = (int)hit->vs4;
           return hit->pso;
       } }
+    /* RSX_MV_BG: a twin whose vertex program's motion-vector form the builder
+     * is compiling keeps its plain pipeline, and asks again at its next draw */
+    if (key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].vsm_bg) return k_rc_no_pipe;
     s_perf_pso_miss++;      /* falls through to a full decompile + D3DCompile */
     /* PSOMISSDBG=1: on a miss, name the key field that differs from an existing
      * entry for the same program. "the cache misses" is not actionable; "it
@@ -817,6 +833,70 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                         sat ? (k == 1 ? "sample clamped" : "samples clamped")
                                             : (k == 1 ? "clamp raised" : "clamps raised"));
     }
+    if (fxv) {   /* RSX_FX: the post chain's taps made for the scale (rsxc_shader_fx) */
+        const int k = rc_shader_fx(hlsl, sizeof hlsl, fxv);
+        static int said;
+        if (said < 16 && ++said) printf("[D3D12] FX: fp 0x%X's variant, %d %s\n", fp_addr, k,
+                                        k == 1 ? "sample changed" : "samples changed");
+    }
+    /* RSX_MV_BG: a twin whose vertex program has no motion-vector form yet
+     * takes that form's text to the builder (vtext, below); mv_vs makes it
+     * here outside the pre-pass or with the builder off. */
+    char* vtext = NULL;
+    if (key.mv) {   /* RSX_MV: the motion-vector twin (rsxc_mv.inc); none if either half fails */
+        if (mvb_can()) vtext = mv_vs_text(vs_idx);
+        const gpu_shader vm = vtext ? (gpu_shader){0} : mv_vs(vs_idx);
+        if ((!vtext && !GPU_VALID(vm)) || !rsxc_fp_inject_mv(hlsl, sizeof hlsl, (blend & 1) != 0)) {
+            static int said;
+            if (said < 4 && ++said)
+                printf("[D3D12] RSX_MV: fp 0x%X has no motion-vector form (%s)%c", fp_addr,
+                       (vtext || GPU_VALID(vm)) ? "its text" : "the vertex program's", 10);
+            free(vtext);
+            return vp_fp_insert(&key);
+        }
+        vsb = vm;
+    }
+    /* RSX_SHADOW_SOFT's variants and RSX_MV's twins are compiled and built in
+     * the background (mvb_add; the description now, the shaders the
+     * builder's). Meanwhile a variant's draw takes the original program, a
+     * twin's its plain pipeline. Outside the pre-pass, or with no room, they
+     * are made here as before. */
+    if ((key.fxv & FXV_PCF) || key.mv) {
+        const gpu_shader none = {0};
+        gpu_pipeline_desc qd;
+        vp_fp_desc(&qd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
+                   none, gsb, blend, nrt, rtfmt, cmask, cull, depth);
+        if (key.mv) { qd.rt_format[qd.nrt] = GPU_FORMAT_R16G16_FLOAT; qd.nrt++; }
+        gm_rec qr;
+        memset(&qr, 0, sizeof qr);
+        if (s_gm_on && !key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+            const VPVSEntry* const ve = &s_d3d.vp_vs[vs_idx];
+            qr.vs_key = key.vs4 ? ve->vs4_key : ve->vs_key;
+            qr.ps_key = rsxc_shader_key(1, hlsl);
+            qr.fetch = (key.vs4 || ve->fetch) ? 1u : 0u;
+            qr.clamp = key.vs4 ? 2u : GPU_VALID(gsb) ? 1u : 0u;
+            qr.blend = blend; qr.nrt = (u32)nrt; qr.rtfmt = (u32)rtfmt; qr.cmask = cmask & 0xFu;
+            qr.cull = cull; qr.depth = depth;
+            if (qr.vs_key && qr.ps_key) { qr.magic = GM_REC_MAGIC; qr.size = sizeof qr; }
+        }
+        if (mvb_add(&qd, none, &qr, &key, hlsl, vs_idx, vtext)) {
+            if (vtext) s_d3d.vp_vs[vs_idx].vsm_bg = 1;   /* (the job has the text) */
+            if (!(key.fxv & FXV_PCF)) return k_rc_no_pipe;
+            return vp_get_fp_pso(vs_idx, fp_addr, blend, nrt, rtfmt, exp32, cmask, cull, depth, cube_mask,
+                                 d2c_mask, uvclamp, hdrv, 0u, mv);
+        }
+        if (vtext) {   /* (not queued: the vertex program's form made here, as before) */
+            free(vtext);
+            vtext = NULL;
+            vsb = mv_vs(vs_idx);
+            if (!GPU_VALID(vsb)) {
+                static int said;
+                if (said < 4 && ++said)
+                    printf("[D3D12] RSX_MV: fp 0x%X has no motion-vector form (the vertex program's)%c", fp_addr, 10);
+                return vp_fp_insert(&key);
+            }
+        }
+    }
     gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
     if (!GPU_VALID(pb)) {
         static int _e2=0; if (_e2 < 16 && ++_e2)
@@ -827,16 +907,21 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     gpu_pipeline_desc pd;
     vp_fp_desc(&pd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
                pb, gsb, blend, nrt, rtfmt, cmask, cull, depth);
-    if (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
+    if (key.mv) {   /* RSX_MV: the velocity target after the colour one (blend off, mask with RG) */
+        pd.rt_format[pd.nrt] = GPU_FORMAT_R16G16_FLOAT;
+        pd.nrt++;
+    }
+    /* (Not the twins: the index and the manifest name today's pipelines.) */
+    if (!key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask,
-                       GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv);
+                       GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv, fxv);
     s_fp_vs4 = (int)key.vs4;
     /* Step P3S: its record in the neutral manifest: the two texts' keys and
      * vp_fp_desc's state (a draw on vp_vs_shader, which no key names, has
      * none). */
     gm_rec rec;
     memset(&rec, 0, sizeof rec);
-    if (s_gm_on && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+    if (s_gm_on && !key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
         const VPVSEntry* const ve = &s_d3d.vp_vs[vs_idx];
         rec.vs_key = key.vs4 ? ve->vs4_key : ve->vs_key;
         rec.ps_key = rsxc_shader_key(1, hlsl);
@@ -849,6 +934,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
 
     /* In the draw pre-pass: built with the frame's other missing pipelines
      * (psj_finish), which has pb from here. */
+    if (key.mv && mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) return k_rc_no_pipe;
     if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);

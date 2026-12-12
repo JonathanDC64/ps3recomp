@@ -325,7 +325,14 @@ enum {
     GPU_CAP_PIPELINE_CACHE      = 1u << 20,   /* gpu_pipeline_cache_load / _save keep pipelines */
     GPU_CAP_DEVICE_FAULT        = 1u << 21,   /* gpu_fault_report says where a lost device was */
     GPU_CAP_BREADCRUMBS         = 1u << 22,   /* gpu_cmd_marker's text survives a lost device */
-    GPU_CAP_UNUSED_ATTACHMENTS  = 1u << 23    /* a pipeline's targets may differ from the bound ones */
+    GPU_CAP_UNUSED_ATTACHMENTS  = 1u << 23,   /* a pipeline's targets may differ from the bound ones */
+    GPU_CAP_QUEUE2              = 1u << 25,   /* a second queue (gpu_submit_desc.queue, GPU_PRESENT_QUEUE2): work
+                                               * and presents that do not wait behind the first queue's */
+    GPU_CAP_LOW_LATENCY         = 1u << 26,   /* gpu_swap_latency: NVIDIA Reflex on Vulkan (VK_NV_low_latency2) */
+    GPU_CAP_PIPELINES_KEPT      = 1u << 24    /* GPU_PIPELINE_STORE_ONLY's pipelines are kept for the draw that
+                                               * asks for the same one: the cache keeps no compiled code from
+                                               * run to run (a Mac's portability drivers), so the start's
+                                               * builds help only when kept */
 };
 
 typedef struct gpu_caps {
@@ -353,6 +360,7 @@ enum {
     GPU_USE_SAMPLED   = 1u << 8,    /* textures */
     GPU_USE_RT        = 1u << 9,    /* a colour target */
     GPU_USE_DS        = 1u << 10,   /* a depth-stencil target */
+    GPU_USE_STORAGE   = 1u << 11,   /* written by a compute shader or an outside library (D3D12's UAV, Vulkan's storage image) */
     GPU_USE_COPY_SRC  = 1u << 16,   /* both */
     GPU_USE_COPY_DST  = 1u << 17
 };
@@ -464,7 +472,7 @@ typedef struct gpu_sampler_desc {
  * ---- step VM ---- A table slot may start at any register (Vulkan too): its
  * entry 0 is that register (the menu's t0 and t1 are two slots). */
 enum { GPU_TABLE_TEX = 0, GPU_TABLE_SAMPLER = 1 };
-#define GPU_MAX_TABLE_REGIONS 4
+#define GPU_MAX_TABLE_REGIONS 5
 typedef struct gpu_table_region { uint32_t first, tables, size; } gpu_table_region;
 typedef struct gpu_table_pool_desc {
     uint32_t         kind;       /* GPU_TABLE_* */
@@ -632,11 +640,41 @@ enum {
 typedef struct gpu_submit_desc {
     gpu_swapchain swapchain;   /* for the two swap chain options */
     uint32_t      flags;       /* GPU_SUBMIT_* */
+    uint32_t      queue;       /* 1: the second queue (GPU_CAP_QUEUE2; else the first); its fences carry
+                                * GPU_FENCE_QUEUE2 and only fence_wait takes them */
+    gpu_fence     wait;        /* not 0: the GPU waits for this fence (either queue's) before the work */
 } gpu_submit_desc;
+#define GPU_FENCE_QUEUE2 (1ull << 62)
 
 /* A swap chain. The window is an HWND on Windows and an SDL_Window* elsewhere. */
 enum { GPU_SWAP_TEARING = 1u << 0 };      /* allow presenting with tearing (GPU_CAP_TEARING) */
 enum { GPU_PRESENT_TEARING = 0x200u };    /* DXGI_PRESENT_ALLOW_TEARING: with interval 0 */
+enum { GPU_PRESENT_QUEUE2 = 0x10000u };
+
+/* gpu_swap_latency's ops (GPU_CAP_LOW_LATENCY: NVIDIA Reflex on Vulkan). */
+enum {
+    GPU_LATENCY_MODE = 0,       /* a: 0 off, 1 on, 2 on with boost; b: the shortest time between frames in us (0: none) */
+    GPU_LATENCY_SLEEP = 1,      /* the driver's sleep asked for; GPU_LATENCY_WAIT waits for its end */
+    GPU_LATENCY_WAIT = 2,       /* up to a us for the sleep's end: 0 ended (or none asked), 1 not yet */
+    GPU_LATENCY_MARKER = 3,     /* a: GPU_LATENCY_SIM_START...; b: the frame's present id */
+    GPU_LATENCY_NEXT_ID = 4,    /* *out: the present id the swap chain's next present gets */
+    GPU_LATENCY_SUBMIT_ID = 5,  /* a: the present id the submits from now on work for (0: none) */
+    GPU_LATENCY_TIMES = 6,      /* out[0], out[1]: the latest frame's latency (its start to the GPU's end) and GPU time,
+                                 * in us; 1 when no frame has them yet */
+    GPU_LATENCY_PRESENT_ID = 7, /* a: the id the next present gets, when above the one before's (ids may skip): a frame's
+                                 * id kept for it while fewer presents than counted on came first; that present only */
+    GPU_LATENCY_OUT_OF_BAND = 8 /* the second queue's work and presents are none of the frames Reflex paces (frame
+                                 * generation's own); 1 without a second queue */
+};
+/* GPU_LATENCY_MARKER's markers (VkLatencyMarkerNV's values). */
+enum {
+    GPU_LATENCY_SIM_START = 0,
+    GPU_LATENCY_SIM_END = 1,
+    GPU_LATENCY_RENDER_START = 2,
+    GPU_LATENCY_RENDER_END = 3,
+    GPU_LATENCY_PRESENT_START = 4,
+    GPU_LATENCY_PRESENT_END = 5
+};   /* present on the second queue (GPU_CAP_QUEUE2 only), after work submitted there */
 typedef struct gpu_swapchain_desc {
     void*      window;
     uint32_t   width, height;
@@ -681,12 +719,19 @@ enum {
     GPU_NATIVE_QUEUE = 1,     /* ID3D12CommandQueue* / VkQueue */
     GPU_NATIVE_ADAPTER = 2,   /* IDXGIAdapter1* / VkPhysicalDevice */
     GPU_NATIVE_INSTANCE = 3,  /* IDXGIFactory* / VkInstance */
-    GPU_NATIVE_CMD = 4,       /* handle (uintptr_t)gpu_cmd*: ID3D12GraphicsCommandList* / VkCommandBuffer */
+    GPU_NATIVE_CMD = 4,       /* handle (uintptr_t)gpu_cmd*: ID3D12GraphicsCommandList* / VkCommandBuffer (Vulkan:
+                               * the pass is ended and held barriers sent, so ask right before recording into it) */
     GPU_NATIVE_BUFFER = 5,    /* handle gpu_buffer.id: ID3D12Resource* / VkBuffer */
     GPU_NATIVE_TEXTURE = 6,   /* handle gpu_texture.id: ID3D12Resource* / VkImage */
     GPU_NATIVE_LAYOUT = 7,    /* handle gpu_layout.id: ID3D12RootSignature* / VkPipelineLayout */
     GPU_NATIVE_SWAPCHAIN = 8, /* handle gpu_swapchain.id: IDXGISwapChain3* / VkSwapchainKHR */
-    GPU_NATIVE_PIPELINE = 9   /* handle gpu_pipeline.v: ID3D12PipelineState* / VkPipeline */
+    GPU_NATIVE_PIPELINE = 9,  /* handle gpu_pipeline.v: ID3D12PipelineState* / VkPipeline */
+    GPU_NATIVE_PROC = 10,     /* NULL / PFN_vkGetDeviceProcAddr (for a library that takes the device's calls) */
+    GPU_NATIVE_VIEW = 11,     /* handle gpu_texture.id: NULL / the texture's plain VkImageView (its own format, the
+                               * first mip and layer, no swizzle; made the first time, kept with the texture) */
+    GPU_NATIVE_FORMAT = 12,   /* handle gpu_texture.id: NULL / its VkFormat, as a number */
+    GPU_NATIVE_EXTENSION = 13 /* handle (uintptr_t)const char* name: NULL / non-NULL when the device was made with that
+                               * device extension */
 };
 
 /* Creating a device. Each backend has its own create function (below). */
@@ -697,7 +742,13 @@ enum {
     /* The software adapter, for tests and CI: WARP on D3D12
      * (IDXGIFactory4::EnumWarpAdapter); a CPU device such as lavapipe on
      * Vulkan (VK_PHYSICAL_DEVICE_TYPE_CPU). */
-    GPU_DEVICE_WARP        = 1u << 3
+    GPU_DEVICE_WARP        = 1u << 3,
+    /* Vulkan: the extensions and features NVIDIA's DLSS asks for (rsxc_dlss.inc), on an NVIDIA device that has them
+     * all; D3D12 needs none. */
+    GPU_DEVICE_NGX         = 1u << 4,
+    /* Vulkan: NVIDIA Reflex (VK_NV_low_latency2, GPU_CAP_LOW_LATENCY) on an NVIDIA device that has it; its swap
+     * chains are made for it. Nothing changes until gpu_swap_latency sets a mode. */
+    GPU_DEVICE_LOW_LATENCY = 1u << 5
 };
 typedef struct gpu_device_desc {
     uint32_t flags;       /* GPU_DEVICE_* */
@@ -817,6 +868,11 @@ typedef struct gpu_device_desc {
      * at wait_idle. 0 with the knob off, or on a device without timestamps (the null one). \
      * The render thread's. */ \
     X(gpu_ns,            R, uint64_t,       (gpu_device* d, uint64_t* n), (d, n)) \
+    /* Turns the timestamps (gpu_ns) on or off while the program runs, beside RSX_GPU_TIMES (they \
+     * are on with either). A problem report turns them on for its window. Takes effect at the \
+     * next cmd_begin. The render thread's, between recordings. A no-op on a device without \
+     * timestamps. */ \
+    X(times_on,          V, void,           (gpu_device* d, int on), (d, on)) \
     /* Swap chains. On Vulkan one made on a minimized window has no images until it is shown. */ \
     X(swap_create,       R, gpu_swapchain,  (gpu_device* d, const gpu_swapchain_desc* desc), (d, desc)) \
     X(swap_destroy,      V, void,           (gpu_device* d, gpu_swapchain sc), (d, sc)) \
@@ -854,6 +910,12 @@ typedef struct gpu_device_desc {
     /* 1 if the window takes the colour space now, with the format DXGI pairs it with (scRGB on RGBA16F, \
      * HDR10 on R10G10B10A2); changes nothing. Off Windows, the core's only word on a display's HDR. */ \
     X(swap_hdr_offered,  R, int,            (gpu_device* d, gpu_swapchain sc, uint32_t colour_space), (d, sc, colour_space)) \
+    /* NVIDIA Reflex on Vulkan (GPU_CAP_LOW_LATENCY), op GPU_LATENCY_*: 0 done, nonzero not (no such cap or swap chain, \
+     * or the call failed). out: what the op hands back (may be NULL for the others). The render thread's. */ \
+    X(swap_latency,      R, int,            (gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out), (d, sc, op, a, b, out)) \
+    /* Vulkan: the least count of images the swap chain is made with (as gpu_swapchain_desc.buffers), from the next \
+     * acquire; 0 done, nonzero not (D3D12: its swap chain keeps its count). The render thread's, between frames. */ \
+    X(swap_images,       R, int,            (gpu_device* d, gpu_swapchain sc, uint32_t count), (d, sc, count)) \
     /* On a lost device, prints what the API says of where the GPU was (DRED, device fault). */ \
     X(fault_report,      V, void,           (gpu_device* d, const char* where), (d, where)) \
     /* The API's own object (GPU_NATIVE_*), for the few things that stay per backend. */ \
@@ -895,6 +957,16 @@ typedef struct gpu_cmd_head {
 gpu_device* gpu_d3d12_create(const gpu_device_desc* desc);
 gpu_device* gpu_vk_create(const gpu_device_desc* desc);
 gpu_device* gpu_null_create(const gpu_device_desc* desc);
+
+/* For a crash handler, on the crashing thread; in builds with the D3D12
+ * backend. When that thread was inside the D3D12 pipeline library (loading
+ * or storing a pipeline, reading the file or saving it: D3D12 throws at a
+ * damaged pipeline, and the throw ends the process), it writes a note beside
+ * the library's file, so the next pipeline_cache_load starts a new library
+ * and makes that pipeline without it from then on. 1 then, with a sentence
+ * for the report in line (cap bytes; line may be NULL); 0 with line empty on
+ * any other thread, or a second time. Only OS calls: no lock, no heap. */
+int gpu_d3d12_crash_note(char* line, size_t cap);
 
 #ifdef __cplusplus
 }

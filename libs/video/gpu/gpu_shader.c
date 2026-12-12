@@ -346,9 +346,13 @@ void gpu_sc_spv_set_options(unsigned opts) { s_spv_opts = opts & GPU_SC_SPV_ALL;
 
 unsigned gpu_sc_spv_options(void)
 {
+    /* RSX_SPV_NOCONTRACT: unset, the backend's choice; 0 leaves NoContraction
+     * out; 1 keeps it where the backend leaves it out (MoltenVK, rsxc_vk.c). */
     static int nocontract = -1;
-    PS3_KNOB(nocontract, ps3_env_int("RSX_SPV_NOCONTRACT", 1));
-    return nocontract ? s_spv_opts : (s_spv_opts & ~GPU_SC_SPV_NO_CONTRACT);
+    PS3_KNOB(nocontract, ps3_env_int("RSX_SPV_NOCONTRACT", -1));
+    if (nocontract == 0) return s_spv_opts & ~GPU_SC_SPV_NO_CONTRACT;
+    if (nocontract > 0) return s_spv_opts | GPU_SC_SPV_NO_CONTRACT;
+    return s_spv_opts;
 }
 
 unsigned gpu_spv_edits(void)

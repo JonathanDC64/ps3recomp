@@ -3414,6 +3414,13 @@ static uint64_t nl_gpu_ns(gpu_device* d, uint64_t* n)
     return 0;
 }
 
+/* No GPU, no timestamps (times_on). Not an event: it records nothing. */
+static void nl_times_on(gpu_device* d, int on)
+{
+    (void)d;
+    (void)on;
+}
+
 static uint32_t nl_lost(gpu_device* d)
 {
     return at_load32(&GPU_NULL_DEV(d)->lost);
@@ -3682,6 +3689,18 @@ static uint32_t nl_format_support(gpu_device* d, gpu_format f, uint32_t samples)
     if ((r & (GPU_FMT_RT | GPU_FMT_DS)) && (samples <= 1 || samples == 2 || samples == 4 || samples == 8))
         r |= GPU_FMT_MSAA;
     return r;
+}
+
+static int nl_swap_latency(gpu_device* d, gpu_swapchain sc, uint32_t op, uint64_t a, uint64_t b, uint64_t* out)
+{
+    (void)d; (void)sc; (void)op; (void)a; (void)b; (void)out;
+    return 1;
+}
+
+static int nl_swap_images(gpu_device* d, gpu_swapchain sc, uint32_t count)
+{
+    (void)d; (void)sc; (void)count;
+    return 1;
 }
 
 static void nl_fault_report(gpu_device* d, const char* where)

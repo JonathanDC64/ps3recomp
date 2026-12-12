@@ -17,6 +17,7 @@
  */
 #if defined(PS3RECOMP_RSX_HAL)
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -346,7 +347,11 @@ static u32 fp_units_at(u32 off)
  * shader then keeps each coordinate half a guest pixel inside those bounds,
  * which is where the 1x pixel centre nearest the edge samples. Half a guest
  * pixel in texture units is half the coordinate's change over one guest pixel:
- * fwidth over a host pixel times the scale. A quad split into two triangles
+ * fwidth over a host pixel times the scale. For art drawn larger than 1:1 that
+ * is less than half a texel, so a coordinate the program samples a unit with
+ * keeps at least that unit's rsx_texscale[unit].zw from the edge: half a texel,
+ * plus half an image texel on a port's enlarged image (uvclamp_margin). Art
+ * drawn 1:1 or smaller keeps the half guest pixel. A quad split into two triangles
  * gives both the quad's bounds, so its diagonal is not clamped. Interiors are
  * untouched. RSX_SCALE_UVCLAMP=0 turns it off. Below 100% the draw also
  * reads its mipmapped textures at their 1x level of detail (dr_lod_pct). At
@@ -400,10 +405,32 @@ static const char* uvclamp_gs_src(size_t* len)
     return src;
 }
 
+/* The unit a program samples with input.tc<i> itself as the coordinate (the
+ * decompiler's "rsx_samp[U], ((input.tcI)." or "rsx_sampU, ((input.tcI)."),
+ * or -1. A coordinate first worked on in a temporary, or read with a modifier,
+ * is not followed: its clamp keeps the half guest pixel alone. */
+static int fp_tc_unit(const char* hlsl, int i)
+{
+    char tc[24];
+    const int tl = snprintf(tc, sizeof tc, "((input.tc%d).", i);
+    for (const char* p = strstr(hlsl, "rsx_samp"); p; p = strstr(p + 1, "rsx_samp")) {
+        const char* q = p + 8;
+        if (*q == '[') q++;
+        if (*q < '0' || *q > '9') continue;
+        char* e;
+        const long u = strtol(q, &e, 10);
+        if (*e == ']') e++;
+        if (strncmp(e, ", ", 2) || strncmp(e + 2, tc, (size_t)tl)) continue;
+        if (u >= 0 && u < RSX_FP_UNITS) return (int)u;
+    }
+    return -1;
+}
+
 /* The pixel-shader half of the above, on a translated program's HLSL: the
  * bounds as inputs after TEXCOORD9 (declared here if the program did not read
  * it, so the inputs line up with the geometry shader's outputs), and the clamp
- * at the top of main, half the scale from rsx_alphatest.w. Returns 0, leaving
+ * at the top of main, half the scale from rsx_alphatest.w, and at least the
+ * sampled unit's rsx_texscale[unit].zw (uvclamp_margin). Returns 0, leaving
  * hlsl as it was, if an anchor is missing or the buffer is too small. */
 static int fp_inject_uvclamp(char* hlsl, size_t cap)
 {
@@ -426,13 +453,21 @@ static int fp_inject_uvclamp(char* hlsl, size_t cap)
         "    nointerpolation float4 uvb4:UVBOUND4; nointerpolation float4 uvb5:UVBOUND5;\n"
         "    nointerpolation float4 uvb6:UVBOUND6; nointerpolation float4 uvb7:UVBOUND7;\n",
         has9 ? "" : "    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n");
-    char code[2048];
+    char code[2560];
+    const int has_ts = strstr(hlsl, "float4 rsx_texscale[16];") != NULL;
     int n = snprintf(code, sizeof code, "\n    { const float k = rsx_alphatest.w;   /* half the scale: half a guest pixel, in host pixels */\n");
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 8; i++) {
+        const int u = has_ts ? fp_tc_unit(hlsl, i) : -1;
+        char h[96];
+        if (u >= 0)
+            snprintf(h, sizeof h, "max(k * fwidth(input.tc%d.xy), rsx_texscale[%d].zw)", i, u);
+        else
+            snprintf(h, sizeof h, "k * fwidth(input.tc%d.xy)", i);
         n += snprintf(code + n, sizeof code - (size_t)n,
-            "      { const float2 h = k * fwidth(input.tc%d.xy);"
+            "      { const float2 h = %s;"
             " input.tc%d.xy = clamp(input.tc%d.xy, input.uvb%d.xy + h, input.uvb%d.zw - h); }\n",
-            i, i, i, i, i);
+            h, i, i, i, i);
+    }
     snprintf(code + n, sizeof code - (size_t)n, "    }\n");
     const size_t len = strlen(hlsl), dl = strlen(decl), cl = strlen(code);
     if (len + dl + cl + 1 > cap) return 0;
@@ -547,6 +582,137 @@ static int vs_inject_uvclamp(char* hlsl, size_t cap, int fetch)
     return 1;
 }
 
+/* n bytes of s put in at `at` (in hlsl, cap bytes); NULL when they do not fit. */
+static char* txt_ins(char* hlsl, size_t cap, char* at, const char* s, size_t n)
+{
+    const size_t used = strlen(hlsl);
+    if (used + n + 1 > cap) return NULL;
+    memmove(at + n, at, used - (size_t)(at - hlsl) + 1);
+    memcpy(at, s, n);
+    return at + n;
+}
+
+/* RSX_MV (rsxc_mv.inc): a vertex text (rsxc_vs_text's, either form) that also
+ * gives where its vertex was in the last scene. Its b0 is two banks, bank_f4
+ * float4s apart: the draw's constants, then its match's, which the body runs
+ * on a second time first (the compiler keeps only what that position needs).
+ * The body has no return of its own; with flow control it is one loop.
+ * Out.mv0 and Out.mv1 are the two clip positions, after TEXCOORD9, so a
+ * pixel shader that reads fewer outputs still links. 0 leaves the text as
+ * it was. */
+static int vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4)
+{
+    static const char cbuf[] = "cbuffer VPConst : register(b0) {\n";
+    static const char cb_last[] = "    float4 vp_posoffset;\n";
+    static const char vso[] = "struct VSOutput {\n";
+    static const char vso_last[] = "    float4 t8:TEXCOORD8; float4 t9:TEXCOORD9;\n";
+    static const char entry[] = "VSOutput main(VSInput input) {\n";
+    static const char body0[] = "    float4 r[32]; float4 o[16];\n";
+    static const char body1[] = "    VSOutput Out;\n";
+    static const char ret[] = "    return Out;\n}\n";
+    static const char pre[] = "    float4 _mvp;\n    {\n";
+    static const char post[] = "    _mvp = o[0];\n    }\n";
+    static const char fin[] =
+        "    Out.mv0 = Out.pos;\n"
+        "    Out.mv1 = float4(_mvp.xyz * vp_pposscale.xyz + _mvp.w * vp_pposoffset.xyz, _mvp.w);\n";
+    static const char outs[] = "    float4 mv0:MVCUR; float4 mv1:MVPREV;\n";
+    if (bank_f4 < 514u) return 0;
+    char* c = strstr(hlsl, cbuf);
+    char* ce = c ? strstr(c, cb_last) : NULL;
+    char* v = strstr(hlsl, vso);
+    char* ve = v ? strstr(v, vso_last) : NULL;
+    char* m = strstr(hlsl, entry);
+    if (!ce || !ve || !m || strstr(m + 1, entry) || ce > m || ve > m) return 0;
+    char* b0 = strstr(m, body0);
+    char* b1 = b0 ? strstr(b0, body1) : NULL;
+    char* r = b1 ? strstr(b1, ret) : NULL;
+    if (!r || strstr(r + 1, ret)) return 0;
+    char cb[160];
+    const int cn = snprintf(cb, sizeof cb, "    float4 _mvpad[%u];\n    float4 vp_p[512];\n"
+                            "    float4 vp_pposscale;\n    float4 vp_pposoffset;\n", bank_f4 - 514u);
+    if (cn <= 0 || (size_t)cn >= sizeof cb) return 0;
+    const size_t seg = (size_t)(b1 - b0);
+    const size_t grow = sizeof pre - 1 + seg + sizeof post - 1;
+    if (strlen(hlsl) + grow + (sizeof fin - 1) + (size_t)cn + (sizeof outs - 1) + 1 > cap) return 0;
+    /* From the end back, so the places found stay where they are. */
+    txt_ins(hlsl, cap, r, fin, sizeof fin - 1);
+    memmove(b0 + grow, b0, strlen(b0) + 1);   /* the body once more, in front, on vp_p */
+    memcpy(b0, pre, sizeof pre - 1);
+    char* cp = b0 + sizeof pre - 1;
+    memcpy(cp, b0 + grow, seg);
+    memcpy(cp + seg, post, sizeof post - 1);
+    for (char* p = cp; (p = strstr(p, "vp_c[")) != NULL && p < cp + seg; p += 5) p[3] = 'p';
+    char* first = ce < ve ? ce : ve;
+    char* second = ce < ve ? ve : ce;
+    if (second == ce) txt_ins(hlsl, cap, ce + sizeof cb_last - 1, cb, (size_t)cn);
+    else              txt_ins(hlsl, cap, ve + sizeof vso_last - 1, outs, sizeof outs - 1);
+    if (first == ce)  txt_ins(hlsl, cap, ce + sizeof cb_last - 1, cb, (size_t)cn);
+    else              txt_ins(hlsl, cap, ve + sizeof vso_last - 1, outs, sizeof outs - 1);
+    return 1;
+}
+
+/* RSX_MV: a fragment text's motion-vector form. Its main becomes _mvmain; a
+ * new main writes that colour (target 0's, of a text with several) to target
+ * 0 and the pixel's motion to target 1: where it is now less where it was in
+ * the last scene, as fractions of the target, y down. (Its draw binds one
+ * target: a text's other targets went nowhere.) PSInput takes TEXCOORD8/9
+ * when it lacks them, then the vertex twin's MVCUR and MVPREV, so the two
+ * signatures match. Apply it last. 0 leaves the text as it was.
+ * blended: the draw blends by its own alpha (source alpha, one minus source alpha), and the velocity
+ * target takes the same blend. The velocity's alpha is then 1 where the colour's is half or more and 0
+ * where it is less, so the target keeps what is under it there and takes the velocity whole elsewhere
+ * (a blend of the two would mix a velocity with MV_UNSET, the far fill, into one that is neither). */
+static int fp_inject_mv(char* hlsl, size_t cap, int blended)
+{
+    static const char psi[] = "struct PSInput {\n";
+    static const char tc89[] = "    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n";
+    static const char ins[] = "    float4 mv0:MVCUR; float4 mv1:MVPREV;\n";
+    static const char* const main0[2] = { "float4 main(PSInput input) : SV_TARGET {\n",
+                                          "PSOutput main(PSInput input) {\n" };
+    static const char* const main1[2] = { "float4 _mvmain(PSInput input) {\n",
+                                          "PSOutput _mvmain(PSInput input) {\n" };
+    static const char tail0[] =
+        "struct MVOutput { float4 t0 : SV_TARGET0; float4 mv : SV_TARGET1; };\n"
+        "MVOutput main(PSInput input) {\n"
+        "    MVOutput _r;\n";
+    static const char* const tail1[2] = { "    _r.t0 = _mvmain(input);\n",
+                                          "    _r.t0 = _mvmain(input).t0;\n" };
+    static const char tail2[] =
+        "    const float2 _v = (input.mv0.xy / input.mv0.w - input.mv1.xy / input.mv1.w) * float2(0.5, -0.5);\n"
+        "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
+        "    return _r;\n"
+        "}\n";
+    static const char tail2b[] =
+        "    const float2 _v = (input.mv0.xy / input.mv0.w - input.mv1.xy / input.mv1.w) * float2(0.5, -0.5);\n"
+        "    _r.mv = (input.mv1.w > 1e-5 && all(_v == _v)) ? float4(_v, 0.0, 0.0) : (float4)0;\n"
+        "    _r.mv.w = _r.t0.a >= 0.5 ? 1.0 : 0.0;\n"
+        "    return _r;\n"
+        "}\n";
+    const char* const tail2s = blended ? tail2b : tail2;
+    char* p = strstr(hlsl, psi);
+    char* pe = p ? strstr(p, "};\n") : NULL;
+    if (!pe || strstr(hlsl, "MVCUR")) return 0;
+    int f = 0;
+    char* m = strstr(hlsl, main0[0]);
+    if (!m) { f = 1; m = strstr(hlsl, main0[1]); }
+    const size_t l0 = strlen(main0[f]), l1 = strlen(main1[f]);
+    if (!m || m < pe || strstr(m + 1, main0[f])) return 0;
+    const char* q = strstr(p, "TEXCOORD8");
+    const int has89 = q && q < pe;
+    const size_t grow = (has89 ? 0 : sizeof tc89 - 1) + sizeof ins - 1 + (l1 > l0 ? l1 - l0 : 0) +
+                        sizeof tail0 - 1 + strlen(tail1[f]) + strlen(tail2s);
+    if (strlen(hlsl) + grow + 1 > cap) return 0;
+    /* main first (after PSInput; the new name is no longer), then PSInput's end. */
+    memmove(m + l1, m + l0, strlen(m + l0) + 1);
+    memcpy(m, main1[f], l1);
+    strcat(hlsl, tail0);
+    strcat(hlsl, tail1[f]);
+    strcat(hlsl, tail2s);
+    if (!has89) pe = txt_ins(hlsl, cap, pe, tc89, sizeof tc89 - 1);
+    txt_ins(hlsl, cap, pe, ins, sizeof ins - 1);
+    return 1;
+}
+
 /* The HDR variant of a draw (PSO key): a named scene program drawing into T
  * (its clamp limit's float bits), or a draw into an unpromoted target that
  * samples a promoted one (HDRV_SAT and the units). */
@@ -608,6 +774,326 @@ int rsxc_shader_hdr(char* hlsl, u32 cap, u32 hdrv)
 {
     if (!hlsl || !hdrv) return 0;
     return (hdrv & HDRV_SAT) ? fp_hdr_sat_units(hlsl, cap, hdrv & ~HDRV_SAT) : fp_hdr_unclamp(hlsl, cap, hdrv);
+}
+
+/* The effects-quality variants (RSX_FX; dr_fxv in rsxc_fp.inc). Above 100%
+ * render scale the post chain's taps, made for the guest's pixels, read too
+ * little of the host target: Demon's Souls's one-tap shrink (fp 0xB41801:
+ * 1280x720 into the 640x360 depth-of-field target) hits 2 of every 2s host
+ * texels and shimmers; the depth of field's blur passes (fp 0xB41881,
+ * 0xB41C81) take taps two game texels apart and read every other host texel;
+ * and the camera motion blur's 7 taps (fp 0xB40D01, a step each from the
+ * pixel) fall many pixels apart and show as steps. The variants add samples
+ * and average them; SampleLevel in the helpers, as a render target has no
+ * mips (the same as Sample) and a gradient may not be taken in a loop. */
+typedef struct {
+    size_t at, tex_len;     /* the texture's token, e.g. rsx_tex[0], rsx_tex0 */
+    size_t samp, samp_len;  /* the sampler's, rsx_samp[0] or rsx_samp0 */
+    size_t co, ce;          /* the coordinate expression; ce is the Sample's ")" */
+} FxHit;
+#define FX_HITS 24
+
+/* Unit 0's samples in text order. -1 if there are more than FX_HITS or one
+ * cannot be rewritten (its unit is a depth read or has no 2D colour type). */
+static int fx_find(const char* h, FxHit* out)
+{
+    static const char* const k_pat[3] = {
+        "rsx_tex[0].Sample(rsx_samp[0],", "rsx_tex0.Sample(rsx_samp[0],", "rsx_tex0.Sample(rsx_samp0,"
+    };
+    int n = 0;
+    if (strstr(h, "TextureCube rsx_tex0 ") || strstr(h, "<float> rsx_tex0 ")) return -1;
+    for (int k = 0; k < 3; k++) {
+        for (const char* p = strstr(h, k_pat[k]); p; p = strstr(p + 1, k_pat[k])) {
+            if (n == FX_HITS) return -1;
+            FxHit x;
+            memset(&x, 0, sizeof x);
+            x.at = (size_t)(p - h);
+            if (x.at >= 8 && !memcmp(h + x.at - 8, "rsx_d2c(", 8)) return -1;
+            const char* dot = strchr(p, '.');
+            x.tex_len = (size_t)(dot - p);
+            const char* open = dot + 7;   /* the Sample's "(" */
+            x.samp = (size_t)(open + 1 - h);
+            const char* comma = strchr(open, ',');
+            x.samp_len = (size_t)(comma - (open + 1));
+            const char* c = comma + 1;
+            while (*c == ' ') c++;
+            x.co = (size_t)(c - h);
+            int depth = 1;
+            const char* q = open + 1;
+            for (; *q && depth; q++) depth += (*q == '(') - (*q == ')');
+            if (depth) return -1;
+            x.ce = (size_t)(q - 1 - h);
+            int at = n++;   /* insertion by position */
+            while (at > 0 && out[at - 1].at > x.at) { out[at] = out[at - 1]; at--; }
+            out[at] = x;
+        }
+    }
+    return n;
+}
+
+typedef struct { char* p; size_t n, cap; int bad; } FxOut;
+static void fx_put(FxOut* o, const char* s, size_t n)
+{
+    if (o->bad || o->n >= o->cap || n >= o->cap - o->n) { o->bad = 1; return; }   /* room for n and the 0 */
+    memcpy(o->p + o->n, s, n);
+    o->n += n;
+}
+static void fx_puts(FxOut* o, const char* s) { fx_put(o, s, strlen(s)); }
+
+/* The text rewritten in one pass into a copy, which replaces it only when it
+ * fit in cap: up to main's line, the helpers, main's line to its opening
+ * brace (and the step's declaration after it, if decl), then each hit as the
+ * call the variant names. kind[i]: 0 keep, 1 box, 2 line (the first: it also
+ * writes the step), 3 line. c: the centre's coordinate expression, for 2.
+ * Returns how many it changed, 0 with the text as it was. */
+static int fx_build(char* hlsl, u32 cap, const FxHit* h, int nh, const int* kind, const char* helpers,
+                    const char* c, size_t clen, int decl)
+{
+    const char* m = strstr(hlsl, " main(");
+    if (!m) return 0;
+    const char* brace = strchr(m, '{');
+    if (!brace || (size_t)(brace - hlsl) >= h[0].at) return 0;
+    const char* ls = m;
+    while (ls > hlsl && ls[-1] != '\n') ls--;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return 0;
+    FxOut o = { buf, 0, cap, 0 };
+    fx_put(&o, hlsl, (size_t)(ls - hlsl));
+    fx_puts(&o, helpers);
+    fx_put(&o, ls, (size_t)(brace + 1 - ls));
+    if (decl) fx_puts(&o, "\n    float2 _fx_d = (float2)0;");
+    size_t at = (size_t)(brace + 1 - hlsl);
+    int k = 0;
+    for (int i = 0; i < nh; i++) {
+        if (!kind[i]) continue;
+        if (h[i].at < at) { o.bad = 1; break; }   /* inside the last one's coordinate: leave the text */
+        fx_put(&o, hlsl + at, h[i].at - at);
+        fx_puts(&o, kind[i] == 1 ? "rsx_fx_box(" : kind[i] == 2 ? "rsx_fx_line1(" : "rsx_fx_line(");
+        fx_put(&o, hlsl + h[i].at, h[i].tex_len);
+        fx_puts(&o, ", ");
+        fx_put(&o, hlsl + h[i].samp, h[i].samp_len);
+        fx_puts(&o, ", ");
+        fx_put(&o, hlsl + h[i].co, h[i].ce - h[i].co);
+        if (kind[i] == 2) { fx_puts(&o, ", "); fx_put(&o, c, clen); }
+        fx_puts(&o, kind[i] == 1 ? ")" : ", _fx_d)");
+        at = h[i].ce + 1;
+        k++;
+    }
+    fx_put(&o, hlsl + at, strlen(hlsl + at));
+    if (!o.bad) {
+        memcpy(hlsl, buf, o.n);
+        hlsl[o.n] = 0;
+    }
+    free(buf);
+    return o.bad ? 0 : k;
+}
+
+static const char k_fx_line[] =
+    "float4 rsx_fx_line(Texture2D t, SamplerState s, float2 uv, float2 d)\n"
+    "{\n"
+    "    float w, h;\n"
+    "    t.GetDimensions(w, h);\n"
+    "    const int m = (int)clamp(ceil(length(d * float2(w, h))), 1.0, 8.0);\n"
+    "    float4 a = (float4)0;\n"
+    "    [loop] for (int j = 0; j < m; j++) a += t.SampleLevel(s, uv + d * ((j + 0.5) / m - 0.5), 0);\n"
+    "    return a / m;\n"
+    "}\n"
+    "float4 rsx_fx_line1(Texture2D t, SamplerState s, float2 uv, float2 c, out float2 d)\n"
+    "{\n"
+    "    d = uv - c;\n"
+    "    return rsx_fx_line(t, s, uv, d);\n"
+    "}\n";
+
+/* The soft shadow edge variant (FXV_PCF; RSX_SHADOW_SOFT, dr_pcfv in
+ * rsxc_fp.inc): every depth-compare tap the decompiler wrote,
+ * "rsx_texN.SampleCmpLevelZero(rsx_sampN, ", becomes "rsx_pcf(rsx_texN,
+ * rsx_sampN, " (a shadow unit's sampler is declared on its own): nine
+ * compare taps on a 3x3 grid turned by atan(1/2), so the steps of an edge
+ * don't line up with the texel rows, weighted 1-2-1 a side.
+ * The grid's step is FXV_PCF_RADIUS tenths of a game texel, so the kernel
+ * covers the same piece of the world at every atlas size; at the game's size
+ * it is that many texels. Each of the nine reads its step as a box of compare
+ * taps (m a side, m the step in host texels rounded up, at most 4), so the
+ * taps meet at every atlas size. Each tap is clamped inside the atlas cell (of
+ * FXV_PCF_CELLS a side) the centre falls in, half a texel from its edge, so a
+ * cascade never reads its neighbour. A coordinate outside the texture keeps
+ * the one tap, so the sampler's own address mode answers as before. Text
+ * without such a tap is left as it was; so is text that would not fit. */
+static int fx_pcf(char* hlsl, u32 cap, u32 fxv)
+{
+    static const char k_tap[] = ".SampleCmpLevelZero(rsx_samp";   /* rsx_sampN for a shadow unit */
+    if (!strstr(hlsl, k_tap)) return 0;
+    const u32 pct = FXV_PCF_PCT(fxv), cells = FXV_PCF_CELLS(fxv), rad = FXV_PCF_RADIUS(fxv);
+    if (pct < 25 || pct > 800 || cells < 1 || rad < 1) return 0;
+    /* the 3x3 grid turned by atan(1/2): (x, y) -> (x c - y s, x s + y c), weights 1-2-1 a side */
+    const double c = 0.894427191, sn = 0.447213595;
+    char taps[640];
+    int tn = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            const int wt = (2 - (x < 0 ? -x : x)) * (2 - (y < 0 ? -y : y));
+            tn += snprintf(taps + tn, sizeof taps - (size_t)tn, "%s float3(%.6f, %.6f, %.4f)",
+                           tn ? "," : "", x * c - y * sn, x * sn + y * c, wt / 16.0);
+        }
+    /* Each of the nine reads its whole step: an m x m box of compare taps at most one host texel apart, so the
+     * bilinear compares meet and the edge is one ramp, not nine copies of it with flat bands between (a step
+     * above a texel left gaps: measured, the edge's luma gradient rose instead of falling). m stops at 4 (144
+     * taps at a 4x atlas with the default step); integrated GPUs keep their atlas at 2x, so m <= 2 there. */
+    const double step = rad / 10.0 * pct / 100.0;   /* host texels */
+    u32 mb = (u32)(step + 0.999);
+    if (mb < 1) mb = 1;
+    if (mb > 4) mb = 4;
+    /* A tap away from the centre compares the receiver's own depth at that spot, not the centre's: the depth's
+     * slope across the shadow map, from the screen derivatives (the receiver plane), clamped so a silhouette
+     * can't throw it far. Without it a sloped surface shaded itself under the wider kernel (measured: the
+     * gradient in lit areas rose with the radius, the look of acne). */
+    char helper[2400];
+    const int hn = snprintf(helper, sizeof helper,
+        "float rsx_pcf(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z)\n"
+        "{\n"
+        "    const float3 rdx = ddx(float3(uv, z)), rdy = ddy(float3(uv, z));\n"
+        "    const float rdet = rdx.x * rdy.y - rdx.y * rdy.x;\n"
+        "    const float2 zb = abs(rdet) > 1e-20 ?\n"
+        "        float2(rdy.y * rdx.z - rdx.y * rdy.z, rdx.x * rdy.z - rdy.x * rdx.z) / rdet : (float2)0;\n"
+        "    if (any(uv != saturate(uv))) return t.SampleCmpLevelZero(s, uv, z);\n"
+        "    float w, h;\n"
+        "    t.GetDimensions(w, h);\n"
+        "    const float2 ts = 1.0 / float2(w, h);\n"
+        "    const float2 c0 = min(floor(uv * %u.0), %u.0) / %u.0;\n"
+        "    const float2 lo = c0 + ts * 0.5, hi = c0 + 1.0 / %u.0 - ts * 0.5;\n"
+        "    const float2 d = ts * %.6f;\n"
+        "    static const float3 k[9] = {%s };\n"
+        "    float sum = 0.0;\n"
+        "    [unroll] for (int i = 0; i < 9; i++)\n"
+        "        [unroll] for (int j = 0; j < %u; j++) {\n"
+        "            const float2 q = uv + k[i].xy * d + (float2(j %% %u, j / %u) + 0.5 - 0.5 * %u.0) * (d / %u.0);\n"
+        "            const float2 qc = clamp(q, lo, hi);\n"
+        "            sum += k[i].z * t.SampleCmpLevelZero(s, qc, z + clamp(dot(qc - uv, zb), -0.01, 0.01));\n"
+        "        }\n"
+        "    return sum / %u.0;\n"
+        "}\n", cells, cells - 1, cells, cells, step, taps, mb * mb, mb, mb, mb, mb, mb * mb);
+    if (hn <= 0 || hn >= (int)sizeof helper) return 0;
+    const char* m = strstr(hlsl, " main(");
+    if (!m) return 0;
+    const char* ls = m;
+    while (ls > hlsl && ls[-1] != '\n') ls--;
+    if (strstr(hlsl, k_tap) < m) return 0;   /* a tap before main: not the decompiler's shape */
+    char* buf = (char*)malloc(cap);
+    if (!buf) return 0;
+    FxOut o = { buf, 0, cap, 0 };
+    fx_put(&o, hlsl, (size_t)(ls - hlsl));
+    fx_puts(&o, helper);
+    const char* at = ls;
+    int k = 0;
+    for (const char* p = strstr(ls, k_tap); p; p = strstr(p + 1, k_tap)) {
+        const char* tex = p;   /* back over the texture's name, rsx_texN */
+        while (tex > at && (tex[-1] == '_' || (tex[-1] >= 'a' && tex[-1] <= 'z') || (tex[-1] >= '0' && tex[-1] <= '9')))
+            tex--;
+        if (p - tex < 8 || memcmp(tex, "rsx_tex", 7)) { o.bad = 1; break; }
+        fx_put(&o, at, (size_t)(tex - at));
+        fx_puts(&o, "rsx_pcf(");
+        fx_put(&o, tex, (size_t)(p - tex));
+        fx_puts(&o, ", ");
+        at = p + strlen(".SampleCmpLevelZero(");   /* the sampler and the rest as they were */
+        k++;
+    }
+    fx_puts(&o, at);
+    if (o.bad || o.n >= cap || !k) { free(buf); return 0; }
+    memcpy(hlsl, buf, o.n);
+    hlsl[o.n] = 0;
+    free(buf);
+    return k;
+}
+
+/* A fragment program's text in effects-quality variant fxv (dr_fxv), as
+ * vp_get_fp_pso makes it; the pipeline index's build makes its rows' texts
+ * with it too. A program that is not the shape the variant expects (BOX: one
+ * unit-0 tap, or with FXV_ALL any number; LINE: one centre tap, whose coordinate starts with the
+ * interpolant, and at least one other) is left as it was. Returns how many
+ * samples it changed. */
+int rsxc_shader_fx(char* hlsl, u32 cap, u32 fxv)
+{
+    if (hlsl && cap && (fxv & FXV_PCF)) return fx_pcf(hlsl, cap, fxv);
+    if (!hlsl || !cap || !(fxv & (FXV_BOX | FXV_LINE))) return 0;
+    FxHit h[FX_HITS];
+    const int nh = fx_find(hlsl, h);
+    if (nh < 1) return 0;
+    int kind[FX_HITS];
+    memset(kind, 0, sizeof kind);
+    if (fxv & FXV_BOX) {
+        const u32 pct = fxv & 0xFFFFu;
+        const int all = (fxv & FXV_ALL) != 0;   /* every tap, not the one */
+        if ((!all && nh != 1) || pct <= 100 || pct > 800) return 0;
+        char helper[1024];
+        if (all) {
+            /* A same-size blur's taps (RSX_FX_SPREAD_FP) sit two game texels apart, and the
+             * game's bilinear filter reads both, so its blur has no gaps. Scaled, each pixel's
+             * taps land on host texel centres: a box in whole-texel steps reads only odd
+             * offsets and lets a dot grid through. So read the texture as the game's size
+             * would: the four game texels around uv, each the average of its square of host
+             * texels (m samples a side, one up to 200%), blended bilinearly. Four samples a
+             * tap up to 200%; no gaps at any scale. The named programs filter bilinearly. */
+            const u32 m = (pct + 199) / 200;
+            snprintf(helper, sizeof helper,
+                "float4 rsx_fx_box(Texture2D t, SamplerState s, float2 uv)\n"
+                "{\n"
+                "    float w, h;\n"
+                "    t.GetDimensions(w, h);\n"
+                "    const float2 g = float2(w, h) * %.6f;\n"
+                "    const float2 p = uv * g - 0.5;\n"
+                "    const float2 i = floor(p);\n"
+                "    const float2 f = p - i;\n"
+                "    float4 c[4];\n"
+                "    [unroll] for (int k = 0; k < 4; k++) {\n"
+                "        const float2 q = (i + float2(k & 1, k >> 1) + 0.5) / g;\n"
+                "        float4 a = (float4)0;\n"
+                "        [unroll] for (int x = 0; x < %u; x++)\n"
+                "            [unroll] for (int y = 0; y < %u; y++)\n"
+                "                a += t.SampleLevel(s, q + (float2(x, y) + 0.5 - 0.5 * %u.0) / (g * %u.0), 0);\n"
+                "        c[k] = a / %u.0;\n"
+                "    }\n"
+                "    return lerp(lerp(c[0], c[1], f.x), lerp(c[2], c[3], f.x), f.y);\n"
+                "}\n", 100.0 / pct, m, m, m, m, m * m);
+            for (int i = 0; i < nh; i++) kind[i] = 1;
+            return fx_build(hlsl, cap, h, nh, kind, helper, NULL, 0, 0);
+        }
+        const u32 n = (pct + 99) / 100;   /* taps a side, over the game-size tap's area */
+        snprintf(helper, sizeof helper,
+            "float4 rsx_fx_box(Texture2D t, SamplerState s, float2 uv)\n"
+            "{\n"
+            "    float w, h;\n"
+            "    t.GetDimensions(w, h);\n"
+            "    const float2 d = (%.4f / %u.0) / float2(w, h);\n"
+            "    float4 a = (float4)0;\n"
+            "    [unroll] for (int i = 0; i < %u; i++)\n"
+            "        [unroll] for (int j = 0; j < %u; j++)\n"
+            "            a += t.SampleLevel(s, uv + (float2(i, j) + 0.5 - 0.5 * %u.0) * d, 0);\n"
+            "    return a / %u.0;\n"
+            "}\n", 2.0 * pct / 100.0, n, n, n, n, n * n);
+        kind[0] = 1;
+        return fx_build(hlsl, cap, h, nh, kind, helper, NULL, 0, 0);
+    }
+    int centre = -1;
+    for (int i = 0; i < nh; i++)
+        if (!strncmp(hlsl + h[i].co, "((input.", 8)) {
+            if (centre >= 0) return 0;
+            centre = i;
+        }
+    if (centre < 0 || nh < 2) return 0;
+    int first = 1;
+    for (int i = 0; i < nh; i++) {
+        if (i == centre) continue;
+        kind[i] = first ? 2 : 3;
+        first = 0;
+    }
+    const size_t clen = h[centre].ce - h[centre].co;
+    char* c = (char*)malloc(clen + 1);
+    if (!c) return 0;
+    memcpy(c, hlsl + h[centre].co, clen);
+    c[clen] = 0;
+    const int k = fx_build(hlsl, cap, h, nh, kind, k_fx_line, c, clen, 1);
+    free(c);
+    return k;
 }
 
 /* Hash + compile the CURRENT rsx_state vertex program into the VS cache;
@@ -816,7 +1302,44 @@ int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
 }
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
+/* The camera cut test, apart from the state so a unit test can run it (libs/video/tests/test_mv_cut.c;
+ * rsxc_mv.inc's mv_cm_pick calls it).
+ * co: the cosine of the camera's turn since the last batch, sn: its step (m); pdeg, pstep: the last batch's turn
+ * (degrees) and step, 0 after a cut or none; rate: 1 for a base of 60 fps or more, 2 for 30 (the limits at 25
+ * degrees and 2 m are a batch's at 60: a base of 30 turns twice as far in one batch), at most 3.
+ * At rate 1 the limits are those two. At more, they are scaled by the rate, but only while the camera was already
+ * moving (the last batch turned 6 degrees or stepped 0.25 m) and this batch's turn and step are about what a
+ * continuing move gives: at most twice the last one's plus 6 degrees, plus 0.5 m. A stick turn ramps up over
+ * several batches; a shot change, a warp or a load starts from rest or jumps in one, and is caught as before.
+ * Returns 1 for a cut; *widened is set to 1 if the unscaled limits would have called it one. */
+int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened)
+{
+    const int was = co < RSXC_MV_CUT_COS || sn > RSXC_MV_CUT_STEP;
+    int cut = was;
+    if (was && rate > 1 && (pdeg >= 6.0 || pstep >= 0.25)) {
+        const double deg = acos(co < -1.0 ? -1.0 : co > 1.0 ? 1.0 : co) * 57.29578;
+        if (deg <= 2.0 * pdeg + 6.0 && sn <= 2.0 * pstep + 0.5)
+            cut = co < cos((rate > 3 ? 3 : rate) * 25.0 / 57.29578) || sn > RSXC_MV_CUT_STEP * (rate > 3 ? 3 : rate);
+    }
+    if (widened) *widened = was && !cut;
+    return cut;
+}
+
+/* The pairing reach (rsxc_shader.h): a speed, not a length. The guard was set at 5 m a scene; an object that
+ * moves that far in a 60th moves twice as far in a 30th, so a base of 30 fps lost its real matches past 5 m
+ * (they fell to the camera's motion: a fast enemy ghosts). Clamped to 1..2 60ths, as the camera cut's rate. */
+float rsxc_mv_reach(double dt)
+{
+    double r = dt * 60.0;
+    /* (no time, NaN, or a 60 fps frame with the jitter of the clock it was read from: the plain reach) */
+    if (!(r >= RSXC_MV_REACH_SLACK)) r = 1.0;
+    else if (r > 2.0) r = 2.0;
+    return (float)(RSXC_MV_JUMP * r);
+}
+
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch) { return vs_inject_uvclamp(hlsl, cap, fetch); }
+int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4) { return vs_inject_mv(hlsl, cap, bank_f4); }
+int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended) { return fp_inject_mv(hlsl, cap, blended); }
 const char* rsxc_uvclamp_gs_hlsl(size_t* len) { return uvclamp_gs_src(len); }
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt) { return fp_out_anchor(hlsl, end, want_stmt); }
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr) { return fp_set_out(hlsl, cap, expr); }

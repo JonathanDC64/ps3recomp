@@ -378,8 +378,9 @@ void plat_file_unmap(plat_file_map* m);
  * beside it on that core, its second hardware thread (SMT) included. The core
  * is the fastest by the system's own figures, not the first one when others
  * tie (CPU 0 takes most interrupts). mode 1: whenever another core is left
- * for the rest; mode 2: only with SMT and at least 4 cores. Gives the CPU, or
- * -1 when it changed nothing (mode 0, no topology to read, or not Linux).
+ * for the rest; mode 2: only with SMT and at least 6 cores, so that 5 are
+ * left for the rest. Gives the CPU, or -1 when it changed nothing (mode 0, no
+ * topology to read, or not Linux).
  *
  * A new thread starts on its starter's CPUs, so one the reserved thread
  * starts would share its CPU. plat_core_keep moves such threads to the other
@@ -393,27 +394,69 @@ static inline int  plat_core_reserve(int mode) { (void)mode; return -1; }
 static inline void plat_core_keep(void) {}
 #endif
 
-/* ---- The process's threads, as the kernel counts them (Linux) ------------- */
+/* ---- The process's threads, as the kernel counts them (Linux, macOS) ------ */
 
 /* For the problem report's CPU table off Windows (ps3_diag_report).
- * plat_threads_list writes up to `max` kernel thread ids of this process and
+ * plat_threads_list writes up to `max` thread ids of this process and
  * gives how many it wrote. plat_thread_times gives a thread's time on a CPU
  * and its time ready to run but waiting for one, in nanoseconds since it
  * started: 2 when both are known (the kernel's schedstat), 1 when only the
- * time on a CPU is (its stat file, to the clock tick; *wait_ns is 0), 0 when
- * neither (the thread has ended). plat_thread_name gives the thread's name
- * (15 characters at most), 0 if it has none to read. Off Linux all three
- * give 0. */
-#if defined(__linux__)
+ * time on a CPU is (Linux: its stat file, to the clock tick; macOS: Mach's
+ * user and system time, which has no run-queue wait; *wait_ns is 0), 0 when
+ * neither (the thread has ended). plat_thread_runs gives how many times the
+ * thread has been put on a CPU (schedstat's third count): 1 when known, else
+ * 0 with *runs 0 (always, on macOS). plat_thread_name gives the thread's
+ * name (15 characters at most on Linux), 0 if it has none to read.
+ * plat_system_cpu gives the whole machine's time busy and its time in all,
+ * summed over its CPUs, in clock ticks since the system started (/proc/stat;
+ * on macOS Mach's per-CPU load counts), and how many CPUs it has; 0 when
+ * unknown. plat_main_thread_id gives the id plat_threads_list has for the
+ * process's first thread (Linux: the process id; macOS: the first thread's
+ * thread id, not the thread plat_main runs the program on), 0 when unknown.
+ * On macOS a thread's id is its 64-bit thread id (thread_info's
+ * THREAD_IDENTIFIER_INFO), not a Mach port name: ports are looked up afresh
+ * for each call and every right is given back, so nothing is held between
+ * calls. Elsewhere all of them give 0. */
+#if defined(__linux__) || defined(__APPLE__)
 int plat_threads_list(long* tids, int max);
 int plat_thread_times(long tid, uint64_t* run_ns, uint64_t* wait_ns);
+int plat_thread_runs(long tid, uint64_t* runs);
 int plat_thread_name(long tid, char* out, size_t cap);
+int plat_system_cpu(uint64_t* busy, uint64_t* total);
+long plat_main_thread_id(void);
 #else
 static inline int plat_threads_list(long* tids, int max) { (void)tids; (void)max; return 0; }
 static inline int plat_thread_times(long tid, uint64_t* run_ns, uint64_t* wait_ns)
 { (void)tid; *run_ns = 0; *wait_ns = 0; return 0; }
+static inline int plat_thread_runs(long tid, uint64_t* runs) { (void)tid; *runs = 0; return 0; }
 static inline int plat_thread_name(long tid, char* out, size_t cap)
 { (void)tid; if (cap) out[0] = 0; return 0; }
+static inline int plat_system_cpu(uint64_t* busy, uint64_t* total) { *busy = 0; *total = 0; return 0; }
+static inline long plat_main_thread_id(void) { return 0; }
+#endif
+
+/* ---- The first thread (macOS) ------------------------------------------- */
+
+/* macOS makes windows, and runs their events, on a process's first thread
+ * only (AppKit; SDL's Cocoa video will not start on another). There
+ * plat_main runs body(argc, argv) on a new thread with a stack as large as
+ * the first thread's, and keeps the first thread for the work that
+ * plat_on_first_thread hands it (the game window's thread, rsxc_window.inc),
+ * until body returns: its value ends the process. Between pieces of work the
+ * first thread runs its run loop, so what other threads hand macOS's main
+ * queue (SDL's message boxes do) still runs. Elsewhere, and if the thread
+ * cannot start, plat_main is body(argc, argv) on this thread.
+ *
+ * plat_on_first_thread hands fn(arg) to the first thread and returns at
+ * once: 1 when it will run there, 0 when nothing serves the first thread
+ * (off macOS, or not under plat_main), and the caller does the work its own
+ * way. */
+#if defined(__APPLE__)
+int plat_main(int (*body)(int, char**), int argc, char** argv);
+int plat_on_first_thread(void (*fn)(void*), void* arg);
+#else
+static inline int plat_main(int (*body)(int, char**), int argc, char** argv) { return body(argc, argv); }
+static inline int plat_on_first_thread(void (*fn)(void*), void* arg) { (void)fn; (void)arg; return 0; }
 #endif
 
 #ifdef __cplusplus

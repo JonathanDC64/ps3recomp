@@ -134,8 +134,8 @@ static float rsx_aspect(void)
 #else
 #define RSX_VKD3D_DEFINE_GUIDS   /* the interface GUIDs live in this file */
 #include "rsx_vkd3d_host.h"
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 #include <glob.h>
 #endif
 #include "rsx_window_icon.h"   /* (after SDL.h: rsx_window_icon_sdl) */
@@ -1244,25 +1244,35 @@ static void win_set_title(const char* t)
 static void set_borderless(HWND hwnd, int on)
 {
     if (!!on == s_borderless) return;
-    SDL_SetWindowFullscreen((SDL_Window*)hwnd, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    SDL_SetWindowFullscreen((SDL_Window*)hwnd, on != 0);   /* (no mode set: the desktop's, borderless) */
     s_borderless = !!on;
 }
 
-/* The drawable's size for swap_resize, as WM_SIZE gives it on Windows. */
+/* The drawable's pixels per window point (win_size_note), as the core's
+ * rsxc_window.inc: SDL gives mouse positions in points, the overlay takes
+ * pixels (the port's map_mouse divides by the window's pixels). 1 on X11. */
+static float s_win_px_x = 1.0f, s_win_px_y = 1.0f;
+
+/* The drawable's size for swap_resize, as WM_SIZE gives it on Windows, and
+ * its pixels per window point. */
 static void win_size_note(void)
 {
-    int w = 0, h = 0;
-    SDL_Vulkan_GetDrawableSize(s_sdl_window, &w, &h);
+    int w = 0, h = 0, pw = 0, ph = 0;
+    SDL_GetWindowSizeInPixels(s_sdl_window, &w, &h);
+    SDL_GetWindowSize(s_sdl_window, &pw, &ph);
+    if (w > 0 && h > 0 && pw > 0 && ph > 0) {
+        s_win_px_x = (float)w / (float)pw;
+        s_win_px_y = (float)h / (float)ph;
+    }
     if (w > 0 && h > 0 && w < 0x10000 && h < 0x10000)
         InterlockedExchange(&s_win_req, (LONG)(((u32)w << 16) | (u32)h));
 }
 
 static void win_refresh_note(void)
 {
-    SDL_DisplayMode m;
-    const int d = SDL_GetWindowDisplayIndex(s_sdl_window);
-    if (d >= 0 && SDL_GetCurrentDisplayMode(d, &m) == 0 && m.refresh_rate > 20 && m.refresh_rate < 1000)
-        InterlockedExchange(&s_refresh_hz, (LONG)m.refresh_rate);
+    const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_sdl_window));
+    if (m && m->refresh_rate > 20.0f && m->refresh_rate < 1000.0f)
+        InterlockedExchange(&s_refresh_hz, (LONG)(m->refresh_rate + 0.5f));
 }
 
 /* The overlay's messages off Windows (rsx_d3d12_overlay): the Win32 messages it would get there, made from SDL's
@@ -1293,9 +1303,8 @@ static void win_refresh_note(void)
 
 /* An SDL key's Windows virtual-key code, or 0: letters, digits and punctuation by what the key types (Windows' codes
  * follow the keyboard layout too), the rest by what the key is. */
-static unsigned win_vk(const SDL_Keysym* k)
+static unsigned win_vk(SDL_Keycode c)
 {
-    const SDL_Keycode c = k->sym;
     if (c >= 'a' && c <= 'z') return (unsigned)(c - 0x20);
     if (c >= '0' && c <= '9') return (unsigned)c;
     if (c >= SDLK_F1 && c <= SDLK_F12) return 0x70u + (unsigned)(c - SDLK_F1);
@@ -1344,11 +1353,11 @@ static unsigned win_vk(const SDL_Keysym* k)
     case SDLK_MINUS:        return 0xBD;
     case SDLK_PERIOD:       return 0xBE;
     case SDLK_SLASH:        return 0xBF;   /* VK_OEM_2 */
-    case SDLK_BACKQUOTE:    return 0xC0;   /* VK_OEM_3 */
+    case SDLK_GRAVE:        return 0xC0;   /* VK_OEM_3 */
     case SDLK_LEFTBRACKET:  return 0xDB;   /* VK_OEM_4 */
     case SDLK_BACKSLASH:    return 0xDC;   /* VK_OEM_5 */
     case SDLK_RIGHTBRACKET: return 0xDD;   /* VK_OEM_6 */
-    case SDLK_QUOTE:        return 0xDE;   /* VK_OEM_7 */
+    case SDLK_APOSTROPHE:   return 0xDE;   /* VK_OEM_7 */
     default:                return 0;
     }
 }
@@ -1367,6 +1376,12 @@ static long long win_xy(int x, int y)
     return (long long)(((u32)(u16)(s16)y << 16) | (u16)(s16)x);
 }
 
+/* A mouse position, SDL's window points, in the drawable's pixels. */
+static long long win_pt(int x, int y)
+{
+    return win_xy((int)((float)x * s_win_px_x), (int)((float)y * s_win_px_y));
+}
+
 /* The overlay's messages for one SDL event, as Windows would send them; PS3_NO_USER_INPUT=1 (ps3_knob.h) keeps the
  * keyboard's and the mouse's from it. Returns 1 when the overlay took the event: a key the hot keys then skip, or
  * the close (it asks first, and posts WM_CLOSE once answered). */
@@ -1374,14 +1389,14 @@ static int win_overlay_event(const SDL_Event* e)
 {
     const int input = !ps3_no_user_input();
     switch (e->type) {
-    case SDL_KEYDOWN:
-    case SDL_KEYUP: {
-        const unsigned vk = input ? win_vk(&e->key.keysym) : 0;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: {
+        const unsigned vk = input ? win_vk(e->key.key) : 0;
         if (!vk) return 0;
-        const int down = e->type == SDL_KEYDOWN;
-        const int alt = (e->key.keysym.mod & KMOD_ALT) != 0;
+        const int down = e->type == SDL_EVENT_KEY_DOWN;
+        const int alt = (e->key.mod & SDL_KMOD_ALT) != 0;
         const int sys = alt || vk == 0x12 || vk == 0x79;   /* Alt held, Alt itself or F10: WM_SYSKEY*, as on Windows */
-        long long lp = 1 | (long long)(e->key.keysym.scancode & 0xFF) << 16;
+        long long lp = 1 | (long long)(e->key.scancode & 0xFF) << 16;
         if (alt) lp |= 1LL << 29;
         if (!down || e->key.repeat) lp |= 1LL << 30;   /* down before this message */
         if (!down) lp |= 1LL << 31;
@@ -1390,7 +1405,7 @@ static int win_overlay_event(const SDL_Event* e)
         if (down && !sys && (vk == 0x08 || vk == 0x09 || vk == 0x0D || vk == 0x1B)) win_overlay(WM_CHAR, vk, lp);
         return took;
     }
-    case SDL_TEXTINPUT: {   /* UTF-8 to code points, a WM_CHAR each */
+    case SDL_EVENT_TEXT_INPUT: {   /* UTF-8 to code points, a WM_CHAR each */
         const unsigned char* s = (const unsigned char*)e->text.text;
         while (input && *s) {
             unsigned c = *s++;
@@ -1401,16 +1416,17 @@ static int win_overlay_event(const SDL_Event* e)
         }
         return 0;
     }
-    case SDL_MOUSEMOTION:
+    case SDL_EVENT_MOUSE_MOTION: {
         if (!input) return 0;
-        win_overlay(WM_MOUSEMOVE, 0, win_xy(e->motion.x, e->motion.y));
-        if (e->motion.xrel || e->motion.yrel)
-            win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)e->motion.xrel, (long long)e->motion.yrel);
+        win_overlay(WM_MOUSEMOVE, 0, win_pt((int)e->motion.x, (int)e->motion.y));
+        const int dx = (int)e->motion.xrel, dy = (int)e->motion.yrel;   /* (SDL3: floats) */
+        if (dx || dy) win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)dx, (long long)dy);
         return 0;
-    case SDL_MOUSEBUTTONDOWN:
-    case SDL_MOUSEBUTTONUP: {
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
         if (!input) return 0;
-        const int down = e->type == SDL_MOUSEBUTTONDOWN;
+        const int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         unsigned msg;
         unsigned long long wp = 0;
         switch (e->button.button) {
@@ -1424,31 +1440,28 @@ static int win_overlay_event(const SDL_Event* e)
             break;
         default: return 0;
         }
-        win_overlay(msg, wp, win_xy(e->button.x, e->button.y));
+        win_overlay(msg, wp, win_pt((int)e->button.x, (int)e->button.y));
         return 0;
     }
-    case SDL_MOUSEWHEEL: {   /* WHEEL_DELTA (120) a notch in the high word, positive away from the user */
-        const int notches = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
+    case SDL_EVENT_MOUSE_WHEEL: {   /* WHEEL_DELTA (120) a notch in the high word, positive away from the user */
+        const int y = (int)e->wheel.integer_y;   /* (whole notches; SDL keeps the fractions) */
+        const int notches = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -y : y;
         if (input && notches) win_overlay(WM_MOUSEWHEEL, (unsigned long long)(u16)(s16)(notches * 120) << 16, 0);
         return 0;
     }
-    case SDL_WINDOWEVENT:
-        switch (e->window.event) {
-        case SDL_WINDOWEVENT_CLOSE:        return win_overlay(WM_CLOSE, 0, 0);
-        case SDL_WINDOWEVENT_FOCUS_GAINED: win_overlay(WM_SETFOCUS, 0, 0); break;
-        case SDL_WINDOWEVENT_FOCUS_LOST:   win_overlay(WM_KILLFOCUS, 0, 0); break;
-        case SDL_WINDOWEVENT_LEAVE:        win_overlay(WM_MOUSELEAVE, 0, 0); break;
-        case SDL_WINDOWEVENT_MINIMIZED:    win_overlay(WM_SIZE, 1 /* SIZE_MINIMIZED */, 0); break;
-        case SDL_WINDOWEVENT_RESTORED:
-        case SDL_WINDOWEVENT_SIZE_CHANGED: {
-            int w = 0, h = 0;
-            SDL_GetWindowSize(s_sdl_window, &w, &h);
-            win_overlay(WM_SIZE, 0, win_xy(w, h));
-            break;
-        }
-        default: break;
-        }
+    /* (SDL3: each window event is an event type of its own) */
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: return win_overlay(WM_CLOSE, 0, 0);
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:    win_overlay(WM_SETFOCUS, 0, 0); return 0;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:      win_overlay(WM_KILLFOCUS, 0, 0); return 0;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE:     win_overlay(WM_MOUSELEAVE, 0, 0); return 0;
+    case SDL_EVENT_WINDOW_MINIMIZED:       win_overlay(WM_SIZE, 1 /* SIZE_MINIMIZED */, 0); return 0;
+    case SDL_EVENT_WINDOW_RESTORED:
+    case SDL_EVENT_WINDOW_RESIZED: {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(s_sdl_window, &w, &h);
+        win_overlay(WM_SIZE, 0, win_xy(w, h));
         return 0;
+    }
     default:
         return 0;
     }
@@ -1457,7 +1470,7 @@ static int win_overlay_event(const SDL_Event* e)
 /* Alt+Enter, which d3d12_wndproc takes before the overlay sees the key: 1 when this was it. */
 static int win_alt_enter(const SDL_KeyboardEvent* k)
 {
-    if (ps3_no_user_input() || k->keysym.sym != SDLK_RETURN || !(k->keysym.mod & KMOD_ALT)) return 0;
+    if (ps3_no_user_input() || k->key != SDLK_RETURN || !(k->mod & SDL_KMOD_ALT)) return 0;
     if (!k->repeat) set_borderless(s_sdl_window, !s_borderless);
     return 1;
 }
@@ -1467,7 +1480,7 @@ static int win_alt_enter(const SDL_KeyboardEvent* k)
 static void win_key(const SDL_KeyboardEvent* k)
 {
     if (ps3_no_user_input()) return;
-    const SDL_Keycode c = k->keysym.sym;
+    const SDL_Keycode c = k->key;
     if (c == SDLK_ESCAPE && !s_overlay_on) s_d3d.window_closed = 1;
     if (k->repeat || !ps3_dev_hotkeys()) return;   /* the developer keys below */
     if (c == SDLK_F9) {
@@ -1488,23 +1501,40 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
     if (rsx_aspect() > 0.0f) width = (u32)((float)height * rsx_aspect() + 0.5f);   /* the shape the frame is shown at */
     int cw = (int)width, ch = (int)height;
     SDL_Rect area;
-    if (SDL_GetDisplayUsableBounds(0, &area) == 0 && area.w > 0 && area.h > 0 && (cw > area.w || ch > area.h)) {
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &area) && area.w > 0 && area.h > 0 && (cw > area.w || ch > area.h)) {
         if ((long long)area.w * ch < (long long)area.h * cw) { ch = (int)((long long)ch * area.w / cw); cw = area.w; }
         else { cw = (int)((long long)cw * area.h / ch); ch = area.h; }
     }
     /* PS3_NO_USER_INPUT=1 (ps3_knob.h): the window does not take the focus
      * when it opens, so the user's typing stays where it was. */
-    if (ps3_no_user_input()) SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
-    /* The close button is the window's close event alone (the overlay can ask first); SDL_QUIT is then only a
+    if (ps3_no_user_input()) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    /* The close button is the window's close event alone (the overlay can ask first); SDL_EVENT_QUIT is then only a
      * signal (Ctrl+C, SIGTERM), which closes at once. */
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
-    const Uint32 maximized = ps3_env_int("RSX_MAXIMIZED", 0) && !ps3_no_user_input() ? SDL_WINDOW_MAXIMIZED : 0;
-    SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", SDL_WINDOWPOS_CENTERED,
-                                     SDL_WINDOWPOS_CENTERED, cw, ch,
-                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | maximized);
-    if (w) SDL_SetWindowMinimumSize(w, 640, 360);   /* below that an overlay's text overlaps */
+    const SDL_WindowFlags maximized = ps3_env_int("RSX_MAXIMIZED", 0) && !ps3_no_user_input() ? SDL_WINDOW_MAXIMIZED : 0;
+    SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", cw, ch,
+                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized);
+    if (w) {
+        SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        SDL_SetWindowMinimumSize(w, 640, 360);   /* below that an overlay's text overlaps */
+        SDL_StartTextInput(w);   /* (SDL3: text input is off until asked for, per window) */
+    }
     rsx_window_icon_sdl(w);   /* the game's own icon (rsx_window_icon.h) */
     return w;
+}
+
+/* SDL's video for the window. SDL3 opens Wayland first on a Wayland desktop,
+ * SDL2 opened X11 (XWayland): keep X11's window there, as before. A player's
+ * own SDL_VIDEO_DRIVER (or SDL2's SDL_VIDEODRIVER) decides alone. */
+static int video_start(void)
+{
+    if (getenv("WAYLAND_DISPLAY") && getenv("DISPLAY") && !getenv("SDL_VIDEO_DRIVER") && !getenv("SDL_VIDEODRIVER")) {
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11");
+        const int ok = SDL_InitSubSystem(SDL_INIT_VIDEO);
+        SDL_SetHint(SDL_HINT_VIDEO_DRIVER, NULL);
+        if (ok) return 1;
+    }
+    return SDL_InitSubSystem(SDL_INIT_VIDEO);
 }
 
 typedef struct { u32 w, h; const char* title; HANDLE ready; } window_thread_args;
@@ -1513,11 +1543,10 @@ static DWORD WINAPI window_thread(LPVOID p)
 {
     window_thread_args* a = (window_thread_args*)p;
     SDL_Window* w = NULL;
-    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+    if (!video_start()) {
         printf("[D3D12] SDL video init failed: %s\n", SDL_GetError());
     } else {
-        s_sdl_mail = SDL_RegisterEvents(1);
-        if (s_sdl_mail == (Uint32)-1) s_sdl_mail = 0;
+        s_sdl_mail = SDL_RegisterEvents(1);   /* (0: none left) */
         w = create_window(a->w, a->h, a->title);
         if (!w) printf("[D3D12] SDL_CreateWindow failed: %s\n", SDL_GetError());
     }
@@ -1536,7 +1565,7 @@ static DWORD WINAPI window_thread(LPVOID p)
      * takes is not one. */
     SDL_Event e;
     while (SDL_WaitEvent(&e)) {
-        if (e.type == SDL_QUIT) {
+        if (e.type == SDL_EVENT_QUIT) {
             s_d3d.window_closed = 1;
         } else if (s_sdl_mail && e.type == s_sdl_mail) {
             if (e.user.code >= WIN_MAIL_MESSAGE) {   /* rsx_d3d12_post_message */
@@ -1555,18 +1584,16 @@ static DWORD WINAPI window_thread(LPVOID p)
                 SDL_SetWindowTitle(w, t);
             }
         } else {
-            if (e.type == SDL_WINDOWEVENT) {
-                const Uint8 ev = e.window.event;
-                if (ev == SDL_WINDOWEVENT_SIZE_CHANGED) win_size_note();
-                else if (ev == SDL_WINDOWEVENT_MOVED || ev == SDL_WINDOWEVENT_DISPLAY_CHANGED) win_refresh_note();
-            }
-            const int alt_enter = e.type == SDL_KEYDOWN && win_alt_enter(&e.key);
+            const Uint32 ev = e.type;
+            if (ev == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) win_size_note();
+            else if (ev == SDL_EVENT_WINDOW_MOVED || ev == SDL_EVENT_WINDOW_DISPLAY_CHANGED) win_refresh_note();
+            const int alt_enter = e.type == SDL_EVENT_KEY_DOWN && win_alt_enter(&e.key);
             const int took = !alt_enter && win_overlay_event(&e);
-            if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE && !took)
+            if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && !took)
                 s_d3d.window_closed = 1;
-            if (e.type == SDL_KEYDOWN && !alt_enter && !took) win_key(&e.key);
+            if (e.type == SDL_EVENT_KEY_DOWN && !alt_enter && !took) win_key(&e.key);
         }
-        if (s_d3d.window_closed && (SDL_GetWindowFlags(w) & SDL_WINDOW_SHOWN)) SDL_HideWindow(w);
+        if (s_d3d.window_closed && !(SDL_GetWindowFlags(w) & SDL_WINDOW_HIDDEN)) SDL_HideWindow(w);
     }
     *(volatile int*)&s_d3d.window_closed = 1;
     s_sdl_window = NULL;
@@ -5673,11 +5700,35 @@ static ID3DBlob* uvclamp_gs(void)
     return gs;
 }
 
+/* The unit a program samples with input.tc<i> itself as the coordinate (the
+ * decompiler's "rsx_samp[U], ((input.tcI)." or "rsx_sampU, ((input.tcI)."),
+ * or -1. A coordinate first worked on in a temporary, or read with a modifier,
+ * is not followed: its clamp keeps the half guest pixel alone. (The core's
+ * copy: rsxcore/rsxc_shader.c; the shader texts stay the same.) */
+static int fp_tc_unit(const char* hlsl, int i)
+{
+    char tc[24];
+    const int tl = snprintf(tc, sizeof tc, "((input.tc%d).", i);
+    for (const char* p = strstr(hlsl, "rsx_samp"); p; p = strstr(p + 1, "rsx_samp")) {
+        const char* q = p + 8;
+        if (*q == '[') q++;
+        if (*q < '0' || *q > '9') continue;
+        char* e;
+        const long u = strtol(q, &e, 10);
+        if (*e == ']') e++;
+        if (strncmp(e, ", ", 2) || strncmp(e + 2, tc, (size_t)tl)) continue;
+        if (u >= 0 && u < RSX_FP_UNITS) return (int)u;
+    }
+    return -1;
+}
+
 /* The pixel-shader half of the above, on a translated program's HLSL: the
  * bounds as inputs after TEXCOORD9 (declared here if the program did not read
  * it, so the inputs line up with the geometry shader's outputs), and the clamp
- * at the top of main, half the scale from rsx_alphatest.w. Returns 0, leaving
- * hlsl as it was, if an anchor is missing or the buffer is too small. */
+ * at the top of main, half the scale from rsx_alphatest.w, and at least the
+ * sampled unit's rsx_texscale[unit].zw: half a texel, for art drawn larger
+ * than 1:1 (vp_record_cb). Returns 0, leaving hlsl as it was, if an anchor is
+ * missing or the buffer is too small. */
 static int fp_inject_uvclamp(char* hlsl, size_t cap)
 {
     static const char tc7[] =
@@ -5699,13 +5750,21 @@ static int fp_inject_uvclamp(char* hlsl, size_t cap)
         "    nointerpolation float4 uvb4:UVBOUND4; nointerpolation float4 uvb5:UVBOUND5;\n"
         "    nointerpolation float4 uvb6:UVBOUND6; nointerpolation float4 uvb7:UVBOUND7;\n",
         has9 ? "" : "    float4 tc8:TEXCOORD8; float4 tc9:TEXCOORD9;\n");
-    char code[2048];
+    char code[2560];
+    const int has_ts = strstr(hlsl, "float4 rsx_texscale[16];") != NULL;
     int n = snprintf(code, sizeof code, "\n    { const float k = rsx_alphatest.w;   /* half the scale: half a guest pixel, in host pixels */\n");
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 8; i++) {
+        const int u = has_ts ? fp_tc_unit(hlsl, i) : -1;
+        char h[96];
+        if (u >= 0)
+            snprintf(h, sizeof h, "max(k * fwidth(input.tc%d.xy), rsx_texscale[%d].zw)", i, u);
+        else
+            snprintf(h, sizeof h, "k * fwidth(input.tc%d.xy)", i);
         n += snprintf(code + n, sizeof code - (size_t)n,
-            "      { const float2 h = k * fwidth(input.tc%d.xy);"
+            "      { const float2 h = %s;"
             " input.tc%d.xy = clamp(input.tc%d.xy, input.uvb%d.xy + h, input.uvb%d.zw - h); }\n",
-            i, i, i, i, i);
+            h, i, i, i, i);
+    }
     snprintf(code + n, sizeof code - (size_t)n, "    }\n");
     const size_t len = strlen(hlsl), dl = strlen(decl), cl = strlen(code);
     if (len + dl + cl + 1 > cap) return 0;
@@ -7984,6 +8043,13 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 sy = 1.0f / (float)dr->tex[_u].h;
             }
             ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
+            /* zw: the sprite-edge clamp's least margin, half a texel in the
+             * coordinate's units (fp_inject_uvclamp; the core's uvclamp_margin) */
+            if (dr && dr->tex[_u].set && dr->tex[_u].w && dr->tex[_u].h) {
+                const int texels = (dr->tex[_u].fmt & 0x40) != 0;
+                ts[_u*4+2] = texels ? 0.5f : 0.5f / (float)dr->tex[_u].w;
+                ts[_u*4+3] = texels ? 0.5f : 0.5f / (float)dr->tex[_u].h;
+            }
         }
         /* rsx_alphatest (b1[4]): x=enable, y=ref/255, z=func-0x200. D3D12
          * has no fixed alpha test; guest FPs discard on it dynamically
@@ -9143,8 +9209,22 @@ static ID3D12Resource* off_rt_downscale(int i, int argb)
  * as before. 0: every target on the CPU. 2: as 1, and the CPU store is also
  * made, into a scratch copy, and compared with what the GPU stored (a line
  * per mismatching target, and a count every 1024 stores). */
-#define WBG_BASE 0xC0000000u   /* RSX local memory (cellGcm's localAddress) */
-#define WBG_SIZE 0x10000000u
+extern uint32_t vm_rsx_local_base(void);   /* runtime/memory/vm.h: cellGcm's localAddress and localSize */
+extern uint32_t vm_rsx_local_size(void);
+extern uint32_t vm_rsx_local_wb_size(void);
+#define WBG_BASE vm_rsx_local_base()   /* RSX local memory: 0xC0000000, or lower with PS3_LOCAL_MB */
+#define WBG_SIZE vm_rsx_local_wb_size()   /* its first part, at most 256 MB (vm.h); past it, the CPU store */
+/* A target in local memory past the part the GPU maps: stored on the CPU, and said once per address (8 at most). */
+static void wbg_past(u32 dst)
+{
+    static u32 seen[8]; static int n;
+    if (dst < WBG_BASE + WBG_SIZE || dst - WBG_BASE >= vm_rsx_local_size()) return;
+    for (int i = 0; i < n; i++) if (seen[i] == dst) return;
+    if (n == 8) return;
+    seen[n++] = dst;
+    fprintf(stderr, "[D3D12] write-back: a target at local +0x%08X is past the %u MB the GPU maps; stored on the CPU%c",
+            dst - WBG_BASE, WBG_SIZE >> 20, 10);
+}
 static struct { int state; ID3D12Heap* heap; ID3D12Resource* buf; } s_wbg;   /* state: 0 untried, 1 ready, -1 off */
 static int wbg_mode(void)
 {
@@ -9209,6 +9289,7 @@ static int wbg_record(int i)
     { static int lg = -1; PS3_KNOB(lg, ps3_env_int("RSX_WRITE_COLOR_LOG", 0));
       if (lg) return 0; }   /* the log compares the CPU store's bytes */
     const u32 gp = r->gpitch, dst = cellGcmResolveLocated(1, r->off);
+    wbg_past(dst);
     if (dst < WBG_BASE || dst - WBG_BASE >= WBG_SIZE || ((dst - WBG_BASE) & 511u) || (gp & 255u) ||
         gp < r->w * 4u || gp > 0x10000 || !r->h ||
         (u64)(dst - WBG_BASE) + (u64)gp * (r->h - 1) + r->w * 4u > WBG_SIZE) return 0;
@@ -9825,8 +9906,9 @@ static void guest_fb_present(u32 fi)
     if (!up) return;
     { extern u8* vm_base;
       if (!vm_base) return;
-      /* RSX local memory is mapped at guest 0xC0000000. */
-      const u8* srow = vm_base + 0xC0000000u + off;
+      /* RSX local memory is mapped at guest 0xC0000000, or lower with PS3_LOCAL_MB (vm.h). */
+      extern uint32_t vm_rsx_local_base(void);
+      const u8* srow = vm_base + vm_rsx_local_base() + off;
       void* m = NULL; D3D12_RANGE nr = {0, 0};
       if (FAILED(up->lpVtbl->Map(up, 0, &nr, &m)) || !m) return;
       for (u32 y = 0; y < gh; y++) {
@@ -16924,5 +17006,29 @@ u64      rsx_d3d12_program_hash64(int fragment, const u8* ucode, u32 ucode_len)
     (void)fragment; (void)ucode; (void)ucode_len;
     return 0;
 }
+/* And the rest of what the route switch's legacy column names (rsx_out.h's
+ * RSX_OUT_FUNCS), for a Mac: rsx_out.c is built there with the Vulkan backend
+ * alone, and its legacy route is these stubs. */
+int rsx_d3d12_shader_hlsl(int fragment, const u8* ucode, u32 ucode_len, u32 vp_start_slot,
+                          int exp32, u32 cube_mask, u32 d2c_mask, char* out, u32 cap)
+{
+    (void)fragment; (void)ucode; (void)ucode_len; (void)vp_start_slot; (void)exp32; (void)cube_mask;
+    (void)d2c_mask;
+    if (out && cap) out[0] = 0;
+    return 0;
+}
+int      rsx_d3d12_shader_hdr(char* hlsl, u32 cap, u32 hdrv) { (void)hlsl; (void)cap; (void)hdrv; return 0; }
+int      rsx_d3d12_shader_cache_put(int fragment, const char* hlsl) { (void)fragment; (void)hlsl; return 0; }
+const char* rsx_d3d12_shader_cache_path(void) { return NULL; }
+int      rsx_d3d12_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max)
+{
+    (void)ucode; (void)ucode_len; (void)out; (void)max;
+    return 0;
+}
+u64      rsx_d3d12_shader_key(int fragment, const char* hlsl) { (void)fragment; (void)hlsl; return 0; }
+void     rsx_d3d12_composite_from_offscreen(u32 raw_off) { (void)raw_off; }
+void     rsx_prof_begin(const char* prefix) { (void)prefix; }
+int      rsx_prof_end(char* digest, size_t cap) { if (digest && cap) digest[0] = 0; return 0; }
+void     rsx_prof_title(const char* note) { (void)note; }
 
 #endif /* _WIN32 || PS3RECOMP_RSX_D3D12_VKD3D */

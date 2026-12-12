@@ -34,6 +34,9 @@
  * of two, so a draw finds its chunk with a shift, not a divide. */
 #define VP_CB_CHUNK_SHIFT 10
 #define VP_CB_CHUNK_MASK  ((1u << VP_CB_CHUNK_SHIFT) - 1u)
+/* Banks a frame may number: one a draw, and with RSX_MV a twin's second
+ * (rsxc_mv.inc). The chunks are made as frames need them. */
+#define VP_CB_BANKS       (2u * MAX_DRAWS)
 /* b1 per-draw FP slot, in float4s: rsx_texscale[16], rsx_alphatest, then the
  * program's inline constants fp_constants[FPCB_KMAX]. (17 + 128) * 16 = 2320 B,
  * rounded up to D3D12's 256-byte CBV alignment. */
@@ -156,6 +159,17 @@ typedef struct {
      * stays good. */
     gpu_pipeline pso;
     u32   pso_serial;
+    /* RSX_MV (rsxc_mv.inc): mv 1 when bank vcb_slot + 1 holds the vertex
+     * constants of this draw's match in the last scene (mv_prev, its kept
+     * bank there); mv_key its mesh (0: not a candidate), mv_first its first,
+     * mv_res how far (m) the match was from where this one stood then;
+     * mv bit 1 its twin pipeline (mv_pick), bit 2 its match taken by a nearer
+     * draw (mv_claims). */
+    u32   mv, mv_key, mv_first, mv_prev;
+    float mv_res;
+    /* rsxc_scene.inc: this draw's perspective camera, its index + 1 in its
+     * batch's list (s_sc_rec), or 0. */
+    u32   cam;
 } D3D12DrawRecord;
 
 /* Offscreen render target (render-to-texture). Persistent across frames --
@@ -191,7 +205,19 @@ typedef struct {
     u32                   gen;         /* bumped when the target is dropped: a queued write-back of the old one
                                         * is not stored (WbCopy) */
     int                   wb_queued;   /* write-back copies of this target recorded, not stored yet */
+    /* RSX_UI_RES (rsxc_ui.inc): T', this target at the display buffers' size, and whether the fields
+     * above (tex, rtv, hw, hh, st) hold T' now (ui_in; the ui_ ones then hold the target's own) */
+    gpu_texture           ui_tex;
+    gpu_view              ui_rtv;
+    u32                   ui_hw, ui_hh, ui_dxgi;
+    gpu_state             ui_st;
+    int                   ui_in;
 } OffRT;
+/* A slot's own host size (the render scale's), also while it points at T'
+ * (ui_in: hw/hh are T''s then). For what a batch decides before its draws
+ * swap T back: the jitter, the effects variants, the scene's size. */
+static inline u32 off_rt_own_hw(const OffRT* r) { return r->ui_in ? r->ui_hw : r->hw; }
+static inline u32 off_rt_own_hh(const OffRT* r) { return r->ui_in ? r->ui_hh : r->hh; }
 #define MAX_OFF_RTS  16  /* demosaic double-buffers its 6-surface pass chain */
 #define RT_SRV_BASE  5   /* SRV heap slots 5..20 hold offscreen-RT SRVs */
 /* Per-draw SRV windows: each VP draw gets RSX_FP_UNITS consecutive descriptors
@@ -220,7 +246,29 @@ static u32 s_draw_srv_sets = 2;
  * the AA source at POST_SRV_AA + half. (They were slots 21-27, one set.) */
 #define POST_SRV_SMAA (VP_TEX_SRV_BASE + VP_TEX_SLOTS)
 #define POST_SRV_AA   (POST_SRV_SMAA + 12)
-#define SRV_HEAP_SIZE (POST_SRV_AA + 2)
+/* RSX_AO's tables (rsxc_ao.inc), three 4-wide ones a half. */
+#define POST_SRV_AO   (POST_SRV_AA + 2)
+#define SRV_HEAP_SIZE (POST_SRV_AO + 24)
+/* RSX_MBLUR's tables (rsxc_mblur.inc), four 4-wide ones a half, past the
+ * heap's end: the pool grows by them only when RSX_MBLUR_FP is set at the
+ * start (s_mb_slots), so without it the pool is made as before. */
+#define POST_SRV_MB   SRV_HEAP_SIZE
+#define MB_SRV_SLOTS  32
+static int s_mb_slots;
+/* RSX_SHARPEN's tables (rsxc_sharp.inc), two 4-wide ones, a half each, after RSX_MBLUR's and in the same table
+ * region. Like them, the pool grows by them only when RSX_SHARPEN is set at the start or RSX_SHARPEN_SLOTS=1
+ * (s_shp_slots; the port's run defaults set it, so the setting is live there), so without either the pool is made as
+ * before. */
+#define SHP_SRV_SLOTS 8
+#define POST_SRV_SHP  (POST_SRV_MB + MB_SRV_SLOTS)
+static int s_shp_slots;
+/* RSX_MV_VIEW's velocity target, a slot per half, in the spare slots between
+ * the offscreen targets' and the windows (21-31). Its table region is made
+ * only when RSX_MV_VIEW is set at the start (s_mv_view_slots), so without it
+ * the pool is made as before. */
+#define POST_SRV_MV   (RT_SRV_BASE + MAX_OFF_RTS)
+typedef char rc_mv_slots_fit[(POST_SRV_MV + 2 <= DRAW_SRV_BASE) ? 1 : -1];
+static int s_mv_view_slots;
 
 /* Counts render_frame calls. What one call's pre-pass leaves for its later
  * passes carries this stamp (D3D12DrawRecord.pso, the TEX_CSUM_THREADS sums),
@@ -247,7 +295,10 @@ typedef struct {
                          * a later draw arrives with, and every draw re-uploads. */
     int used;           /* referenced this frame */
     u32 tov_lv;         /* holds the port's image in place of the guest's (rsx_texture_override.h): its
-                         * levels, the texture RGBA8 at the image's size; 0: the guest's own */
+                         * levels, the texture in tov_fmt at the image's size; 0: the guest's own */
+    u32 tov_fmt;        /* with tov_lv: the image's gpu_format (RGBA8, BC1-3) */
+    int tov_pack;       /* with tov_lv: the image came from the hook for every texture (a texture pack), so
+                         * it stays when the watched shapes' images change */
     float tov_scale;    /* with tov_lv: the image's size over the guest texture's, the larger of the two
                          * sides (the sprite-edge clamp's margin, render_frame) */
     int tov_redo;       /* the port's image changed: ask again at the next bind */
@@ -281,6 +332,10 @@ typedef struct {
     u64 code64;             /* the pipeline index's fingerprint: FNV-1a 64 of the words up to END */
     u32 start;              /* the transform program start it was decompiled at */
     u64 vs_key, vs4_key;    /* step P3S: K of vs's and vs4's texts, for the neutral manifest (0: none) */
+    gpu_shader vsm;         /* RSX_MV: its motion-vector twin (mv_vs), made at its first twin draw */
+    u8* vsm_code;           /* RSX_MV: a copy of the program's bytes for that; freed once made */
+    u32 vsm_len;
+    int vsm_bg;             /* RSX_MV_BG: 1 while the background builder compiles vsm (mvb_add, mvb_collect) */
 } VPVSEntry;
 /* The per-draw VS cache grows and never evicts. Draws record a slot index
  * (vs_idx) and PSO keys carry it, so a slot must keep meaning the same
@@ -316,8 +371,10 @@ typedef struct {
     u32 uvclamp;            /* 1 with the sprite-edge clamp (dr_uvclamp), else 0 (PSO key) */
     u32 vs4;                /* step V5: built in the clamp's vertex-shader form (kind 4) */
     u32 hdrv;               /* HDR: a scene program's clamp limit (dr_hdrv), float bits, or 0 (PSO key) */
+    u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
+    u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
-    int pending;            /* psj: in this frame's batch, pso not built yet */
+    int pending;            /* not built yet: 1 in this frame's batch (psj), 2 a twin in the background (mvb_add) */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */
 } VPFPEntry;
 /* Guest-FP PSO cache. 16 entries thrashed badly: this title needs far more
@@ -513,6 +570,7 @@ static u8* s_vf_wp = NULL;
  * virtual ones, in the chunk this frame writes in. */
 static struct {
     int valid; u32 epoch, fdesc, end, nsp;
+    u32 re, ce;                   /* the last span's copy: where its room ends (VF_GROW) and its VF_ONCE entry, or ~0 */
     u32 g0[16], g1[16], r0[16];   /* guest [g0,g1) copied to ring offset r0 */
     u32 ve[16];                   /* each span's VF_ONCE entry if copied here, or ~0 */
     u32 x[16];                    /* the records' x, slot by slot (a record holds it less s_vf_lo) */
@@ -523,7 +581,9 @@ static struct {
  * entry of an older stretch is empty. */
 #define VFO_SETS 256u
 #define VFO_WAYS 4u
-typedef struct { u32 g0, g1, r0, ep; } VFOEntry;
+/* re: where the room kept for the copy ends (ring offset): r0 + (g1 - g0)
+ * when it has none, more when VF_GROW left it room to grow into. */
+typedef struct { u32 g0, g1, r0, ep, re; } VFOEntry;
 static VFOEntry s_vfo[VFO_SETS][VFO_WAYS];
 static u8 s_vfo_rr[VFO_SETS];   /* the way a set's next entry replaces when all are this stretch's */
 static u32 s_vfo_ep = 1;
@@ -535,7 +595,7 @@ static u32 s_vfo_ep = 1;
 #define VFO_PWAYS 8u
 #define VFO_PAGES 16u
 static struct { u32 ep[VFO_PWAYS]; u16 e[VFO_PWAYS]; u8 rr; } s_vfop[VFO_PSETS];
-static u64 s_vfo_copied, s_vfo_reused;   /* span bytes, for VP_FETCH_STATS */
+static u64 s_vfo_copied, s_vfo_reused, s_vfo_grown;   /* span bytes, for VP_FETCH_STATS */
 /* Per 64 KB guest page, the stretch a span copy last read it in (vf_copy,
  * vpj_sync_write_hook). */
 static u32* s_vpg;
@@ -1095,6 +1155,29 @@ static u32 s_rc_swap_n;   /* the swap chain's images (swap_buffers_get) */
  * draws into nothing then (an image not acquired is not the core's). */
 static int s_rc_have_image;
 static void swap_follow(gpu_texture img);   /* (step VW, rsxc_hdr.inc) */
+/* RSX_FG (rsxc_fg.inc): each does nothing without it. */
+static int  fg_start(void);                 /* init_d3d12: -1 when the swap chain is lost */
+static void dlss_bg_start(void);            /* init_d3d12: RSX_DLSS_BG, NVIDIA's start on a thread (rsxc_dlss.inc) */
+#if defined(RC_FG_D3D12)
+static int  dlss_bg_sl_take(void);          /* ... Streamline's part: 0 none, 1 up, 2 it said no (waits for the thread) */
+static int  dlss_bg_sl_running(void);       /* ... the thread is running (either job) */
+static void dlss_bg_sl_idle(void);          /* ... waits for it */
+static int  dlss_bg_sl_pending(void);       /* ... on the thread, or ended and not taken */
+#endif
+static void fg_present_begin(int game_frame);   /* swap_present: before a Present, and the lock it is under */
+static void fg_present_end(void);               /* ... and after it */
+static void fg_resizing(void);              /* swap_resize: before ResizeBuffers or SetFullscreenState */
+static void fg_resized(void);               /* swap_resize: the buffers have a new size */
+static void fg_tick(void);                  /* rc_overlay_tick, between frames: the pacer's frame due now (RC_FG_VK) */
+static int  fg_wait_gpu(gpu_fence f, uint32_t ms);   /* gpu_fence_wait for batch_wait: RC_FG_VK shows its held
+                                                      * frame from inside it, when it falls due there */
+static void fg_unshown(void);               /* a frame that is not presented (RSX_FG_UNSHOWN, RC_FG_VK) */
+#ifndef RC_FG_SLOTS
+#define RC_FG_SLOTS 0                       /* command recorders of RSX_FG's own (RC_FG_VK's pacer) */
+#endif
+#ifndef RC_SWAP_IMAGES
+#define RC_SWAP_IMAGES FRAME_COUNT          /* the swap chain's images asked for by default (RSX_SWAP_IMAGES) */
+#endif
 static void rc_acquire(void)
 {
     gpu_texture img;

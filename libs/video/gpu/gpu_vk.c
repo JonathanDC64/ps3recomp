@@ -22,6 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__)
+#include <dlfcn.h>     /* an app's own Vulkan loader (gpu_vk_app_loader) */
+#include <pthread.h>
+#endif
 
 /* ---------------------------------------------------------------------------
  * Handle slots (gpu_d3d12.c's rules)
@@ -137,13 +141,22 @@ static VkExtensionProperties* inst_exts(const char* layer, uint32_t* n)
 
 /* The validation layer's messages (validation and performance) are printed
  * and counted: the tests fail on any. The loader's own (general) speak of
- * the machine's layers: only its errors are printed. */
+ * the machine's layers: only its errors are printed. One is printed and not
+ * counted: a layer older than VK_KHR_compute_shader_derivatives (turned on
+ * for FSR where the GPU has it) says it does not know it, which is the
+ * layer's age, not a fault (Ubuntu 24.04's 1.3.275 layer, with Mesa 25's
+ * lavapipe, which has it). */
 volatile uint32_t gpu_vk_n_validation_all;
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
                                                VkDebugUtilsMessageTypeFlagsEXT type,
                                                const VkDebugUtilsMessengerCallbackDataEXT* data, void* user)
 {
     gpu_vk_device* const dd = (gpu_vk_device*)user;
+    if (data && data->pMessage && !(sev & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) &&
+        strstr(data->pMessage, "VK_KHR_compute_shader_derivatives is not supported by this layer")) {
+        fprintf(stderr, "[VK] note: this validation layer predates VK_KHR_compute_shader_derivatives\n");
+        return VK_FALSE;
+    }
     if (type & (VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT)) {
         gpu_vk_add32(&dd->n_validation);
         gpu_vk_add32(&gpu_vk_n_validation_all);
@@ -167,14 +180,44 @@ static void messenger_info(gpu_vk_device* dd, VkDebugUtilsMessengerCreateInfoEXT
     mi->pUserData = dd;
 }
 
+#if defined(__APPLE__)
+/* A Mac app carries its own Vulkan loader, in Contents/Frameworks beside the
+ * program's Contents/MacOS. dlopen takes the @executable_path form, and the
+ * same string from SDL opens the same image. */
+#define GPU_VK_APP_LOADER "@executable_path/../Frameworks/libvulkan.1.dylib"
+static void* s_app_loader;   /* (stays loaded for the process) */
+static pthread_once_t s_app_loader_once = PTHREAD_ONCE_INIT;
+static void app_loader_open(void) { s_app_loader = dlopen(GPU_VK_APP_LOADER, RTLD_NOW | RTLD_LOCAL); }
+
+const char* gpu_vk_app_loader(void)
+{
+    pthread_once(&s_app_loader_once, app_loader_open);
+    return s_app_loader ? GPU_VK_APP_LOADER : NULL;
+}
+#endif
+
 static int volk_ready(void)
 {
     static int done = 0;   /* (the library stays loaded for the process) */
+#if defined(__APPLE__)
+    /* The app's own loader first. volk's own search names libvulkan.dylib
+     * alone, then /usr/local/lib and MoltenVK, none of which is in the app.
+     * Outside an app (a build folder) there is no such file and volk searches
+     * as before. */
+    if (!done && gpu_vk_app_loader()) {
+        PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(s_app_loader, "vkGetInstanceProcAddr");
+        if (gipa) {
+            volkInitializeCustom(gipa);
+            printf("[VK] the app's own Vulkan loader (Contents/Frameworks)\n");
+            done = 1;
+        }
+    }
+#endif
     if (!done && volkInitialize() == VK_SUCCESS) done = 1;
     return done;
 }
 
-static int instance_make(gpu_vk_device* dd, int validation)
+static int instance_make(gpu_vk_device* dd, int validation, uint32_t flags)
 {
     if (!volk_ready()) {
         printf("[VK] no Vulkan library\n");
@@ -204,6 +247,15 @@ static int instance_make(gpu_vk_device* dd, int validation)
         }
         dd->has_surface = platform != 0;
     }
+#if defined(__APPLE__)
+    /* A Mac's Vulkan drivers (MoltenVK, KosmicKrisp) are "portability"
+     * drivers: the loader lists them only to an instance that asks. */
+    const int portability = ext_has(ep, n, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    if (portability) list_add(&ext, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+#endif
+    /* NVIDIA's DLSS asks for this one (core since Vulkan 1.1, but NGX looks up the KHR names of its calls). */
+    if ((flags & GPU_DEVICE_NGX) && ext_has(ep, n, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+        list_add(&ext, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     if (dd->has_surface && ext_has(ep, n, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) {
         list_add(&ext, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
         dd->has_colorspace = 1;
@@ -280,6 +332,9 @@ static int instance_make(gpu_vk_device* dd, int validation)
     ci.pApplicationInfo = &app;
     ci.enabledExtensionCount = ext.n;
     ci.ppEnabledExtensionNames = ext.name;
+#if defined(__APPLE__)
+    if (portability) ci.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#endif
     if (validation) {
         ci.enabledLayerCount = 1;
         ci.ppEnabledLayerNames = &layer;
@@ -429,6 +484,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR asm1;
     VkPhysicalDeviceFaultFeaturesEXT afault;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT aua;
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR ader;   /* (NV's has the same fields) */
     memset(&a2, 0, sizeof a2);
     memset(&a11, 0, sizeof a11);
     memset(&a12, 0, sizeof a12);
@@ -439,6 +495,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     memset(&asm1, 0, sizeof asm1);
     memset(&afault, 0, sizeof afault);
     memset(&aua, 0, sizeof aua);
+    memset(&ader, 0, sizeof ader);
     a2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     a11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
     a12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -462,8 +519,32 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int e_host = ext_has(ep, n, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     const int e_cp = ext_has(ep, n, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     const int e_hdr = e_swap && ext_has(ep, n, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    /* (AMD's FidelityFX shaders sample in compute shaders: the KHR extension, or NVIDIA's older one) */
+    const int e_derk = ext_has(ep, n, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    const int e_der = e_derk || ext_has(ep, n, VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    ader.sType = e_derk ? VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR
+                        : VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_NV;
+    /* What NVIDIA's DLSS asks for on Vulkan (NGX's device extension list, measured on its 310.x runtime), on an
+     * NVIDIA device that lists them all; the renderer's own drawing uses none of them. */
+    static const char* const ngx_ext[] = {
+        "VK_NVX_binary_import", "VK_NVX_image_view_handle", VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
+    };
+    int e_ngx = (desc->flags & GPU_DEVICE_NGX) && dd->props.vendorID == 0x10DEu;
+#ifdef VK_NV_low_latency2
+    const int e_ll = e_pid && (desc->flags & GPU_DEVICE_LOW_LATENCY) && dd->props.vendorID == 0x10DEu &&
+                     ext_has(ep, n, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+#else
+    const int e_ll = 0;
+#endif
+    for (uint32_t i = 0; e_ngx && i < sizeof ngx_ext / sizeof ngx_ext[0]; i++)
+        e_ngx = ext_has(ep, n, ngx_ext[i]);
 #ifdef _WIN32
     const int e_fse = e_swap && dd->has_surface_caps2 && ext_has(ep, n, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+#endif
+#if defined(__APPLE__)
+    /* (a portability driver's device: made with the extension that says so, as Vulkan requires) */
+    const int e_port = ext_has(ep, n, "VK_KHR_portability_subset");
 #endif
     free(ep);
     {
@@ -478,6 +559,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
         CHAIN(e_sm1, asm1);
         CHAIN(e_fault, afault);
         CHAIN(e_ua, aua);
+        CHAIN(e_der, ader);
         vkGetPhysicalDeviceFeatures2(dd->phys, &a2);
     }
 
@@ -492,6 +574,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR sm1;
     VkPhysicalDeviceFaultFeaturesEXT fault;
     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT ua;
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR der;
     memset(&f2, 0, sizeof f2);
     memset(&f11, 0, sizeof f11);
     memset(&f12, 0, sizeof f12);
@@ -502,6 +585,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     memset(&sm1, 0, sizeof sm1);
     memset(&fault, 0, sizeof fault);
     memset(&ua, 0, sizeof ua);
+    memset(&der, 0, sizeof der);
     f2.sType = a2.sType;
     f11.sType = a11.sType;
     f12.sType = a12.sType;
@@ -512,6 +596,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     sm1.sType = asm1.sType;
     fault.sType = afault.sType;
     ua.sType = aua.sType;
+    der.sType = ader.sType;
     const VkPhysicalDeviceFeatures* const af = &a2.features;
     VkPhysicalDeviceFeatures* const ff = &f2.features;
 #define OPT(x, bit) ((x) && !(mask & (bit)))
@@ -528,6 +613,16 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     ff->shaderCullDistance = af->shaderCullDistance;
     ff->fragmentStoresAndAtomics = af->fragmentStoresAndAtomics;
     f11.shaderDrawParameters = a11.shaderDrawParameters;
+    /* What AMD's FidelityFX upscaler and frame generation use (rsxc_ffx.inc), where the device has it: 16-bit
+     * maths, wave64 on AMD (subgroup size control) and sampling in compute shaders. The renderer's own drawing does
+     * not use them. */
+    ff->shaderInt16 = af->shaderInt16;
+    f11.storageBuffer16BitAccess = a11.storageBuffer16BitAccess;
+    f11.uniformAndStorageBuffer16BitAccess = a11.uniformAndStorageBuffer16BitAccess;
+    f13.subgroupSizeControl = a13.subgroupSizeControl;
+    f13.computeFullSubgroups = a13.computeFullSubgroups;
+    der.computeDerivativeGroupQuads = ader.computeDerivativeGroupQuads;
+    der.computeDerivativeGroupLinear = ader.computeDerivativeGroupLinear;
     f12.timelineSemaphore = VK_TRUE;
     f12.descriptorBindingPartiallyBound = VK_TRUE;
     f12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
@@ -536,6 +631,8 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     f12.scalarBlockLayout = a12.scalarBlockLayout;
     f12.uniformBufferStandardLayout = a12.uniformBufferStandardLayout;
     f12.shaderFloat16 = a12.shaderFloat16;
+    if (e_ngx && !a12.bufferDeviceAddress) e_ngx = 0;
+    f12.bufferDeviceAddress = e_ngx ? VK_TRUE : VK_FALSE;   /* (NGX's, with VK_KHR_buffer_device_address) */
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
     f13.maintenance4 = a13.maintenance4;
@@ -550,6 +647,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int use_cp = e_cp && (desc->flags & GPU_DEVICE_BREADCRUMBS) && !(mask & GPU_CAP_BREADCRUMBS);
     const int use_host = e_host && !(mask & GPU_CAP_HOST_IMPORT);
     const int use_hdr = e_hdr && !(mask & GPU_CAP_HDR_METADATA);
+    const int use_ll = e_ll && pid.presentId && !(mask & GPU_CAP_LOW_LATENCY);   /* (it needs present ids) */
 
     name_list ext;
     memset(&ext, 0, sizeof ext);
@@ -583,21 +681,45 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
         list_add(&ext, VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
         CHAIN(1, ua);
     }
+    if (der.computeDerivativeGroupQuads || der.computeDerivativeGroupLinear) {
+        list_add(&ext, e_derk ? VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME
+                              : VK_NV_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+        CHAIN(1, der);
+    }
 #undef CHAIN
     if (use_host) list_add(&ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (use_cp) list_add(&ext, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (use_hdr) list_add(&ext, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+#ifdef VK_NV_low_latency2
+    if (use_ll) list_add(&ext, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+#endif
+    for (uint32_t i = 0; e_ngx && i < sizeof ngx_ext / sizeof ngx_ext[0]; i++) list_add(&ext, ngx_ext[i]);
 #ifdef _WIN32
     if (e_fse) list_add(&ext, VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
 #endif
+#if defined(__APPLE__)
+    if (e_port) list_add(&ext, "VK_KHR_portability_subset");
+    dd->has_portability = e_port ? 1u : 0u;
+#endif
 
-    const float prio = 1.0f;
+    /* A second queue of the family when it has one (GPU_CAP_QUEUE2: frame generation's presents) */
+    const float prio[2] = {1.0f, 1.0f};
+    uint32_t nfam = 0, nq = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties(dd->phys, &nfam, NULL);
+    if (dd->qfamily < nfam && !(mask & GPU_CAP_QUEUE2)) {
+        VkQueueFamilyProperties* const fp = (VkQueueFamilyProperties*)calloc(nfam, sizeof *fp);
+        if (fp) {
+            vkGetPhysicalDeviceQueueFamilyProperties(dd->phys, &nfam, fp);
+            if (fp[dd->qfamily].queueCount >= 2) nq = 2;
+            free(fp);
+        }
+    }
     VkDeviceQueueCreateInfo qi;
     memset(&qi, 0, sizeof qi);
     qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
     qi.queueFamilyIndex = dd->qfamily;
-    qi.queueCount = 1;
-    qi.pQueuePriorities = &prio;
+    qi.queueCount = nq;
+    qi.pQueuePriorities = prio;
     VkDeviceCreateInfo ci;
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -614,7 +736,13 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     }
     volkLoadDeviceTable(&dd->vk, dd->device);
     dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 0, &dd->queue);
+    if (nq >= 2) dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 1, &dd->queue2);
 
+    dd->has_ngx = e_ngx ? 1u : 0u;
+    memcpy(dd->dev_ext, ext.name, ext.n * sizeof ext.name[0]);
+    dd->n_dev_ext = ext.n;
+    if ((desc->flags & GPU_DEVICE_NGX) && dd->props.vendorID == 0x10DEu && !e_ngx)
+        printf("[VK] the device lacks what NVIDIA's DLSS needs on Vulkan (its extensions or bufferDeviceAddress)\n");
     dd->has_gs = ff->geometryShader;
     dd->has_depth_clamp = ff->depthClamp;
     dd->has_aniso = ff->samplerAnisotropy;
@@ -636,6 +764,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     dd->has_host_import = (uint32_t)use_host;
     dd->has_checkpoints = (uint32_t)use_cp;
     dd->has_hdr_meta = (uint32_t)use_hdr;
+    dd->has_low_latency = (uint32_t)use_ll;
 #ifdef _WIN32
     dd->has_fse = (uint32_t)e_fse;
 #endif
@@ -676,11 +805,17 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_surface) b |= GPU_CAP_TEARING;
     if (dd->has_swap_maint1) b |= GPU_CAP_PRESENT_MODE_SWITCH;
     if (dd->has_present_wait) b |= GPU_CAP_PRESENT_WAIT;
+    if (dd->queue2) b |= GPU_CAP_QUEUE2;
+    if (dd->has_low_latency && dd->ll_sem) b |= GPU_CAP_LOW_LATENCY;
     if (dd->has_colorspace) b |= GPU_CAP_HDR_SCRGB;
     if (dd->has_hdr_meta) b |= GPU_CAP_HDR_METADATA;
     if (dd->has_fault) b |= GPU_CAP_DEVICE_FAULT;
     if (dd->has_checkpoints) b |= GPU_CAP_BREADCRUMBS;
     if (dd->has_unused_att) b |= GPU_CAP_UNUSED_ATTACHMENTS;
+    /* A Mac's drivers keep no compiled code in the pipeline cache from run to
+     * run: the start's builds are kept for the draws instead. PS3_PSO_KEEP=0
+     * turns that off, 1 on for any driver (a test). */
+    if (env_u32("PS3_PSO_KEEP", dd->has_portability) != 0) b |= GPU_CAP_PIPELINES_KEPT;
     b &= ~mask;
     c->api = GPU_API_VULKAN;
     c->bits = b;
@@ -796,6 +931,8 @@ static void device_free(gpu_vk_device* dd)
             if (dd->init_ring[i].pool) dd->vk.vkDestroyCommandPool(dd->device, dd->init_ring[i].pool, NULL);
         if (dd->oneshot_pool) dd->vk.vkDestroyCommandPool(dd->device, dd->oneshot_pool, NULL);
         if (dd->timeline) dd->vk.vkDestroySemaphore(dd->device, dd->timeline, NULL);
+        if (dd->timeline2) dd->vk.vkDestroySemaphore(dd->device, dd->timeline2, NULL);
+        if (dd->ll_sem) dd->vk.vkDestroySemaphore(dd->device, dd->ll_sem, NULL);
         dd->vk.vkDestroyDevice(dd->device, NULL);
     }
     if (dd->messenger) vkDestroyDebugUtilsMessengerEXT(dd->instance, dd->messenger, NULL);
@@ -827,6 +964,7 @@ static void device_free(gpu_vk_device* dd)
     free(dd->marks);
     gpu_vk_mutex_fini(&dd->lock);
     gpu_vk_mutex_fini(&dd->qlock);
+    gpu_vk_mutex_fini(&dd->qlock2);
     gpu_vk_mutex_fini(&dd->pso_lock);
     free(dd);
 }
@@ -835,7 +973,7 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
 {
     uint32_t mask = desc->cap_mask | env_u32("RSX_VK_MASK", 0);
     if (!tables_init(dd)) return 0;
-    if (!instance_make(dd, env_u32("RSX_VK_VALIDATION", 0) == 1)) return 0;
+    if (!instance_make(dd, env_u32("RSX_VK_VALIDATION", 0) == 1, desc->flags)) return 0;
     if (!phys_pick(dd, desc)) return 0;
     vkGetPhysicalDeviceProperties(dd->phys, &dd->props);
     vkGetPhysicalDeviceMemoryProperties(dd->phys, &dd->mem);
@@ -902,6 +1040,10 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
         si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
         si.pNext = &ti;
         if (dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &dd->timeline) != VK_SUCCESS) return 0;
+        if (dd->queue2 && dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &dd->timeline2) != VK_SUCCESS)
+            dd->queue2 = VK_NULL_HANDLE;   /* (no second timeline: one queue) */
+        if (dd->has_low_latency && dd->vk.vkCreateSemaphore(dd->device, &si, NULL, &dd->ll_sem) != VK_SUCCESS)
+            dd->ll_sem = VK_NULL_HANDLE;   /* (no sleep: no GPU_CAP_LOW_LATENCY) */
     }
 
     /* A command pool and buffer per recorder (reset whole at each begin). */
@@ -1127,8 +1269,8 @@ static int gt_make(gpu_vk_device* dd)
     dd->gt_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
     dd->gt_ns_tick = (double)dd->props.limits.timestampPeriod;
     dd->gt_ok = 1;
-    fprintf(stderr, "[VK] RSX_GPU_TIMES=%d: GPU timestamps, %.3f ns a tick, %u bits\n", gpu_times_mode(),
-            dd->gt_ns_tick, bits);
+    fprintf(stderr, "[VK] GPU timestamps, %.3f ns a tick, %u bits (RSX_GPU_TIMES=%d, or a problem report's window)\n",
+            dd->gt_ns_tick, bits, gpu_times_mode());
     return 1;
 }
 
@@ -1203,7 +1345,7 @@ static gpu_cmd* vkb_cmd_begin(gpu_device* d, uint32_t slot)
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (dd->vk.vkBeginCommandBuffer(c->cb, &bi) != VK_SUCCESS) return NULL;
-    if (gpu_times_mode() && gt_make(dd)) {
+    if ((gpu_times_mode() || dd->gt_want) && gt_make(dd)) {
         gt_read(dd, c);
         dd->vk.vkCmdResetQueryPool(c->cb, c->gt_pool, 0, GPU_TIMES_MAX);
         dd->vk.vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c->gt_pool, 0);
@@ -1512,6 +1654,36 @@ static uint32_t mip_size(uint32_t v, uint32_t mip)
     return v ? v : 1u;
 }
 
+/* A copy's extent cut to both images (D3D12's copies are only ever asked inside them; Vulkan's swap chain can be
+ * made again at the window's new size at an acquire, before the renderer's resize, so a copy between a window-sized
+ * image and the window's image can meet two sizes, and one past an edge loses the device). Said once; 0 when nothing
+ * is left to copy. */
+static int copy_fits(VkExtent3D* e, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh, uint32_t dx, uint32_t dy,
+                     uint32_t dw, uint32_t dh)
+{
+    const uint32_t w0 = e->width, h0 = e->height;
+    uint32_t w = w0, h = h0;
+    if (sx >= sw || dx >= dw) w = 0;
+    else {
+        if (w > sw - sx) w = sw - sx;
+        if (w > dw - dx) w = dw - dx;
+    }
+    if (sy >= sh || dy >= dh) h = 0;
+    else {
+        if (h > sh - sy) h = sh - sy;
+        if (h > dh - dy) h = dh - dy;
+    }
+    if (w != w0 || h != h0) {
+        static int said;
+        if (!said++)
+            printf("[VK] a copy past an image's edge (%ux%u from %ux%u into %ux%u) was cut to fit\n", w0, h0, sw, sh,
+                   dw, dh);
+        e->width = w;
+        e->height = h;
+    }
+    return w && h;
+}
+
 void gpu_vk_rec_copy_texture(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, uint32_t x, uint32_t y, uint32_t z,
                              gpu_texture src, uint32_t src_sub, const gpu_box* box)
 {
@@ -1551,6 +1723,9 @@ void gpu_vk_rec_copy_texture(gpu_cmd* c, gpu_texture dst, uint32_t dst_sub, uint
     r.dstOffset.x = (int32_t)x;
     r.dstOffset.y = (int32_t)y;
     r.dstOffset.z = (int32_t)z;
+    if (!copy_fits(&r.extent, (uint32_t)r.srcOffset.x, (uint32_t)r.srcOffset.y, mip_size(st->width, smip),
+                   mip_size(st->height, smip), x, y, mip_size(dt->width, dmip), mip_size(dt->height, dmip)))
+        return;
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
     ci.srcImage = st->image;
@@ -1568,9 +1743,11 @@ void gpu_vk_rec_copy_whole(gpu_cmd* c, gpu_texture dst, gpu_texture src)
 {
     const uint32_t di = GPU_HANDLE_INDEX(dst.id), si = GPU_HANDLE_INDEX(src.id);
     const gpu_vk_tex* const st = &c->tex[si];
+    const gpu_vk_tex* const dt = &c->tex[di];
     VkImageCopy2 r[16];
     VkCopyImageInfo2 ci;
     uint32_t n = st->mips < 16 ? st->mips : 16u;
+    if (n > dt->mips) n = dt->mips;   /* (both the same in every copy asked: cut to both, as copy_fits) */
     gpu_vk_tex_touch(c, di);
     gpu_vk_tex_touch(c, si);
     memset(r, 0, sizeof r);
@@ -1578,11 +1755,14 @@ void gpu_vk_rec_copy_whole(gpu_cmd* c, gpu_texture dst, gpu_texture src)
         r[m].sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
         r[m].srcSubresource.aspectMask = st->aspect;
         r[m].srcSubresource.mipLevel = m;
-        r[m].srcSubresource.layerCount = st->layers;
+        r[m].srcSubresource.layerCount = st->layers < dt->layers ? st->layers : dt->layers;
         r[m].dstSubresource = r[m].srcSubresource;
         r[m].extent.width = mip_size(st->width, m);
         r[m].extent.height = mip_size(st->height, m);
         r[m].extent.depth = 1;
+        if (!copy_fits(&r[m].extent, 0, 0, mip_size(st->width, m), mip_size(st->height, m), 0, 0,
+                       mip_size(dt->width, m), mip_size(dt->height, m)))
+            return;
     }
     memset(&ci, 0, sizeof ci);
     ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
@@ -1799,16 +1979,83 @@ void gpu_vk_rec_barriers(gpu_cmd* c, uint32_t n, const gpu_barrier* list)
  * Submitting, the timeline
  * -------------------------------------------------------------------------*/
 
+/* GPU_CAP_LOW_LATENCY: the submit tagged with the frame it works for (GPU_LATENCY_SUBMIT_ID), as Reflex asks. */
+#ifdef VK_NV_low_latency2
+#define LL_SUBMIT_ID(dd, si)                                                     \
+    VkLatencySubmissionPresentIdNV llp;                                          \
+    if ((dd)->ll_submit_id) {                                                    \
+        memset(&llp, 0, sizeof llp);                                             \
+        llp.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;          \
+        llp.presentID = (dd)->ll_submit_id;                                      \
+        (si).pNext = &llp;                                                       \
+    }
+#else
+#define LL_SUBMIT_ID(dd, si)
+#endif
+
+/* how->wait: a wait for a fence of either timeline, at the top of the work. */
+static void submit_wait(gpu_vk_device* dd, gpu_fence f, VkSemaphoreSubmitInfo* wait, uint32_t* nwait)
+{
+    if (!f) return;
+    memset(&wait[*nwait], 0, sizeof wait[*nwait]);
+    wait[*nwait].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait[*nwait].semaphore = (f & GPU_FENCE_QUEUE2) ? dd->timeline2 : dd->timeline;
+    wait[*nwait].value = f & ~GPU_FENCE_QUEUE2;
+    wait[*nwait].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    (*nwait)++;
+}
+
+/* GPU_CAP_QUEUE2's submits: their own timeline, no first layouts (the textures they touch were used on the first
+ * queue before), the fence with GPU_FENCE_QUEUE2. */
+static gpu_fence submit_q2(gpu_vk_device* dd, gpu_cmd* const* cmds, uint32_t n, const gpu_submit_desc* how)
+{
+    VkCommandBufferSubmitInfo cbi[8];
+    VkSemaphoreSubmitInfo wait[3], sig[3];
+    uint32_t nwait = 0, nsig = 0;
+    if (n > 8) return 0;
+    memset(cbi, 0, sizeof cbi);
+    for (uint32_t i = 0; i < n; i++) {
+        cbi[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbi[i].commandBuffer = cmds[i]->cb;
+    }
+    memset(wait, 0, sizeof wait);
+    memset(sig, 0, sizeof sig);
+    gpu_vk_lock(&dd->qlock2);
+    const uint64_t value = ++dd->timeline2_value;
+    gpu_vk_swap_submit_sems(dd, how, wait, &nwait, sig, &nsig);
+    submit_wait(dd, how->wait, wait, &nwait);
+    sig[nsig].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    sig[nsig].semaphore = dd->timeline2;
+    sig[nsig].value = value;
+    sig[nsig].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    nsig++;
+    VkSubmitInfo2 si;
+    memset(&si, 0, sizeof si);
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.waitSemaphoreInfoCount = nwait;
+    si.pWaitSemaphoreInfos = wait;
+    si.commandBufferInfoCount = n;
+    si.pCommandBufferInfos = cbi;
+    si.signalSemaphoreInfoCount = nsig;
+    si.pSignalSemaphoreInfos = sig;
+    LL_SUBMIT_ID(dd, si);
+    const VkResult r = dd->vk.vkQueueSubmit2(dd->queue2, 1, &si, VK_NULL_HANDLE);
+    gpu_vk_unlock(&dd->qlock2);
+    if (r != VK_SUCCESS) gpu_vk_lost_note(dd, r);
+    return value | GPU_FENCE_QUEUE2;
+}
+
 /* Every submit signals the timeline (the new textures' first layouts and
  * deferred frees go by it); a fence is handed back only when asked. The new
  * textures' first layouts run first. */
 static gpu_fence vkb_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, const gpu_submit_desc* how)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
+    if (how && how->queue == 1 && dd->queue2) return submit_q2(dd, cmds, n, how);
     VkCommandBufferSubmitInfo stack[33];
     VkCommandBufferSubmitInfo* cbi = n + 1 <= 33 ? stack
                                                  : (VkCommandBufferSubmitInfo*)malloc((n + 1) * sizeof *cbi);
-    VkSemaphoreSubmitInfo wait[2], sig[3];
+    VkSemaphoreSubmitInfo wait[3], sig[3];
     uint32_t nwait = 0, nsig = 0, k = 0;
     if (!cbi) return 0;
     gpu_vk_lock(&dd->qlock);
@@ -1826,6 +2073,7 @@ static gpu_fence vkb_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, con
     memset(wait, 0, sizeof wait);
     memset(sig, 0, sizeof sig);
     gpu_vk_swap_submit_sems(dd, how, wait, &nwait, sig, &nsig);
+    if (how) submit_wait(dd, how->wait, wait, &nwait);
     sig[nsig].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     sig[nsig].semaphore = dd->timeline;
     sig[nsig].value = value;
@@ -1840,6 +2088,7 @@ static gpu_fence vkb_submit(gpu_device* d, gpu_cmd* const* cmds, uint32_t n, con
     si.pCommandBufferInfos = cbi;
     si.signalSemaphoreInfoCount = nsig;
     si.pSignalSemaphoreInfos = sig;
+    LL_SUBMIT_ID(dd, si);
     const VkResult r = dd->vk.vkQueueSubmit2(dd->queue, 1, &si, VK_NULL_HANDLE);
     gpu_vk_unlock(&dd->qlock);
     if (cbi != stack) free(cbi);
@@ -1928,12 +2177,18 @@ static uint64_t vkb_fence_completed(gpu_device* d)
 static int vkb_fence_wait(gpu_device* d, gpu_fence f, uint32_t timeout_ms)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
-    if (vkb_fence_completed(d) >= f) return 0;
+    const int q2 = (f & GPU_FENCE_QUEUE2) != 0;
+    if (q2) {
+        if (!dd->timeline2 || dd->lost) return 0;
+        f &= ~GPU_FENCE_QUEUE2;
+    } else if (vkb_fence_completed(d) >= f) {
+        return 0;
+    }
     VkSemaphoreWaitInfo wi;
     memset(&wi, 0, sizeof wi);
     wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
     wi.semaphoreCount = 1;
-    wi.pSemaphores = &dd->timeline;
+    wi.pSemaphores = q2 ? &dd->timeline2 : &dd->timeline;
     wi.pValues = &f;
     const VkResult r = dd->vk.vkWaitSemaphores(dd->device, &wi, (uint64_t)timeout_ms * 1000000ull);
     if (r == VK_SUCCESS) return 0;
@@ -1949,6 +2204,13 @@ static void vkb_wait_idle(gpu_device* d)
     const gpu_fence f = vkb_signal(d);
     while (vkb_fence_wait(d, f, 2000))
         if (dd->lost) break;
+    if (dd->queue2) {   /* (GPU_CAP_QUEUE2: its work as well) */
+        gpu_vk_lock(&dd->qlock2);
+        const uint64_t v2 = dd->timeline2_value;
+        gpu_vk_unlock(&dd->qlock2);
+        while (v2 && vkb_fence_wait(d, v2 | GPU_FENCE_QUEUE2, 2000))
+            if (dd->lost) break;
+    }
     gpu_vk_defer_collect(dd, 0);
     if (dd->gt_ok)
         for (uint32_t i = 0; i < dd->nslots; i++) gt_read(dd, &dd->slot[i]);
@@ -1959,6 +2221,12 @@ static uint64_t vkb_gpu_ns(gpu_device* d, uint64_t* n)
     gpu_vk_device* const dd = GPU_VK_DEV(d);
     if (n) *n = dd->gt.n;
     return dd->gt.ns;
+}
+
+/* The timestamps on for a problem report's window (times_on), beside RSX_GPU_TIMES. */
+static void vkb_times_on(gpu_device* d, int on)
+{
+    GPU_VK_DEV(d)->gt_want = on != 0;
 }
 
 VkCommandBuffer gpu_vk_oneshot_begin(gpu_vk_device* dd)
@@ -2077,7 +2345,14 @@ static void* vkb_native(gpu_device* d, uint32_t kind, uint64_t handle)
     case GPU_NATIVE_QUEUE:    return (void*)dd->queue;
     case GPU_NATIVE_ADAPTER:  return (void*)dd->phys;
     case GPU_NATIVE_INSTANCE: return (void*)dd->instance;
-    case GPU_NATIVE_CMD:      return handle ? (void*)((gpu_cmd*)(uintptr_t)handle)->cb : NULL;
+    case GPU_NATIVE_PROC:     return (void*)vkGetDeviceProcAddr;
+    case GPU_NATIVE_CMD: {   /* (borrowed to record into: the pass ended and the held barriers sent first) */
+        gpu_cmd* const c = (gpu_cmd*)(uintptr_t)handle;
+        if (!c) return NULL;
+        gpu_vk__close(c);
+        gpu_vk__sync(c);
+        return (void*)c->cb;
+    }
     case GPU_NATIVE_BUFFER:
         return gpu_vk_slot_valid(&dd->buf_slots, id) ? (void*)(uintptr_t)dd->buf_vk[i] : NULL;
     case GPU_NATIVE_TEXTURE:
@@ -2092,6 +2367,30 @@ static void* vkb_native(gpu_device* d, uint32_t kind, uint64_t handle)
         if (handle && handle <= dd->npso) p = dd->pso[handle - 1u].p;
         gpu_vk_unlock(&dd->pso_lock);
         return (void*)(uintptr_t)p;
+    }
+    case GPU_NATIVE_VIEW: {   /* (a table's kind of view, at the first mip and layer: a color image's is plain) */
+        VkImageView iv = VK_NULL_HANDLE;
+        gpu_view_desc vd;
+        memset(&vd, 0, sizeof vd);
+        vd.texture.id = id;
+        vd.kind = GPU_VIEW_SRV;
+        vd.dim = GPU_DIM_2D;
+        vd.mips = 1;
+        gpu_vk_lock(&dd->lock);
+        if (gpu_vk_slot_valid(&dd->tex_slots, id)) {
+            const uint32_t v = gpu_vk_view_find(dd, &vd, GPU_VIEW_SRV);
+            if (v) iv = dd->view[v - 1].iv;
+        }
+        gpu_vk_unlock(&dd->lock);
+        return (void*)(uintptr_t)iv;
+    }
+    case GPU_NATIVE_FORMAT:
+        return gpu_vk_slot_valid(&dd->tex_slots, id) ? (void*)(uintptr_t)dd->tex[i].vkfmt : NULL;
+    case GPU_NATIVE_EXTENSION: {
+        const char* const name = (const char*)(uintptr_t)handle;
+        for (uint32_t k = 0; name && k < dd->n_dev_ext; k++)
+            if (!strcmp(dd->dev_ext[k], name)) return (void*)dd->dev_ext[k];
+        return NULL;
     }
     default:                  return NULL;
     }
@@ -2131,6 +2430,8 @@ static void* vkb_native(gpu_device* d, uint32_t kind, uint64_t handle)
 #define vkb_swap_stats           gpu_vk_swap_stats
 #define vkb_swap_hdr             gpu_vk_swap_hdr
 #define vkb_swap_hdr_offered     gpu_vk_swap_hdr_offered
+#define vkb_swap_latency         gpu_vk_swap_latency
+#define vkb_swap_images          gpu_vk_swap_images
 
 #define VKB_VT_INIT(name, form, ret, params, args) vkb_##name,
 static const gpu_vt k_vk_vt = { GPU_VT_FUNCS(VKB_VT_INIT) };
@@ -2149,6 +2450,7 @@ gpu_device* gpu_vk_create(const gpu_device_desc* desc)
     if (!dd) return NULL;
     gpu_vk_mutex_init(&dd->lock);
     gpu_vk_mutex_init(&dd->qlock);
+    gpu_vk_mutex_init(&dd->qlock2);
     gpu_vk_mutex_init(&dd->pso_lock);
     dd->base.vt = &k_vk_vt;
     dd->flags = desc->flags;

@@ -28,6 +28,8 @@ static Shape s_shapes[RSX_TEXTURE_OVERRIDE_SHAPES];
 static volatile long s_count;       /* shapes in use (a removed one stays, with no hook) */
 static volatile long s_lock;        /* the table's writers and the renderer's ask */
 static volatile long s_epoch = 1;
+static rsx_texture_override_fn volatile s_any;   /* the hook for every other texture (a texture pack) */
+static void* volatile s_any_user;
 
 static void lock(void)
 {
@@ -70,6 +72,14 @@ int rsx_texture_override_watch(uint32_t width, uint32_t height, uint32_t fmt, rs
     return ok || !fn;
 }
 
+void rsx_texture_override_any(rsx_texture_override_fn fn, void* user)
+{
+    lock();
+    s_any = fn;
+    s_any_user = user;
+    unlock();
+}
+
 void rsx_texture_override_changed(void)
 {
     TOV_INC(&s_epoch);
@@ -106,16 +116,36 @@ int rsx_texture_override_watched(uint32_t width, uint32_t height, uint32_t fmt)
     return find(width, height, fmt, &user) != NULL;
 }
 
+/* One hook's answer: 1 with a usable image in *out, else 0. */
+static int ask_one(rsx_texture_override_fn fn, void* user, const uint8_t* guest, uint32_t bytes, uint32_t width,
+                   uint32_t height, uint32_t fmt, rsx_texture_override_image* out)
+{
+    out->rgba = NULL;
+    out->width = out->height = out->levels = 0;
+    out->format = RSX_TEXTURE_OVERRIDE_RGBA8;
+    if (!fn(user, guest, bytes, width, height, fmt, out)) return 0;
+    if (out->format > RSX_TEXTURE_OVERRIDE_BC3) return 0;
+    if (!out->rgba || !out->width || !out->height) return 0;
+    if (!out->levels) out->levels = 1;
+    return 1;
+}
+
 int rsx_texture_override_ask(const uint8_t* guest, uint32_t bytes, uint32_t width, uint32_t height, uint32_t fmt,
                              rsx_texture_override_image* out)
 {
     void* user;
     const rsx_texture_override_fn fn = find(width, height, fmt, &user);
-    if (!fn) return -1;
-    out->rgba = NULL;
-    out->width = out->height = out->levels = 0;
-    if (!fn(user, guest, bytes, width, height, fmt, out)) return 0;
-    if (!out->rgba || !out->width || !out->height) return 0;
-    if (!out->levels) out->levels = 1;
-    return 1;
+    if (fn && ask_one(fn, user, guest, bytes, width, height, fmt, out)) return 1;
+    /* Not a watched shape, or its hook keeps the guest's (another texture of the same shape): the hook for every
+     * texture. (One read when there is none: the usual case, no lock.) */
+    rsx_texture_override_fn any = NULL;
+    void* any_user = NULL;
+    if (s_any) {
+        lock();
+        any = s_any;
+        any_user = s_any_user;
+        unlock();
+    }
+    if (any && ask_one(any, any_user, guest, bytes, width, height, fmt, out)) return 2;
+    return fn || any ? 0 : -1;
 }

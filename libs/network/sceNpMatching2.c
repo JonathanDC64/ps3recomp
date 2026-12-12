@@ -167,6 +167,7 @@ typedef struct {
     u32 def_cb, def_arg;   /* default request opt param */
     m2_room room;
     u64 kicked_from;       /* the room this member was last kicked out of (0: none) */
+    u64 lost_from;         /* the room it was in when its connection was lost (0: none) */
 } m2_ctx;
 
 static int    s_init;
@@ -895,9 +896,17 @@ s32 sceNpMatching2RegisterLobbyMessageCallback(u16 ctxId, u32 cb, u32 arg)
     if (!c->started || !np_psnr_connected())                                \
         return (s32)SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE;
 
+/* The answers made here, with no server: a hosted join that connects in the background (np_psnr_background) has a
+ * started context before its connection is up, and the title asks for these first. */
+#define REQUIRE_STARTED_LOCAL(c, ctxId)                                     \
+    m2_ctx* c = ctx_get(ctxId);                                             \
+    if (!c) return (s32)SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND;           \
+    if (!c->started || (!np_psnr_connected() && !np_psnr_background()))     \
+        return (s32)SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE;
+
 s32 sceNpMatching2GetServerIdListLocal(u16 ctxId, u32 serverId, u32 maxNum)
 {
-    REQUIRE_STARTED(c, ctxId);
+    REQUIRE_STARTED_LOCAL(c, ctxId);
     if (serverId && maxNum) vm_write16(serverId, SERVER_ID);
     return 1;   /* the number of servers */
 }
@@ -905,7 +914,7 @@ s32 sceNpMatching2GetServerIdListLocal(u16 ctxId, u32 serverId, u32 maxNum)
 /* request { u16 serverId } -> SceNpMatching2GetServerInfoResponse { u16 serverId; u8 status; u8 pad } */
 s32 sceNpMatching2GetServerInfo(u16 ctxId, u32 req, u32 opt, u32 reqId)
 {
-    REQUIRE_STARTED(c, ctxId);
+    REQUIRE_STARTED_LOCAL(c, ctxId);
     (void)req;
     rb_t img = {0};
     u32 o = rb_alloc(&img, 4, 4);
@@ -916,14 +925,14 @@ s32 sceNpMatching2GetServerInfo(u16 ctxId, u32 req, u32 opt, u32 reqId)
 
 s32 sceNpMatching2CreateServerContext(u16 ctxId, u32 req, u32 opt, u32 reqId)
 {
-    REQUIRE_STARTED(c, ctxId);
+    REQUIRE_STARTED_LOCAL(c, ctxId);
     (void)req;
     return answer_now(op_new(c, ctxId, EV_CreateServerContext, opt, reqId), 0, NULL);
 }
 
 s32 sceNpMatching2DeleteServerContext(u16 ctxId, u32 req, u32 opt, u32 reqId)
 {
-    REQUIRE_STARTED(c, ctxId);
+    REQUIRE_STARTED_LOCAL(c, ctxId);
     (void)req;
     return answer_now(op_new(c, ctxId, EV_DeleteServerContext, opt, reqId), 0, NULL);
 }
@@ -933,7 +942,7 @@ s32 sceNpMatching2DeleteServerContext(u16 ctxId, u32 req, u32 opt, u32 reqId)
  *   curNumOfRoom, curNumOfTotalRoomMember, withEntitlementId u8 + pad, entitlementId[32]) */
 s32 sceNpMatching2GetWorldInfoList(u16 ctxId, u32 req, u32 opt, u32 reqId)
 {
-    REQUIRE_STARTED(c, ctxId);
+    REQUIRE_STARTED_LOCAL(c, ctxId);
     (void)req;
     rb_t img = {0};
     u32 o = rb_alloc(&img, 8, 4);
@@ -1188,8 +1197,22 @@ static void on_done(void* user, const psnr_msg* m)
         /* Only the room it asked to leave. A leave of a room it isn't in (the
          * server answers "not in the room") mustn't take down the room it is
          * in now: its members' connections would go dead under the title. */
-        if (c->room.in && c->room.id == op->room)
+        if (c->room.in && c->room.id == op->room) {
+            /* No answer came: the connection was lost first (np_psnr fails
+             * what was waiting with a reply of type 0). The server let this
+             * member go when that connection closed, so the leave is done.
+             * Answered as an error, the title asks again (Demon's Souls: every
+             * 15 s, each time with a "session has ended" box), and with the
+             * room gone here the next one went to the server, which wasn't
+             * there, and failed too, for as long as the game ran. */
+            if (!m->type) {
+                err = 0;
+                c->lost_from = op->room;
+                printf("[sceNpMatching2] room %llu: left (its connection was lost before the answer)\n",
+                       (unsigned long long)op->room);
+            }
             room_gone(c);
+        }
     }
     answer(op, err, img.len ? &img : NULL);
     if (op->event == EV_SetRoomDataInternal && !err && c && c->room.in)
@@ -1222,11 +1245,28 @@ s32 sceNpMatching2LeaveRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
     if (lost && lost->started && req && lost->room.in && lost->room.conn != np_psnr_connection()) {
         printf("[sceNpMatching2] room %llu: out of it already (its connection was lost)\n",
                (unsigned long long)lost->room.id);
+        lost->lost_from = lost->room.id;
         m2_op* op = op_new(lost, ctxId, EV_LeaveRoom, opt, reqId);
         rb_t img = {0};
         u32 o = rb_alloc(&img, 8, 8);   /* SceNpMatching2LeaveRoomResponse { u64 roomId } */
         rb_64(&img, o, lost->room.id);
         room_gone(lost);
+        answer(op, 0, &img);
+        rb_free(&img);
+        free(op);
+        return CELL_OK;
+    }
+    /* The room it was in when its connection was lost, asked again: out of it
+     * already, with a connection or not (the title may ask again before the
+     * first leave's answer, or after an error it got for it). */
+    if (lost && lost->started && req && lost->lost_from && vm_read64(req) == lost->lost_from &&
+        !(lost->room.in && lost->room.id == lost->lost_from)) {
+        printf("[sceNpMatching2] room %llu: out of it already (its connection was lost)\n",
+               (unsigned long long)lost->lost_from);
+        m2_op* op = op_new(lost, ctxId, EV_LeaveRoom, opt, reqId);
+        rb_t img = {0};
+        u32 o = rb_alloc(&img, 8, 8);   /* SceNpMatching2LeaveRoomResponse { u64 roomId } */
+        rb_64(&img, o, lost->lost_from);
         answer(op, 0, &img);
         rb_free(&img);
         free(op);
@@ -1251,6 +1291,8 @@ s32 sceNpMatching2LeaveRoom(u16 ctxId, u32 req, u32 opt, u32 reqId)
         free(op);
         return CELL_OK;
     }
+    if (c->room.in && c->room.id == room && room == c->lost_from)
+        c->lost_from = 0;   /* (in that room again: its leave is the server's to answer) */
     u8 body[8];
     psnr_put64(body, room);
     m2_op* op = op_new(c, ctxId, EV_LeaveRoom, opt, reqId);

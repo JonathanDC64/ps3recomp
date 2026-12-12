@@ -27,6 +27,7 @@ uint32_t ppu_vm_size;
 sys_event_queue_info g_sys_event_queues[SYS_EVENT_QUEUE_MAX];
 unsigned long long ps3_qpc_us(void) { return 0; }
 void ppu_log_host_chain(const char* tag) { (void)tag; }
+int spu_lockline_poll_park(void) { return 0; }
 
 static int failures;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); failures++; } } while (0)

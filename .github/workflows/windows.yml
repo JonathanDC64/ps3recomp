@@ -91,7 +91,7 @@ jobs:
             "https://github.com/mozilla/sccache/releases/download/$SCCACHE_VERSION/sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc.zip"
           [ "$(stat -c %s sccache.zip)" = "$SCCACHE_ARCHIVE_SIZE" ] || { echo "::error::sccache.zip has the wrong size"; exit 1; }
           echo "$SCCACHE_ARCHIVE_SHA256  sccache.zip" | sha256sum -c -
-          unzip -q sccache.zip
+          python -m zipfile -e sccache.zip .   # (newer Windows images have no unzip)
           d="$RUNNER_TEMP/sccache-$SCCACHE_VERSION-x86_64-pc-windows-msvc"
           [ -f "$d/sccache.exe" ] || { echo "::error::no sccache.exe in the archive"; exit 1; }
           echo "$d" >> "$GITHUB_PATH"
@@ -167,6 +167,25 @@ jobs:
         if: ${{ !cancelled() && steps.py.outcome == 'success' }}
         run: python tools/check_ppu_scaffold.py
 
+      # Patch files for the running program (runtime/patch/ppu_patch.cpp, docs/PATCHES.md): the key, every write
+      # type, what is left out.
+      - name: Run the patch file test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W3 /WX /EHsc /std:c++17 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_ppu_patch.exe runtime/patch/ppu_patch.cpp runtime/patch/tests/test_ppu_patch.cpp
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_ppu_patch.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # cellAudio's peak limiter on the finished mix (libs/audio/audio_limit.h), alone.
+      - name: Run the audio limiter test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_audio_limit.exe libs/audio/tests/test_audio_limit.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_audio_limit.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # Linux and macOS have run these since they were written; Windows never
       # did. That gap let a broken xswd case sit red on both POSIX runners
       # while Windows reported green, which is exactly the wrong way round for
@@ -184,6 +203,11 @@ jobs:
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS '-msse4.1' /I include /I runtime/spu /Fe:test_spu_simd_paths.exe runtime/spu/tests/test_spu_simd_paths.c
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_spu_simd_paths.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # The synth's native blocks against the lifted statements.
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS '-msse4.1' /I include /I runtime/spu /Fe:test_spu_synth_hook.exe runtime/spu/tests/test_spu_synth_hook.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_spu_synth_hook.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # libnet over host sockets (PS3_NET_ONLINE), end to end on loopback: every
@@ -228,6 +252,18 @@ jobs:
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I third_party/mbedtls/include /Fe:test_http_loopback.exe libs/network/tests/test_http_loopback.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c mbedtls.lib ws2_32.lib
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_http_loopback.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # cellHttp with a transaction closed from another thread while a call
+      # waits on its connection (an abort, close all, destroying the client,
+      # End), over TCP and TLS: the wait ends at once, and nothing is freed
+      # under it.
+      - name: Run the cellHttp abort test
+        if: ${{ !cancelled() && steps.mbedtls.outcome == 'success' }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I third_party/mbedtls/include /Fe:test_http_abort.exe libs/network/tests/test_http_abort.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c mbedtls.lib ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_http_abort.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # The sign-in to a server that has one: the key, the challenge and its
@@ -295,13 +331,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # A game one player hosts: the room server in the host's own process
-      # against the real client, and the invite code.
+      # against the real client, its introductions and UDP players, and the
+      # invite codes.
       - name: Run the hosted rooms test
         if: ${{ !cancelled() }}
         run: |
-          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_psnr_host.exe libs/network/tests/test_psnr_host.c ws2_32.lib
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_psnr_host.exe libs/network/tests/test_psnr_host.c third_party/monocypher/monocypher.c ws2_32.lib
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_psnr_host.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # The reliable layer over UDP for a punched path (loss, reordering,
+      # copies, large messages, keepalives) and the introductions' packets.
+      - name: Run the session layer test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_psnr_rudp.exe libs/network/tests/test_psnr_rudp.c third_party/monocypher/monocypher.c ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_psnr_rudp.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # A room code's join through simulated routers: the NAT matrix.
+      - name: Run the NAT matrix test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_psnr_punch.exe libs/network/tests/test_psnr_punch.c third_party/monocypher/monocypher.c ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_psnr_punch.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
@@ -366,6 +422,16 @@ jobs:
           .\test_vfs_path.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # A mod's file whatever the case of its folder and file names: nothing to find on Windows (its names are
+      # not case-sensitive), the test only builds and says so.
+      - name: Run the mod file case test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_vfs_any_case.exe libs/filesystem/tests/test_vfs_any_case.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_vfs_any_case.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # A save file that another program holds (a virus scanner or a sync
       # client reading it the moment it is written): the swap of its temp file
       # waits the hold out, a longer one gets the file written in place, and a
@@ -388,6 +454,26 @@ jobs:
           .\test_pad_stick.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # PAD_MAP's rules (pad_map.h): several host buttons for one of the game's, "none", and the buttons some pads
+      # have beyond the PS3's (paddles, misc, touchpad).
+      - name: Run the button mapping test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I libs/input /Fe:test_pad_map.exe libs/input/tests/test_pad_map.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_pad_map.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # SDL3's gamepads in the player slots (pad_sdl3_slots.h), against stand-ins for SDL: a pad keeps its slot while
+      # others come and go, a fifth waits for one, and a pad that fails to open is tried again.
+      - name: Run the SDL3 slot test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /UNDEBUG /I libs/input /Fe:test_pad_sdl3_slots.exe libs/input/tests/test_pad_sdl3_slots.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_pad_sdl3_slots.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # sync_stress has always been the Windows-native suite; now that its
       # source also builds on POSIX through the shim, this is what proves the
       # shared source still means the same thing here.
@@ -399,6 +485,18 @@ jobs:
           cmake --build build-sync-stress
           if ($LASTEXITCODE -ne 0) { exit 1 }
           ctest --test-dir build-sync-stress --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # The pinned SDL3 (cmake/sdl3_dep.cmake) builds with this toolchain and starts its gamepad subsystem.
+      # Nothing in the runtime uses it yet; the input moves to it next (the port's docs/173).
+      - name: Build and run the SDL3 smoke test
+        if: ${{ !cancelled() }}
+        run: |
+          cmake -S tests/sdl3_smoke -B build-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build build-sdl3
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          ctest --test-dir build-sdl3 --output-on-failure -V
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # runtime/platform/plat.h's threads, events and mutex, and the SPU async

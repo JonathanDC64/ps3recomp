@@ -53,6 +53,7 @@ static void frame_cmd_begin(u32 slot)
 static void frame_cmd_submit(void)
 {
     gpu_submit_desc how;
+    memset(&how, 0, sizeof how);
     how.swapchain = s_rc_swap;
     how.flags = GPU_SUBMIT_ACQUIRE_WAIT | GPU_SUBMIT_PRESENT_SIGNAL;
     gpu_cmd_end(s_rc_dev, s_rc_cmd);
@@ -190,10 +191,11 @@ static int init_d3d12(u32 width, u32 height)
         memset(&dd, 0, sizeof dd);
         if (rc_be_breadcrumbs()) dd.flags |= GPU_DEVICE_BREADCRUMBS;
         if (getenv("CELLMARK_IGPU")) dd.flags |= GPU_DEVICE_LOW_POWER;
-        dd.cmd_slots = 2 * FRAME_COUNT;   /* (step VM: the overlay's, RC_OVERLAY_SLOT on) */
+        dd.cmd_slots = 2 * FRAME_COUNT + RC_FG_SLOTS;   /* (step VM: the overlay's, RC_OVERLAY_SLOT on; then RSX_FG's pacer's) */
         s_rc_dev = rc_be_create(&dd);
         if (!start_step("device", s_rc_dev != NULL)) return -1;
     }
+    dlss_bg_start();   /* (RSX_DLSS_BG: NVIDIA's start begins now and overlaps the rest of the game's start) */
     rc_forms_pick();
 
     pso_lib_open();
@@ -214,11 +216,23 @@ static int init_d3d12(u32 width, u32 height)
         sd.width = width;
         sd.height = height;
         sd.format = GPU_FORMAT_R8G8B8A8_UNORM;
-        sd.buffers = FRAME_COUNT;
+        /* RSX_SWAP_IMAGES (2 or 3; the instance file's RC_SWAP_IMAGES by
+         * default): a third image lets the GPU draw the next frame while the
+         * last waits for the display's refresh, with V-sync on. With two, a
+         * frame begins only once the one before is on screen, and one that
+         * ends just after a refresh waits for the next: 60 fps became 40 on
+         * a 120 Hz display, and on 144 Hz Even frames held 40% of frames
+         * three refreshes (60 fps, not 72) where three images held 72. The
+         * frame slots stay FRAME_COUNT (rc_be_frame_slot). */
+        sd.buffers = ps3_env_int("RSX_SWAP_IMAGES", RC_SWAP_IMAGES) >= 3 ? 3u : FRAME_COUNT;
         sd.colour_space = GPU_COLOR_SRGB;
         sd.flags = s_d3d.tearing ? GPU_SWAP_TEARING : 0;
         s_rc_swap = gpu_swap_create(s_rc_dev, &sd);
         if (!start_step("swap chain", GPU_VALID(s_rc_swap))) return -1;
+        /* RSX_FG: AMD's frame-generation swap chain in its place (nothing
+         * without it). Before the images are taken: they come with rc_acquire
+         * and swap_buffers_get below. */
+        if (!start_step("swap chain", fg_start() == 0)) return -1;
         /* Step VC2: read again, as Vulkan knows only from the window's
          * surface whether it has the IMMEDIATE mode (the same on D3D12). */
         s_d3d.tearing = (s_rc_dev->caps.bits & GPU_CAP_TEARING) ? 1 : 0;
@@ -274,18 +288,44 @@ static int init_d3d12(u32 width, u32 height)
          * root signature binds t0-t3) is valid on tier-1 hardware. */
         /* The GPU layer's table pool, its entries made as these R8_UNORM
          * null SRVs (step C4). The regions name its tables for Vulkan: the
-         * per-draw windows, the AA source (POST_SRV_AA, a table per half)
-         * and SMAA's 3-wide windows (POST_SRV_SMAA: two per half). */
+         * per-draw windows, the AA source (POST_SRV_AA, a table per half),
+         * SMAA's 3-wide windows (POST_SRV_SMAA: two per half), RSX_AO's 4-wide
+         * ones (POST_SRV_AO: three per half) and, with RSX_MBLUR_FP set,
+         * RSX_MBLUR's 4-wide ones (POST_SRV_MB: four per half, past the
+         * heap's usual end). */
         {
             s_draw_srv_sets = frames_in_flight_on() ? 2u : 1u;   /* (the windows' sets: draw_srv) */
             gpu_table_pool_desc pd;
             memset(&pd, 0, sizeof pd);
             pd.kind = GPU_TABLE_TEX;
             pd.count = SRV_HEAP_SIZE;
-            pd.nregions = 3;
+            pd.nregions = 4;
             pd.region[0].first = DRAW_SRV_BASE; pd.region[0].tables = DRAW_SRV_SETS * MAX_DRAWS; pd.region[0].size = RSX_FP_UNITS;
             pd.region[1].first = POST_SRV_AA; pd.region[1].tables = 2; pd.region[1].size = 1;
             pd.region[2].first = POST_SRV_SMAA; pd.region[2].tables = 4; pd.region[2].size = 3;
+            pd.region[3].first = POST_SRV_AO; pd.region[3].tables = 6; pd.region[3].size = 4;   /* RSX_AO's (rsxc_ao.inc) */
+            {
+                const char* mbfp = getenv("RSX_MBLUR_FP");
+                const char* shp = getenv("RSX_SHARPEN");
+                const int mb_on = mbfp && *mbfp;
+                const int shp_on = (shp && *shp && strcmp(shp, "default")) || ps3_env_int("RSX_SHARPEN_SLOTS", 0);
+                if (mb_on || shp_on) {   /* RSX_MBLUR's eight tables (rsxc_mblur.inc), and RSX_SHARPEN's two (rsxc_sharp.inc) after them */
+                    pd.count = SRV_HEAP_SIZE + MB_SRV_SLOTS + (shp_on ? SHP_SRV_SLOTS : 0);
+                    pd.region[pd.nregions].first = POST_SRV_MB; pd.region[pd.nregions].tables = 8 + (shp_on ? 2 : 0);
+                    pd.region[pd.nregions].size = 4;
+                    pd.nregions++;
+                    s_mb_slots = mb_on;
+                    s_shp_slots = shp_on;
+                }
+            }
+            if (ps3_env_int("RSX_MV_VIEW", 0) && pd.nregions >= GPU_MAX_TABLE_REGIONS)
+                printf("[D3D12] RSX_MV_VIEW: no table region left beside RSX_MBLUR_FP's: no view%c", 10);
+            else if (ps3_env_int("RSX_MV_VIEW", 0)) {   /* RSX_MV_VIEW's two tables (rsxc_mvpass.inc) */
+                pd.region[pd.nregions].first = POST_SRV_MV; pd.region[pd.nregions].tables = 2;
+                pd.region[pd.nregions].size = 1;
+                pd.nregions++;
+                s_mv_view_slots = 1;
+            }
             s_rc_srv_pool = gpu_table_pool_create(s_rc_dev, &pd);
             if (!GPU_VALID(s_rc_srv_pool)) printf("[D3D12] SRV heap creation failed\n");
             else s_rc_srv_w = gpu_table_writer_get(s_rc_dev, s_rc_srv_pool);
@@ -413,15 +453,16 @@ static int init_d3d12(u32 width, u32 height)
 
         /* The per-draw constants, x2 parity, in chunks (rc_arena): vp_cb's
          * banks 1024 a chunk, vp_fpcb's draws (b1) 2048 a chunk, two chunks
-         * of each to start and more as frames need them, up to MAX_DRAWS.
+         * of each to start and more as frames need them, up to VP_CB_BANKS
+         * banks and MAX_DRAWS draws.
          * A failure here is silent and catastrophic: vp_record_cb returns early,
          * every draw loses its constants, and the whole scene transforms by
          * zeros -- indistinguishable from a broken vertex program. Say so. */
         bytes = (u64)VP_CB_STRIDE << VP_CB_CHUNK_SHIFT;   /* a parity half of a chunk */
-        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB to start, up to %llu MB (%d draws)%c",
+        fprintf(stderr, "[VPCB] per-draw constant buffer: %llu MB to start, up to %llu MB (%u banks)%c",
                 (unsigned long long)(bytes * 2 * 2 >> 20),
-                (unsigned long long)((u64)VP_CB_STRIDE * MAX_DRAWS * 2 >> 20), MAX_DRAWS, 10);
-        if (!rc_arena_init(&s_rc_vpcb, "vp_cb", GPU_USE_CONSTANT, bytes, 2, MAX_DRAWS >> VP_CB_CHUNK_SHIFT))
+                (unsigned long long)((u64)VP_CB_STRIDE * VP_CB_BANKS * 2 >> 20), VP_CB_BANKS, 10);
+        if (!rc_arena_init(&s_rc_vpcb, "vp_cb", GPU_USE_CONSTANT, bytes, 2, VP_CB_BANKS >> VP_CB_CHUNK_SHIFT))
             fprintf(stderr, "[VPCB] ALLOCATION FAILED -- no VP geometry will render%c", 10);
         rc_arena_init(&s_rc_fpcb, "vp_fpcb", GPU_USE_CONSTANT, (u64)VP_FPCB_STRIDE << VP_FPCB_CHUNK_SHIFT,
                       2, MAX_DRAWS >> VP_FPCB_CHUNK_SHIFT);
@@ -458,7 +499,7 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
 
     printf("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
-           width, height, FRAME_COUNT,
+           width, height, s_rc_swap_n ? s_rc_swap_n : FRAME_COUNT,
            s_d3d.pipeline_ready ? "ready" : "NOT ready");
     return 0;
 }

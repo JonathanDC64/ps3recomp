@@ -21,6 +21,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] arrays callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
+#ifdef RC_FG_VK
+    s_fgv_tick_from = 1;
+    fg_tick();   /* (the pacer's held frame, when it is due: a frame's draws can take most of its time) */
+    s_fgv_tick_from = 0;
+#endif
     /* Log the first 20 calls in detail, then every 1000th to show liveness
      * without flooding. */
     static u64 s_total = 0;
@@ -105,7 +110,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                     dr->vp_h = st->viewport_h;
                 } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
                 dr->cb_slot = s_d3d.draw_count;
+                mv_note(dr, s_d3d.current_rsx_state, primitive, first, 0);
                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+                bd_note(dr);   /* (RSX_BLEND_DEPTH: may record copies before it) */
                 s_d3d.draw_count++;
             }
             return;
@@ -225,7 +232,9 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->vp_h = st->viewport_h;
             } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
             dr->cb_slot = s_d3d.draw_count;
+                mv_note(dr, s_d3d.current_rsx_state, primitive, first, 0);
                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+            bd_note(dr);   /* (RSX_BLEND_DEPTH: may record copies before it) */
             s_d3d.draw_count++;
             /* Anchor for merging the next DRAW_ARRAYS batch of this stream. */
             s_d3d.merge_prev_draw  = (primitive == RSX_PRIMITIVE_TRIANGLES);
@@ -279,6 +288,11 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
           if (((++n) % 20000) == 0)
               printf("[backend] indexed callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); } }
     (void)ud;
+#ifdef RC_FG_VK
+    s_fgv_tick_from = 1;
+    fg_tick();   /* (the pacer's held frame, when it is due: a frame's draws can take most of its time) */
+    s_fgv_tick_from = 0;
+#endif
     static int log_count = 0;
     if (log_count < 8) {
         printf("[D3D12] draw_indexed(prim=%u, first=%u, count=%u)\n",
@@ -454,7 +468,9 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             dr->vp_h = st->viewport_h;
         } else { dr->vp_x = dr->vp_y = dr->vp_w = dr->vp_h = 0; }
         dr->cb_slot = s_d3d.draw_count;
+                mv_note(dr, s_d3d.current_rsx_state, primitive, first, 1);
                 dr->vcb_slot = vp_record_cb(s_d3d.draw_count, dr->vs_idx, dr);
+        bd_note(dr);   /* (RSX_BLEND_DEPTH: may record copies before it) */
         s_d3d.draw_count++;
         /* Anchor for merging the next batch of this indexed stream. */
         s_d3d.merge_prev_draw = (primitive == RSX_PRIMITIVE_TRIANGLES);

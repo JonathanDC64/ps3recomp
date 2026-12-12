@@ -731,6 +731,11 @@ static void* spu_exec_thread_proc(void* arg)
     { const spu_group_t* g = spu_find_group(t->group_id);
       if (g && g->name[0])
           prctl(PR_SET_NAME, g->name, 0, 0, 0); }
+#elif defined(__APPLE__)
+    /* The same on macOS, where a thread can name only itself. */
+    { const spu_group_t* g = spu_find_group(t->group_id);
+      if (g && g->name[0])
+          pthread_setname_np(g->name); }
 #endif
     /* libsynth2's synth: the one thread of the group the SDK names "_synth2
      * Group" mixes every voice of the title's sound engine, which waits on it
@@ -738,13 +743,18 @@ static void* spu_exec_thread_proc(void* arg)
      * second). Behind the title's busy threads its replies came late, the
      * mixer fell behind and the sound looped (#403). Two steps up, as
      * libmixer's threads are (sys_ppu_thread.c). SPU_SYNTH_RAISE=0 leaves it
-     * at normal priority. */
+     * at normal priority. The line says whether the system allowed it (on
+     * Linux without the right to lower its nice, only RealtimeKit can). */
     { static int lv = -1;
       PS3_KNOB(lv, ps3_env_int("SPU_SYNTH_RAISE", 2));
       const spu_group_t* g = lv > 0 ? spu_find_group(t->group_id) : NULL;
       if (g && strcmp(g->name, "_synth2 Group") == 0) {
-          ps3_host_raise_current(lv > 1 ? 2 : 1);
-          fprintf(stderr, "[SPU] libsynth2's synth (thread 0x%X) %s up%c", t->tid, lv > 1 ? "two steps" : "one step", 10);
+          if (ps3_host_raise_current(lv > 1 ? 2 : 1))
+              fprintf(stderr, "[SPU] libsynth2's synth (thread 0x%X) %s up%c", t->tid,
+                      lv > 1 ? "two steps" : "one step", 10);
+          else
+              fprintf(stderr, "[SPU] libsynth2's synth (thread 0x%X) stays at normal priority: the system refused "
+                      "the raise%c", t->tid, 10);
       } }
     spu_lifted_thread_result r;
     spu_lifted_thread_run(t->sctx, &r);
@@ -2442,10 +2452,10 @@ static int64_t sys_process_is_spu_lock_line_reservation_address(ppu_context* ctx
         rc = (int64_t)(int32_t)CELL_EINVAL;
     } else if (addr >= VM_MAIN_MEM_BASE && addr < VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE) {
         rc = 0;                                   /* main memory */
-    } else if (addr >= 0x40000000u && addr < 0x50000000u) {
-        rc = 0;                                   /* sys_memory window */
-    } else if (addr >= 0xC0000000u && addr < 0xD0000000u) {
-        rc = 0;                                   /* RSX local memory */
+    } else if (vm_in_sysmem(addr)) {
+        rc = 0;                                   /* sys_memory window, either range (vm.h) */
+    } else if (addr >= vm_rsx_local_base() && addr < VM_STACK_BASE) {
+        rc = 0;                                   /* RSX local memory (vm.h) */
     } else if (addr >= 0xD0000000u && addr < 0xE0000000u) {
         rc = (int64_t)(int32_t)CELL_EPERM;        /* PPU stack area */
     } else if (addr >= SYS_VM_REGION_BASE && addr < SYS_VM_REGION_END) {

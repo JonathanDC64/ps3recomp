@@ -32,7 +32,7 @@
 #
 # The portable renderer's builds come first, before the shader tools are installed: a system glslang found at
 # configure time turns the spv target off (cmake/gpu_deps.cmake), and the configure checks below say so if it did.
-# windows.yml builds both renderer options on Windows; macos.yml runs nightly.
+# windows.yml builds both renderer options on Windows; macos.yml runs after each merge.
 name: Linux
 
 on:
@@ -79,16 +79,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # SDL2 is not optional off Windows: cellPad and cellAudio select their SDL2 backends unconditionally there,
-      # and CMakeLists.txt hard-fails without it. vkd3d's build needs flex, bison, Perl's JSON module and the SPIR-V
-      # headers; the Vulkan headers and loader build and run it; lavapipe is in mesa-vulkan-drivers, the validation
-      # layer is its own package; Xvfb is the display the windows open on.
+      # Off Windows the runtime builds the pinned SDL3 (cmake/sdl3_dep.cmake) for the pads, the sound and the
+      # windows; its X11, Wayland and sound back ends need only these headers (SDL opens the libraries at run
+      # time). vkd3d's build needs flex, bison, Perl's JSON module and the SPIR-V headers; the Vulkan headers and
+      # loader build and run it; lavapipe is in mesa-vulkan-drivers, the validation layer is its own package;
+      # Xvfb is the display the windows open on.
       - name: Install dependencies
         id: deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build pkg-config clang libsdl2-dev libvulkan-dev libvulkan1 \
-            mesa-vulkan-drivers vulkan-validationlayers flex bison libjson-perl spirv-headers xvfb
+          sudo apt-get install -y ninja-build pkg-config clang lld libvulkan-dev libvulkan1 \
+            mesa-vulkan-drivers vulkan-validationlayers flex bison libjson-perl spirv-headers xvfb \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
 
       # sccache for the configuration a pull request runs (clang, Release): every CMake configure below takes it
       # from CMAKE_<LANG>_COMPILER_LAUNCHER. Most of the build is glslang and SPIRV-Tools, which never change
@@ -459,6 +461,14 @@ jobs:
             python "$t"
           done
 
+      # cellAudio's peak limiter on the finished mix (libs/audio/audio_limit.h), alone.
+      - name: Run the audio limiter test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
+            -std=gnu17 -I include -o /tmp/test_audio_limit libs/audio/tests/test_audio_limit.c -lm
+          /tmp/test_audio_limit
+
       - name: Run self-contained SPU helper tests
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
@@ -472,6 +482,18 @@ jobs:
             -std=gnu17 -msse4.1 -I include -I runtime/spu \
             -o /tmp/test_spu_simd_paths runtime/spu/tests/test_spu_simd_paths.c -lm
           /tmp/test_spu_simd_paths
+          # The synth's native blocks against the lifted statements.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} \
+            -std=gnu17 -msse4.1 -I include -I runtime/spu \
+            -o /tmp/test_spu_synth_hook runtime/spu/tests/test_spu_synth_hook.c -lm
+          /tmp/test_spu_synth_hook
+
+      # The game module split (include/ps3emu/game_module.h): a small freestanding module built as a split build's
+      # is (clang and lld, whatever compiles the host), and a host that loads it through runtime/ppu/game_host.c
+      # (runtime/ppu/tests/game_split/run.sh says what it checks).
+      - name: Run the split test (a freestanding game module)
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: HOST_CC=${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} bash runtime/ppu/tests/game_split/run.sh
 
       # libs/system/tests: the dialog callbacks and the savedata suites. They leave runtime symbols they never call
       # undefined, so each function and object gets its own section and the linker drops the ones nothing reaches
@@ -526,6 +548,16 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_http_loopback libs/network/tests/test_http_loopback.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
           /tmp/test_http_loopback
 
+      # cellHttp with a transaction closed from another thread while a call
+      # waits on its connection (an abort, close all, destroying the client,
+      # End), over TCP and TLS: the wait ends at once, and nothing is freed
+      # under it.
+      - name: Run the cellHttp abort test
+        if: ${{ !cancelled() && steps.mbedtls.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_http_abort libs/network/tests/test_http_abort.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
+          /tmp/test_http_abort
+
       # The sign-in to a server that has one: the key, the challenge and its
       # work, the session on cellHttp's requests to that server only. Then
       # what the player is told when psnr refuses co-op.
@@ -577,12 +609,28 @@ jobs:
           /tmp/test_np_identity
 
       # A game one player hosts: the room server in the host's own process
-      # against the real client, and the invite code.
+      # against the real client, its introductions and UDP players, and the
+      # invite codes.
       - name: Run the hosted rooms test
         if: ${{ !cancelled() }}
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_psnr_host libs/network/tests/test_psnr_host.c -lpthread
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_psnr_host libs/network/tests/test_psnr_host.c third_party/monocypher/monocypher.c -lpthread
           /tmp/test_psnr_host
+
+      # The reliable layer over UDP for a punched path (loss, reordering,
+      # copies, large messages, keepalives) and the introductions' packets.
+      - name: Run the session layer test
+        if: ${{ !cancelled() }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_psnr_rudp libs/network/tests/test_psnr_rudp.c third_party/monocypher/monocypher.c
+          /tmp/test_psnr_rudp
+
+      # A room code's join through simulated routers: the NAT matrix.
+      - name: Run the NAT matrix test
+        if: ${{ !cancelled() }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -o /tmp/test_psnr_punch libs/network/tests/test_psnr_punch.c third_party/monocypher/monocypher.c -lpthread
+          /tmp/test_psnr_punch
 
       # NAT traversal: probing psnr from the P2P socket, dropping psnr's
       # packets before the title sees them, punching toward peers.
@@ -591,6 +639,14 @@ jobs:
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I third_party/mbedtls/include -o /tmp/test_np_nat libs/network/tests/test_np_nat.c third_party/monocypher/monocypher.c third_party/monocypher/monocypher-ed25519.c /tmp/libmbedtls.a -lpthread
           /tmp/test_np_nat
+
+      # Patch files for the running program (runtime/patch/ppu_patch.cpp,
+      # docs/PATCHES.md): the key, every write type, what is left out.
+      - name: Run the patch file test
+        if: ${{ !cancelled() }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang++' || 'g++' }} -std=c++17 -Wall -Wextra -Werror -I include -o /tmp/test_ppu_patch runtime/patch/ppu_patch.cpp runtime/patch/tests/test_ppu_patch.cpp
+          /tmp/test_ppu_patch
 
       # UPnP port mapping (net_upnp.c, with miniupnpc from third_party/miniupnpc
       # and the definitions CMakeLists.txt gives it): the address check, the
@@ -633,6 +689,14 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_path libs/filesystem/tests/test_vfs_path.c
           /tmp/test_vfs_path
 
+      # A mod's file whatever the case of its folder and file names (Linux and macOS only):
+      # the exact name first, else the same name in any case; the mod folder as given.
+      - name: Run the mod file case test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c
+          (cd /tmp && /tmp/test_vfs_any_case)
+
       # A host stick to the PS3's axis bytes: the radial deadzone and RPCS3's
       # squircling (pad_stick.h), on directions, lengths and the deadzone's edge.
       - name: Run the stick conversion test
@@ -640,6 +704,22 @@ jobs:
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I libs/input -o /tmp/test_pad_stick libs/input/tests/test_pad_stick.c -lm
           /tmp/test_pad_stick
+
+      # PAD_MAP's rules (pad_map.h): several host buttons for one of the game's, "none", and the buttons some pads
+      # have beyond the PS3's (paddles, misc, touchpad).
+      - name: Run the button mapping test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I libs/input -o /tmp/test_pad_map libs/input/tests/test_pad_map.c
+          /tmp/test_pad_map
+
+      # SDL3's gamepads in the player slots (pad_sdl3_slots.h), against stand-ins for SDL: a pad keeps its slot while
+      # others come and go, a fifth waits for one, and a pad that fails to open is tried again.
+      - name: Run the SDL3 slot test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I libs/input -o /tmp/test_pad_sdl3_slots libs/input/tests/test_pad_sdl3_slots.c
+          /tmp/test_pad_sdl3_slots
 
       # Guest vertex and fragment programs through the decompilers, glslang
       # and spirv-cross: asserts the MSL carries the buffer, texture, sampler
@@ -742,9 +822,10 @@ jobs:
           # host stack one frame per guest call, so the default stack is not
           # enough and nothing says so until a title dies with no diagnosis.
           ./build/ps3recomp_host --threads
-          # The SDL2 audio and pad backends, which the Windows build never
-          # reaches (it takes WASAPI and XInput). The dummy audio driver and
-          # no controller are the runner's situation and must both be fine.
+          # The SDL3 audio and pad backends, which the Windows build never
+          # reaches (it takes WASAPI, and XInput or its own SDL3 build). The dummy
+          # audio driver and no controller are the runner's situation and must
+          # both be fine.
           SDL_AUDIODRIVER=dummy ./build/ps3recomp_host --audio-pad
 
       # RSX texture layout -- format class, row sizes, Morton addressing. Pure
@@ -778,6 +859,13 @@ jobs:
           # 32 dwords and the registers after it are not constants.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_transform_constants libs/video/tests/test_rsx_transform_constants.c libs/video/rsx_commands.c
           /tmp/test_rsx_transform_constants
+          # The upscaler and frame generation rules (rsxc_up_rules.h, rsxc_fg_auto.h): which engine runs and why
+          # not, for every AA x Upscaler x FG x HDR pairing, and Auto's amount. Header only, no GPU: a pairing that
+          # breaks fails here.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -UNDEBUG -I libs/video/rsxcore -o /tmp/test_rsx_fg_auto libs/video/tests/test_rsx_fg_auto.c
+          /tmp/test_rsx_fg_auto
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -UNDEBUG -I libs/video/rsxcore -o /tmp/test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c
+          /tmp/test_rsx_up_rules
 
       # The Win32 shim every POSIX host runs the runtime through: interlocked
       # widths and return conventions, SRW/CS/condition variables, events,
@@ -810,6 +898,16 @@ jobs:
           cmake -S tests/sync_stress -B build-sync-stress -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
           cmake --build build-sync-stress
           ctest --test-dir build-sync-stress --output-on-failure
+
+      # The pinned SDL3 (cmake/sdl3_dep.cmake) builds with this toolchain and starts its gamepad subsystem
+      # with no display or controller, on its own (the runtime's build above links the same copy). Its X11,
+      # Wayland and audio back ends build from the headers the dependency step installs.
+      - name: Build and run the SDL3 smoke test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          cmake -S tests/sdl3_smoke -B build-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          cmake --build build-sdl3
+          ctest --test-dir build-sdl3 --output-on-failure -V
 
       # runtime/platform/plat.h's threads, events and mutex, and the SPU async
       # job pool written once on them. Off Windows the pool used to be a thread
@@ -1016,16 +1114,27 @@ jobs:
       # cellVdec and cellPamf tests next to it. It needs the FFmpeg libraries,
       # not the ffmpeg program (without that the cellVdec decode tests are not
       # added). The movie test missing means CMake did not find the libraries,
-      # which must fail, not skip.
+      # which must fail, not skip. With libavformat and libswresample too, a
+      # stand-in track's FLAC through FFmpeg's readers (atrac_host.c), which
+      # must pass, not skip; and cellAtrac's stand-ins with WAVs, read by
+      # atrac_host.c itself.
       - name: Run the codec tests with FFmpeg (movies)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
-          sudo apt-get install -y libavcodec-dev
+          sudo apt-get install -y libavcodec-dev libavformat-dev libswresample-dev
           cmake -S . -B build-codec -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DPS3RECOMP_BUILD_TESTS=ON -DPS3RECOMP_FFMPEG_RUNTIME=ON
-          cmake --build build-codec --target test_sail_movie test_vdec_stub test_vdec_ffmpeg test_cellPamf
+          cmake --build build-codec --target test_sail_movie test_vdec_stub test_vdec_ffmpeg test_cellPamf \
+            test_atrac_host_ffmpeg test_atrac_standin
           ctest --test-dir build-codec -N -R sail_movie_play | grep -q sail_movie_play
-          ctest --test-dir build-codec -R "sail_movie|vdec|pamf" --output-on-failure
+          ctest --test-dir build-codec -R "sail_movie|vdec|pamf|atrac_host|atrac_standin" --output-on-failure \
+            | tee codec-tests.txt
+          grep -q "atrac_host_ffmpeg .*Passed" codec-tests.txt
+          grep -q "atrac_standin .*Passed" codec-tests.txt
+          grep -q "sail_movie_file .*Passed" codec-tests.txt
+          grep -q "sail_movie_file_far .*Passed" codec-tests.txt
+          grep -q "sail_movie_file_huge .*Passed" codec-tests.txt
+          grep -q "sail_movie_file_spike .*Passed" codec-tests.txt
 
       # ---- sccache: its counts, and its cache from a push to master -------------------------------------------
 

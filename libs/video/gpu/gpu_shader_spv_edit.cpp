@@ -117,6 +117,8 @@ int semantic_location(gpu_sc_stage stage, const char* s, size_t n)
     if (!strcmp(name, "FOG")) return idx == 0 ? 2 : -1;
     if (!strcmp(name, "TEXCOORD")) return idx <= 9 ? 3 + idx : -1;
     if (!strcmp(name, "UVBOUND")) return idx <= 7 ? 13 + idx : -1;
+    if (!strcmp(name, "MVCUR")) return idx == 0 ? 21 : -1;    /* RSX_MV's twin: this scene's position */
+    if (!strcmp(name, "MVPREV")) return idx == 0 ? 22 : -1;   /* ... and the last scene's */
     if (!strcmp(name, "ATTR")) return stage == GPU_SC_VS && idx <= 15 ? idx : -1;
     return -1;
 }

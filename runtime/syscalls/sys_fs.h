@@ -27,6 +27,15 @@
 extern "C" {
 #endif
 
+/* Mods (PS3_VFS_MODS): a title's own code is told of each of the game's files the guest names while mods are on,
+ * with the file's path as a mod folder would hold it (below USRDIR: "map/m02_01_00_00/..."), the place in
+ * PS3_VFS_MODS of the mod folder that serves it (0 the first), or -1 for the game's own file, and the host path. It
+ * runs on the thread that asked, for every path call below the game's folder (an open, a stat, a directory test), so
+ * a file can be told more than once; it must be cheap and must not call back into the file system. NULL (the
+ * default), or no mods: nobody is told. */
+typedef void (*ps3_vfs_mod_hook_fn)(const char* rel, int mod_index, const char* host_path);
+void ps3_vfs_set_mod_hook(ps3_vfs_mod_hook_fn fn);
+
 /* Maximum open file descriptors / directory descriptors */
 #define SYS_FS_FD_MAX   256
 #define SYS_FS_DIR_MAX  64

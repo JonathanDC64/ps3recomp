@@ -30,7 +30,7 @@
  * locks, files, timing), which win32_compat.h gives it on Linux; the
  * platform module (Phase 5) takes those.
  */
-#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(__linux__))
+#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
 
 #ifndef _WIN32
 #include "../../../runtime/platform/win32_compat.h"
@@ -79,6 +79,8 @@ static void* rc_be_image(gpu_device* d, gpu_texture t) { (void)d; (void)t; retur
 
 /* No shader cache: none of its files (rsxc_shadercache.inc). */
 static const int rc_be_cache_files = 0;
+static const int rc_be_ffx = 0;   /* (no FidelityFX upscaler: rsxc_ffx.inc) */
+static const int rc_be_dlss = 0;   /* (no DLSS: rsxc_dlss.inc) */
 static const char rc_be_lib_dir[] = "null";   /* (never used: no pipeline library) */
 static const char* rc_be_lib_file(gpu_device* d) { (void)d; return "pipelines.lib"; }   /* (nor this) */
 static int rc_be_cache_put(gpu_sc_stage stage, const char* hlsl) { (void)stage; (void)hlsl; return 0; }
@@ -170,4 +172,4 @@ const rsx_route rsxc_route_null = {
 /* The overlay v2's calls (rsx_out.h; rsxc_api.inc). */
 const rsx_route_gpu rsxc_route_gpu_null = { rc_set_overlay_gpu, rc_gpu_device, rc_overlay_gpu_flush };
 
-#endif /* PS3RECOMP_RSX_HAL && (_WIN32 || __linux__) */
+#endif /* PS3RECOMP_RSX_HAL && (_WIN32 || __linux__ || __APPLE__) */

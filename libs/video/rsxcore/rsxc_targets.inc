@@ -225,10 +225,30 @@ static u32 s_fpcb_hi;
 static const rsx_state* s_vcb_st;
 static float s_vcb_z[2];
 
+/* 1 if record `slot` has its vp_fpcb block this frame: the first slot in a
+ * chunk makes or marks it (rc_arena_fit). */
+static inline int fpcb_fit(u32 slot)
+{
+    const u32 fk = slot >> VP_FPCB_CHUNK_SHIFT;
+    if (fk >= s_fpcb_hi && s_rc_fpcb.n &&
+        rc_arena_fit(&s_rc_fpcb, (u64)slot * VP_FPCB_STRIDE, VP_FPCB_STRIDE) != ~0ull)
+        s_fpcb_hi = fk + 1;
+    return fk < s_fpcb_hi;
+}
+
 /* The sprite-edge clamp's k (rsx_alphatest.w, fp_inject_uvclamp): half the
  * RSX_SCALE factor, half a guest pixel in host pixels. render_frame raises it
  * for a draw that samples the port's image (uvclamp_k_image). */
 static inline float uvclamp_k(void) { return (float)rsx_scale_pct() / 200.0f; }
+/* k for draw dr: with RSX_FX's band, a draw into one of its targets is at that
+ * target's own scale (rt_host_pct), which the band's cap can hold below
+ * RSX_SCALE. */
+static inline float uvclamp_k_dr(const D3D12DrawRecord* dr)
+{
+    if (!dr || !dr->rt_off || !s_scale_band) return uvclamp_k();
+    const u32 w = dr->rt_w ? dr->rt_w : s_d3d.width, h = dr->rt_h ? dr->rt_h : s_d3d.height;
+    return (float)rt_host_pct(w, h) / 200.0f;
+}
 /* k for a draw that samples the port's image (rsx_texture_override.h), s times
  * the size of the guest's texture. A sample half a guest texel inside a
  * sprite's edge reads the image's texels within one of theirs (1/s of a guest
@@ -237,23 +257,41 @@ static inline float uvclamp_k(void) { return (float)rsx_scale_pct() / 200.0f; }
  * texel: Demon's Souls' port draws its button pages so, and at 2x the HUD's
  * pieces on them each showed a line along their edges. Half of one of the
  * image's texels more keeps the sample clear of those: k (1 + 1/s). */
-static inline float uvclamp_k_image(float s) { return s > 1.0f ? uvclamp_k() * (1.0f + 1.0f / s) : uvclamp_k(); }
+static inline float uvclamp_k_image(const D3D12DrawRecord* dr, float s)
+{
+    const float k = uvclamp_k_dr(dr);
+    return s > 1.0f ? k * (1.0f + 1.0f / s) : k;
+}
+/* The sprite-edge clamp's least margin for unit t, in its coordinate's own
+ * units (rsx_texscale[u].zw, fp_inject_uvclamp): half a texel, and half of
+ * one of the port's image's texels more when the unit holds one (s its scale,
+ * as in uvclamp_k_image). k alone is half a guest pixel, which is half a texel
+ * only for art drawn 1:1: art drawn larger, a HUD at 150%, put the sample a
+ * third of a texel inside its edge, and the filter read a sixth of the next
+ * sprite (a faint line), more on the port's enlarged pages. A unit addressed
+ * in texels (format bit 0x40) has its coordinates in texels. 0 (no margin)
+ * for a unit not set. */
+static inline void uvclamp_margin(const RcTexUnit* t, float s, float* m)
+{
+    const float f = s > 1.0f ? 0.5f * (1.0f + 1.0f / s) : 0.5f;
+    if (!t->set || !t->w || !t->h) { m[0] = m[1] = 0.0f; return; }
+    if (t->fmt & 0x40) { m[0] = m[1] = f; return; }
+    m[0] = f / (float)t->w;
+    m[1] = f / (float)t->h;
+}
 
 /* Returns the vp_cb bank the draw binds (its vcb_slot): always in a chunk
  * that is there, so the draw loop binds it unchecked. `slot` is the draw. */
-static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
+static u32 vp_record_cb(u32 slot, int vs_idx, D3D12DrawRecord* dr)
 {
     late_note(slot, dr);
+    if (dr) dr->cam = 0;
     const rsx_state* st = s_d3d.current_rsx_state;
     if (!s_rc_vpcb.n || !st || slot >= MAX_DRAWS) return 0;
     /* FP texcoord scale (b1): 1/size for UNnormalized textures (fmt bit
      * 0x40 -- wave samples everything in texel space), 1.0 otherwise.
      * The first draw in a vp_fpcb chunk makes or marks it (rc_arena_fit). */
-    const u32 fk = slot >> VP_FPCB_CHUNK_SHIFT;
-    if (fk >= s_fpcb_hi && s_rc_fpcb.n &&
-        rc_arena_fit(&s_rc_fpcb, (u64)slot * VP_FPCB_STRIDE, VP_FPCB_STRIDE) != ~0ull)
-        s_fpcb_hi = fk + 1;
-    if (fk < s_fpcb_hi) {
+    if (fpcb_fit(slot)) {
         float* ts = (float*)fpcb_ptr(slot, (u32)s_d3d.vp_parity);
         for (int _u = 0; _u < RSX_FP_UNITS; _u++) {
             float sx = 1.0f, sy = 1.0f;
@@ -263,6 +301,9 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 sy = 1.0f / (float)dr->tex[_u].h;
             }
             ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
+            /* zw: the clamp's least margin for this unit's art (uvclamp_margin;
+             * render_frame redoes it for a unit that gets the port's image) */
+            if (dr) uvclamp_margin(&dr->tex[_u], 1.0f, &ts[_u*4+2]);
         }
         /* rsx_alphatest (b1[4]): x=enable, y=ref/255, z=func-0x200. D3D12
          * has no fixed alpha test; guest FPs discard on it dynamically
@@ -270,7 +311,7 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
          * palette drew as an opaque square). w: half the RSX_SCALE factor,
          * for the sprite-edge clamp (fp_inject_uvclamp); a shader without
          * the clamp never reads it. */
-        const float half_scale = uvclamp_k();
+        const float half_scale = uvclamp_k_dr(dr);
         static int noat = -1;   /* knobs: this runs for every draw */
         PS3_KNOB(noat, getenv("NO_ALPHATEST") ? 1 : 0);
         if (dr && !noat) {
@@ -357,21 +398,37 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
       PS3_KNOB(reuse, ps3_env_int("VP_CB_REUSE", 1));
       PS3_KNOB(dbgk, (getenv("DBG_ZOOM") || getenv("VP_GUESSPROJ") || getenv("VP_FIXPROJ") ||
                       getenv("VP_MVP") || getenv("RSX_DBG_CB")) ? 1 : 0);
-      if (reuse && !dbgk && s_vcb_last < MAX_DRAWS && s_vcb_st == st &&
+      /* RSX_MV: a draw matched in the last scene (dr->mv_prev) binds a bank
+       * that has its match's constants in the next number (rsxc_mv.inc). */
+      const u32 want = dr ? dr->mv_prev : MV_NONE;
+      const u64 jk = jit_bank_key(dr);   /* (RSX_JITTER: rsxc_jit.inc) */
+      if (reuse && !dbgk && s_vcb_last < VP_CB_BANKS && s_vcb_st == st && s_vcb_jk == jk &&
           s_vcb_gen == st->vertex_constants_gen &&
-          s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2])
+          s_vcb_z[0] == st->viewport_scale[2] && s_vcb_z[1] == st->viewport_offset[2] &&
+          (want == MV_NONE || want == s_vcb_mvprev)) {
+          if (want != MV_NONE) dr->mv = 1;
+          if (dr) { mv_add(dr, st); dr->cam = s_vcb_cam; }
           return s_vcb_last;
+      }
+      /* Both of a twin bank's numbers in one chunk: not its last. */
+      if (want != MV_NONE && (s_vcb_n & VP_CB_CHUNK_MASK) == VP_CB_CHUNK_MASK) s_vcb_n++;
       /* A new bank takes the frame's next number; the first in a chunk makes
        * or marks it (rc_arena_fit). One that cannot be made binds the last
        * bank written (the number is tried again by the next draw). */
       if (!(s_vcb_n & VP_CB_CHUNK_MASK) &&
           rc_arena_fit(&s_rc_vpcb, (u64)s_vcb_n * VP_CB_STRIDE, VP_CB_STRIDE) == ~0ull)
-          return s_vcb_last < MAX_DRAWS ? s_vcb_last : 0;
+          return s_vcb_last < VP_CB_BANKS ? s_vcb_last : 0;
       s_vcb_last = s_vcb_n++; s_vcb_st = st; s_vcb_gen = st->vertex_constants_gen;
-      s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2]; }
+      s_vcb_z[0] = st->viewport_scale[2]; s_vcb_z[1] = st->viewport_offset[2];
+      s_vcb_kept = MV_NONE; s_vcb_mvprev = MV_NONE;
+      s_vcb_cam = sc_note(st);
+      s_vcb_jk = jk;
+      if (want != MV_NONE) { s_vcb_n++; s_vcb_mvprev = want; dr->mv = 1; s_mv_st.twin++; }
+      if (dr) { mv_add(dr, st); dr->cam = s_vcb_cam; } }
     const u32 bank = s_vcb_last;
     char* dst = (char*)vpcb_ptr(bank, (u32)s_d3d.vp_parity);
     memcpy(dst, st->vertex_constants, RSX_MAX_VERTEX_CONSTANTS * 16);
+    cs_bank_note(bank, st);   /* (RSX_CS: c0-c3 and the z lane in CPU memory) */
     /* VP_MVP=<N>: the constant bank as the shader will see it, for the first N
      * draws. A snapshot taken from a stale rsx_state looks exactly like a broken
      * vertex program from the outside -- both give zero fragments. */
@@ -472,7 +529,12 @@ static u32 vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         c[0]=1.358f; c[5]=2.414f; c[11]=1.0f;
         c[10]=1.0f/99.0f; c[14]=-1.0f/99.0f;
         vpx[2] = 1.0f; vpx[6] = 0.0f;
+        cs_bank_drop(bank);
     }
+    /* RSX_MV: the twin's half, the last scene's constants (or its own), in
+     * the next number. */
+    if (dr && dr->mv)
+        mv_write_prev((float*)vpcb_ptr(bank + 1u, (u32)s_d3d.vp_parity), s_vcb_mvprev, st);
     return bank;
 }
 
@@ -657,12 +719,17 @@ static int addr_has_border(u32 a)
  * at 1x, with the clamp's margin as at 1x.
  * Depth comparison and units without mipmaps are left as they are. The scale
  * rides in the filter word's bits 8-14 (0: no bias), so 100% and above make
- * the same keys and samplers as before. RSX_SCALE_LOD=0 (live) turns it off. */
+ * the same keys and samplers as before. RSX_SCALE_LOD=0 (live) turns it off.
+ * While RSX_UPSCALE is on (rsxc_up.inc) the scale is render over UI, for the
+ * scene's draws too, and the HUD's after the split has none. */
+static u32 up_lod_pct(const D3D12DrawRecord* dr);   /* (rsxc_up.inc) */
 static u32 dr_lod_pct(const D3D12DrawRecord* dr)
 {
     static int en = -1;
     PS3_KNOB(en, ps3_env_int("RSX_SCALE_LOD", 1));
-    if (!en || !dr || rsx_scale_pct() >= 100) return 0;
+    if (!en || !dr) return 0;
+    if (up_on()) return up_lod_pct(dr);   /* RSX_UPSCALE: render over UI (rsxc_up.inc) */
+    if (rsx_scale_pct() >= 100) return 0;
     return dr_uvclamp(dr);
 }
 static u32 samp_key_lod(u32 f, u32 pct)
@@ -963,6 +1030,8 @@ static void off_rt_drop_target(OffRT* r)
     r->tex.id = 0;
     r->up_buf.id = 0;
     r->rtv.id = 0;
+    if (GPU_VALID(r->ui_tex)) rc_grave_tex(&r->ui_tex);   /* RSX_UI_RES's T' (or, swapped, the target) */
+    r->ui_rtv.id = 0; r->ui_in = 0; r->ui_hw = r->ui_hh = 0;
     r->gen++;   /* (none of its write-backs is queued but this batch's own, recorded later) */
     r->wb_queued = 0;
 }
@@ -997,6 +1066,14 @@ static ZetaRT s_zeta[MAX_ZETA];
 /* The surface's DSV, as zeta_get made it (a view: step C5a; the view itself
  * for the frame's inline commands, step C7). */
 static gpu_view zeta_dsv(int slot) { return s_zeta[slot].dsv; }
+/* A depth surface's host size over its guest size, in percent (100 when
+ * unknown); dr_pcfv sizes its kernel by it. */
+static u32 zeta_scale_pct(int slot)
+{
+    if (slot < 0 || slot >= MAX_ZETA) return 100;
+    const ZetaRT* z = &s_zeta[slot];
+    return z->w && z->hw ? (u32)(((u64)z->hw * 100 + z->w / 2) / z->w) : 100;
+}
 
 /* The same surface as a read-only depth-stencil view: depth-tested and
  * sampled by one draw. The resource is then in ZETA_READ_STATE. */
@@ -1025,17 +1102,63 @@ static void zeta_transition(int slot, gpu_state to)
     z->st = to;
 }
 
+/* RSX_SHADOW_SCALE=<percent of the guest size, 0-400> (default 0): the size of
+ * a depth surface that only depth-only passes draw this frame, a shadow map
+ * (Demon's Souls's 2048x2048 atlas of four cascades). 0 keeps today's, the
+ * render resolution's (rt_host_dim); 100, 200 and 400 give it 1x, 2x and 4x
+ * of its guest size, whatever the render resolution. On an integrated GPU it
+ * stops at RSX_SHADOW_MAX (default 200 there, 400 elsewhere): 4x costs up to
+ * 15% of the frame on a 2-compute-unit one, and 256 MB of shared memory.
+ * Surfaces of RSX_SCALE_MIN or less keep their size, as rt_host_dim does.
+ * Live: zeta_get remakes a surface whose size no longer matches. The passes
+ * take their viewports from the surface's size (tgt_sx/tgt_sy), and the
+ * receivers sample it by normalised coordinates, so no shader changes. */
+static u32 zeta_shadow_pct(void)
+{
+    static int sh = 0, mx = -1, igpu = -1;
+    PS3_KNOB(sh, ps3_env_int("RSX_SHADOW_SCALE", 0));
+    if (sh <= 0) return 0;
+    if (igpu < 0) {
+        gpu_adapter_info ai;
+        memset(&ai, 0, sizeof ai);
+        if (s_rc_dev) gpu_adapter(s_rc_dev, &ai);
+        igpu = ai.integrated ? 1 : 0;
+    }
+    PS3_KNOB(mx, ps3_env_int("RSX_SHADOW_MAX", igpu ? 200 : 400));
+    const int cap = mx < 100 ? 100 : mx > 400 ? 400 : mx;
+    return (u32)(sh < 100 ? 100 : sh > cap ? cap : sh);
+}
+
+/* The host size of one side n of a w x h depth surface: a shadow map's
+ * (nocol: no pass with a colour target draws it this frame) follows
+ * RSX_SHADOW_SCALE, every other one the render resolution. */
+static u32 zeta_host_dim(u32 w, u32 h, u32 n, int nocol)
+{
+    static int lo = -1;
+    if (lo < 0) lo = ps3_env_int("RSX_SCALE_MIN", 64);
+    const u32 pct = nocol ? zeta_shadow_pct() : 0;
+    if (!pct || (w > h ? w : h) <= (u32)lo) return rt_host_dim(w, h, n);
+    const u64 v = ((u64)n * pct + 50) / 100;
+    return (u32)(v < 1 ? 1 : v > 16384 ? 16384 : v);
+}
+
 /* Ensure a depth surface for this zeta offset at least w x h. A larger clip
  * recreates it (content lost once); a smaller one reuses it, since a pass may
- * render a sub-rectangle of the same surface. New surfaces start cleared. */
-static int zeta_get(u32 off, u32 w, u32 h)
+ * render a sub-rectangle of the same surface. So does a surface whose host
+ * size no longer fits its use (nocol, RSX_SHADOW_SCALE): with the knob at 0
+ * both uses give rt_host_dim's size, so nothing is remade. New surfaces start
+ * cleared. */
+static int zeta_get(u32 off, u32 w, u32 h, int nocol)
 {
     if (!w) w = s_d3d.width;
     if (!h) h = s_d3d.height;
     int slot = zeta_find(off);
     if (slot >= 0) {
         ZetaRT* z = &s_zeta[slot];
-        if (z->w >= w && z->h >= h) { z->used = 1; return slot; }
+        if (z->w >= w && z->h >= h && z->hw == zeta_host_dim(z->w, z->h, z->w, nocol) &&
+            z->hh == zeta_host_dim(z->w, z->h, z->h, nocol)) {
+            z->used = 1; return slot;
+        }
         if (z->w > w) w = z->w;
         if (z->h > h) h = z->h;
         zeta_drop(z);
@@ -1056,7 +1179,7 @@ static int zeta_get(u32 off, u32 w, u32 h)
      * D32S8 with RSX_DEPTH_FORMAT=d32s8, rc_ds_typeless). */
     gpu_texture_desc td;
     memset(&td, 0, sizeof td);
-    td.width = rt_host_dim(w, h, w); td.height = rt_host_dim(w, h, h);
+    td.width = zeta_host_dim(w, h, w, nocol); td.height = zeta_host_dim(w, h, h, nocol);
     td.layers = 1; td.mips = 1;
     td.format = rc_ds_typeless(); td.samples = 1;
     td.use = GPU_USE_DS | GPU_USE_SAMPLED;
@@ -1074,6 +1197,21 @@ static int zeta_get(u32 off, u32 w, u32 h)
     gpu_cmd_clear_depth(s_rc_cmd, z->dsv, GPU_CLEAR_DEPTH | GPU_CLEAR_STENCIL, 1.0f, 0, NULL);
     printf("[ZETA] depth surface 0x%08X %ux%u (host %ux%u, slot %d)\n", off, w, h, z->hw, z->hh, slot);
     return slot;
+}
+
+/* Whether n bytes of guest memory from p are all zero (a new target's contents, off_rt_get). */
+static int guest_all_zero(const u8* p, u64 n)
+{
+    u64 i = 0, acc = 0;
+    for (; i < n && ((uintptr_t)(p + i) & 7u); i++) acc |= p[i];
+    for (; i + 64 <= n; i += 64) {
+        u64 v[8];
+        memcpy(v, p + i, sizeof v);
+        acc |= v[0] | v[1] | v[2] | v[3] | v[4] | v[5] | v[6] | v[7];
+        if (acc) return 0;
+    }
+    for (; i < n; i++) acc |= p[i];
+    return acc == 0;
 }
 
 /* Ensure an RT resource exists for this surface; (re)creates its RTV (a view
@@ -1150,6 +1288,7 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
     r->used = 1;
     r->gsum_ok = 0;
 
+    int rtv_made = 0;   /* (the all-zero clear below makes it first) */
     /* Populate the new RT from guest memory: titles CPU-initialise their
      * render-target buffers (wave fills the height fields with texels of
      * (0,0,0, 1.0f) -- the .w is 'inverse of mass'; from an all-zero GPU
@@ -1166,8 +1305,22 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
         u32 pitch = (hw * bpp + 255) & ~255u;
         u32 src = cellGcmResolveOffset(off);
         u8* wide = (hw != w) ? (u8*)malloc((size_t)w * bpp) : NULL;
+        int zero = 0;
         if (vm_base && src != 0xFFFFFFFFu) {
             wb_land_range(src, (u64)w * h * sbpp);   /* the last batch's write-backs there first */
+            zero = guest_all_zero(vm_base + src, (u64)w * h * sbpp);
+        }
+        if (zero) {
+            /* All zero: zero in every format a target takes, so a GPU clear sets it, with no staging and no
+             * copy. Half of Demon's Souls's new 1280x720 targets at a load are (11-23): at RSX_SCALE=300 the
+             * staging alone took 3-20 ms to create, and its fill 20-28 ms. */
+            static const float k0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            r->rtv = rc_target_view(r->tex, GPU_VIEW_RTV, 0, 0);   /* today's NULL description */
+            rtv_made = 1;
+            gpu_cmd_barrier(s_rc_cmd, r->tex, GPU_STATE_COPY_DEST, GPU_STATE_RENDER_TARGET);
+            gpu_cmd_clear_color(s_rc_cmd, r->rtv, k0, NULL);
+            gpu_cmd_barrier(s_rc_cmd, r->tex, GPU_STATE_RENDER_TARGET, GPU_STATE_PIXEL_SHADER_RESOURCE);
+        } else if (vm_base && src != 0xFFFFFFFFu) {
             /* The staging: a GPU layer upload buffer, mapped for its life
              * (step C5a). */
             gpu_buffer_desc bd;
@@ -1181,43 +1334,74 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
                 void* mp = gpu_buffer_map(s_rc_dev, r->up_buf, 0, 0);
                 if (mp) {
                     const u8* sp = vm_base + src;
-                    for (u32 y = 0; y < hh; y++) {
-                        const u8* srow = sp + (u64)((u64)y * h / hh) * w * sbpp;
-                        u8* hrow = (u8*)mp + (u64)y * pitch;
-                        u8* drow = wide ? wide : hrow;
-                        if (want_fmt != gfmt) {
-                            /* promoted (HDR): guest A8R8G8B8 -> R,G,B,A halves */
-                            for (u32 x = 0; x < w; x++) {
-                                const u16 hv[4] = {half_of_byte(srow[x*4+1]), half_of_byte(srow[x*4+2]),
-                                                   half_of_byte(srow[x*4+3]), half_of_byte(srow[x*4+0])};
-                                memcpy(drow + (u64)x * 8, hv, 8);
+                    /* Each host row is built in host memory and written to the
+                     * buffer with one copy: the buffer is write-combined, so
+                     * scattered small stores to it, and any read back, are
+                     * slow. A guest row is converted once; the host rows a
+                     * scale repeats it into (3 at RSX_SCALE=300) copy the same
+                     * built row. A 1280x720 target at scale 300 took 20-28 ms
+                     * here, texel by texel; a column map replaces the divide
+                     * per host texel. */
+                    u8* hb = (u8*)malloc((size_t)hw * bpp);
+                    u32* colx = wide ? (u32*)malloc((size_t)hw * sizeof *colx) : NULL;
+                    if (hb && (!wide || colx)) {
+                        if (colx) for (u32 x = 0; x < hw; x++) colx[x] = (u32)((u64)x * w / hw);
+                        u32 built = ~0u;   /* the guest row hb holds */
+                        for (u32 y = 0; y < hh; y++) {
+                            const u32 sy = (u32)((u64)y * h / hh);
+                            if (sy != built) {
+                                built = sy;
+                                const u8* srow = sp + (u64)sy * w * sbpp;
+                                u8* drow = wide ? wide : hb;
+                                if (want_fmt != gfmt) {
+                                    /* promoted (HDR): guest A8R8G8B8 -> R,G,B,A halves */
+                                    for (u32 x = 0; x < w; x++) {
+                                        const u16 hv[4] = {half_of_byte(srow[x*4+1]), half_of_byte(srow[x*4+2]),
+                                                           half_of_byte(srow[x*4+3]), half_of_byte(srow[x*4+0])};
+                                        memcpy(drow + (u64)x * 8, hv, 8);
+                                    }
+                                } else if (want_fmt == GPU_FORMAT_R8G8B8A8_UNORM) {
+                                    /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
+                                    for (u32 x = 0; x < w; x++) {
+                                        drow[x*4+0] = srow[x*4+1];
+                                        drow[x*4+1] = srow[x*4+2];
+                                        drow[x*4+2] = srow[x*4+3];
+                                        drow[x*4+3] = srow[x*4+0];
+                                    }
+                                } else if (want_fmt == GPU_FORMAT_R16G16B16A16_FLOAT) {
+                                    for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE */
+                                        drow[x*2+0] = srow[x*2+1];
+                                        drow[x*2+1] = srow[x*2+0];
+                                    }
+                                } else {                                 /* u32 floats, BE */
+                                    u32 nw = (w * bpp) / 4;
+                                    for (u32 x = 0; x < nw; x++) {
+                                        drow[x*4+0] = srow[x*4+3];
+                                        drow[x*4+1] = srow[x*4+2];
+                                        drow[x*4+2] = srow[x*4+1];
+                                        drow[x*4+3] = srow[x*4+0];
+                                    }
+                                }
+                                if (colx) {   /* nearest: host texel x is guest texel colx[x] */
+                                    if (bpp == 4) {
+                                        const u32* s4 = (const u32*)wide; u32* d4 = (u32*)hb;
+                                        for (u32 x = 0; x < hw; x++) d4[x] = s4[colx[x]];
+                                    } else if (bpp == 8) {
+                                        const u64* s8 = (const u64*)wide; u64* d8 = (u64*)hb;
+                                        for (u32 x = 0; x < hw; x++) d8[x] = s8[colx[x]];
+                                    } else {
+                                        for (u32 x = 0; x < hw; x++)
+                                            memcpy(hb + (u64)x * bpp, wide + (u64)colx[x] * bpp, bpp);
+                                    }
+                                }
                             }
-                        } else if (want_fmt == GPU_FORMAT_R8G8B8A8_UNORM) {
-                            /* guest A8R8G8B8 (bytes A,R,G,B) -> R,G,B,A */
-                            for (u32 x = 0; x < w; x++) {
-                                drow[x*4+0] = srow[x*4+1];
-                                drow[x*4+1] = srow[x*4+2];
-                                drow[x*4+2] = srow[x*4+3];
-                                drow[x*4+3] = srow[x*4+0];
-                            }
-                        } else if (want_fmt == GPU_FORMAT_R16G16B16A16_FLOAT) {
-                            for (u32 x = 0; x < w * 4; x++) {   /* u16 halves, BE */
-                                drow[x*2+0] = srow[x*2+1];
-                                drow[x*2+1] = srow[x*2+0];
-                            }
-                        } else {                                 /* u32 floats, BE */
-                            u32 nw = (w * bpp) / 4;
-                            for (u32 x = 0; x < nw; x++) {
-                                drow[x*4+0] = srow[x*4+3];
-                                drow[x*4+1] = srow[x*4+2];
-                                drow[x*4+2] = srow[x*4+1];
-                                drow[x*4+3] = srow[x*4+0];
-                            }
+                            memcpy((u8*)mp + (u64)y * pitch, hb, (size_t)hw * bpp);
                         }
-                        if (wide)
-                            for (u32 x = 0; x < hw; x++)
-                                memcpy(hrow + (u64)x * bpp, wide + (u64)((u64)x * w / hw) * bpp, bpp);
+                    } else {   /* (no memory for a row: the target starts from zero, not the buffer's leftovers) */
+                        for (u32 y = 0; y < hh; y++) memset((u8*)mp + (u64)y * pitch, 0, (size_t)hw * bpp);
                     }
+                    free(colx);
+                    free(hb);
                     /* (an upload buffer stays mapped: the unmap writes nothing) */
                     gpu_buffer_unmap(s_rc_dev, r->up_buf, 0, bd.size);
                     gpu_footprint fp;   /* the whole buffer, from offset 0 */
@@ -1240,11 +1424,12 @@ static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)
             }
         }
         free(wide);
-        gpu_cmd_barrier(s_rc_cmd, r->tex, GPU_STATE_COPY_DEST, GPU_STATE_PIXEL_SHADER_RESOURCE);
+        if (!zero)   /* (the clear above made it a shader resource) */
+            gpu_cmd_barrier(s_rc_cmd, r->tex, GPU_STATE_COPY_DEST, GPU_STATE_PIXEL_SHADER_RESOURCE);
         r->st = GPU_STATE_PIXEL_SHADER_RESOURCE;
     }
 
-    r->rtv = rc_target_view(r->tex, GPU_VIEW_RTV, 0, 0);   /* today's NULL description */
+    if (!rtv_made) r->rtv = rc_target_view(r->tex, GPU_VIEW_RTV, 0, 0);   /* today's NULL description */
 
     gpu_view_desc sv;   /* in the SRV pool (step C4) */
     memset(&sv, 0, sizeof sv);

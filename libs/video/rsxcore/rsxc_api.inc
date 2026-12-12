@@ -17,6 +17,7 @@ static int rc_backend_init(u32 width, u32 height, const char* title)
     { extern void (*g_gcm_fifo_flip_hook)(void); g_gcm_fifo_flip_hook = d3d12_fifo_flip; }
     if (ps3_env_int("RSX_ZPASS", 1)) g_rsx_report_hook = zq_hook;
     { extern void (*g_rcap_mark_hook)(int end); g_rcap_mark_hook = cap_mark; }
+    rsx_texture_pack_start();   /* RSX_TEXTURE_PACK, before the first texture uploads (rsx_texture_pack.h) */
     {   /* The draw records a start before this one made, zeroed as the array they were. */
         D3D12DrawRecord* const draws = s_d3d.draws;
         memset(&s_d3d, 0, sizeof(s_d3d));
@@ -122,10 +123,12 @@ static void rc_backend_shutdown(void)
      * memory. */
     vpj_sync();
     wait_for_gpu();
+    dlss_shutdown();   /* (rsxc_dlss.inc: its feature and NGX, with the GPU idle and the device still there) */
     if (s_pso_lib_on) {
         if (ps3_env_int("PS3_PSO_WAIT", 0)) pso_builds_finish();   /* (step P3S) */
         InterlockedExchange(&s_pso_pre_abort, 1);
-        while (s_pso_lib_saving || s_pso_pre_live || s_gmb_live || s_pxb_live || s_gm_writing) Sleep(1);
+        while (s_pso_lib_saving || s_pso_pre_live || s_gmb_live || s_pxb_live || s_pso_warm_live || s_gm_writing)
+            Sleep(1);
         pso_manifest_flush();
         gm_flush();   /* (step P3S: the neutral manifest's records, whether or not the library is saved) */
         if (s_pso_lib_new) pso_lib_save();
@@ -158,6 +161,7 @@ static void rc_backend_shutdown(void)
  * rc_abort_init), once the GPU has nothing of ours left to run. */
 static void rc_release_device(void)
 {
+    fg_stop();   /* (RSX_FG: its contexts and AMD's swap chain first; nothing without it) */
     /* Release D3D12 resources */
     /* The write-back's buffer over guest memory (the GPU layer's, step C5b)
      * goes here, as today, while guest memory is there; the GPU is idle. */
@@ -224,6 +228,7 @@ static void rc_abort_init(void)
     extern void (*g_gcm_fifo_flip_hook)(void);
     extern void (*g_rcap_mark_hook)(int end);
     rf_stop();
+    dlss_shutdown();   /* (RSX_DLSS_BG: its thread ends before the device goes) */
     g_gcm_fifo_flip_hook = NULL;
     g_rsx_report_hook = NULL;
     g_rcap_mark_hook = NULL;
@@ -420,6 +425,7 @@ static int present_queued(void)
 
 static void rc_overlay_tick(void)
 {
+    fg_tick();   /* (RC_FG_VK: the game's frame held behind a made one, when it is due; nothing without it) */
     /* Woken (rc_overlay_wake) with repaints off: the hold is made here
      * from the last frame shown, once the game has stopped presenting. */
     const int wake = s_overlay_wake && !s_overlay_repaint;
@@ -454,6 +460,8 @@ static void rc_overlay_tick(void)
      * a game that has stopped has none, and a window the compositor is not
      * showing never takes it) */
     if (now - s_game_frame_qpc < f.QuadPart / 4 && present_queued() == 1) return;
+    /* (frame generation making frames: the game's own Presents are all there are, see fg_repaint_held) */
+    if (!wake && now - s_game_frame_qpc < f.QuadPart / 4 && fg_repaint_held()) return;
 
     /* The held frame into the game's buffer for this index (cleared by the
      * next batch anyway), then into the window's as for any frame. */
@@ -552,6 +560,7 @@ static struct gpu_device* rc_gpu_device(void) { return s_d3d.initialized ? s_rc_
 static gpu_fence overlay_gpu_submit(uint32_t flags)
 {
     gpu_submit_desc how;
+    memset(&how, 0, sizeof how);
     how.swapchain = s_rc_swap;
     how.flags = GPU_SUBMIT_ACQUIRE_WAIT | GPU_SUBMIT_PRESENT_SIGNAL | flags;
     gpu_cmd_end(s_rc_dev, s_overlay_gpu_cmd);
@@ -628,7 +637,7 @@ static void rc_post_message(unsigned msg, unsigned long long wp, long long lp)
 static unsigned rc_back_buffer_count(void)  { return s_d3d.initialized ? s_rc_swap_n : 0; }   /* (step VC1) */
 static unsigned rc_back_buffer_format(void)
 {
-    return (unsigned)(s_hdr.active ? GPU_FORMAT_R16G16B16A16_FLOAT : GPU_FORMAT_R8G8B8A8_UNORM);
+    return (unsigned)hdr_swap_format(s_hdr.active, s_hdr.pq);   /* (RGBA8, FP16 scRGB or HDR10) */
 }
 static int rc_hdr(float* ui_scale, int* srgb)
 {

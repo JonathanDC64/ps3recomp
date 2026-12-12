@@ -508,7 +508,73 @@ static void stencil_of(const gpu_stencil_face* f, const gpu_pipeline_desc* desc,
  * description's (set_vb's is not used). From the cache: the creation
  * feedback's cache hit; with no hit (or no feedback) the driver has put it
  * in the cache. GPU_PIPELINE_STORE_ONLY: made with the cache, so the cache
- * has it, then destroyed at once (nothing has recorded it) and not kept. */
+ * has it, then destroyed at once (nothing has recorded it) and not kept;
+ * with GPU_CAP_PIPELINES_KEPT kept instead, for the draw that asks for the
+ * same pipeline (kept_take: it is not made again). */
+#define GPU_VK_KEPT 8192u   /* the kept table's slots (a power of two); 3/4 of them used at most */
+typedef struct gpu_vk_kept {
+    uint64_t   key;      /* kept_key; 0: a free slot (a taken one keeps its key, p none, for the probes past it) */
+    VkPipeline p;
+    uint32_t   dyn_dw, pad;
+} gpu_vk_kept;
+
+static uint64_t fnv_more(uint64_t h, const void* data, size_t n)
+{
+    const unsigned char* b = (const unsigned char*)data;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+/* What a pipeline is made of: the description's bytes (zeroed whole by its
+ * makers) with the shaders' handles left out, and each shader's code and
+ * entry (code[]: a draw's shaders are other handles than the start's build
+ * had, for the same code). Never 0. */
+static uint64_t kept_key(const gpu_pipeline_desc* desc, const uint64_t code[3])
+{
+    gpu_pipeline_desc k;
+    memcpy(&k, desc, sizeof k);
+    k.vs.id = k.gs.id = k.ps.id = 0;
+    uint64_t h = fnv_more(1469598103934665603ull, &k, sizeof k);
+    h = fnv_more(h, code, 3 * sizeof code[0]);
+    return h ? h : 1u;
+}
+/* Under pso_lock. A kept pipeline for key, taken out of the table. */
+static int kept_take(gpu_vk_device* dd, uint64_t key, VkPipeline* p, uint32_t* dyn_dw)
+{
+    if (!dd->kept || !dd->nkept) return 0;
+    for (uint32_t i = (uint32_t)key & (GPU_VK_KEPT - 1u), n = 0; n < GPU_VK_KEPT; i = (i + 1u) & (GPU_VK_KEPT - 1u), n++) {
+        gpu_vk_kept* const e = &dd->kept[i];
+        if (!e->key) return 0;
+        if (e->key == key && e->p) {
+            *p = e->p;
+            *dyn_dw = e->dyn_dw;
+            e->p = VK_NULL_HANDLE;
+            dd->nkept--;
+            dd->kept_taken++;
+            return 1;
+        }
+    }
+    return 0;
+}
+/* Under pso_lock. 0: not kept (the same one is kept already, or the table is
+ * full): the caller destroys it. Taken slots count as used, so a free slot
+ * is always left for the probes. */
+static int kept_put(gpu_vk_device* dd, uint64_t key, VkPipeline p, uint32_t dyn_dw)
+{
+    if (!dd->kept && !(dd->kept = (gpu_vk_kept*)calloc(GPU_VK_KEPT, sizeof *dd->kept))) return 0;
+    if (dd->nkept + dd->kept_taken >= GPU_VK_KEPT / 4u * 3u) return 0;
+    for (uint32_t i = (uint32_t)key & (GPU_VK_KEPT - 1u);; i = (i + 1u) & (GPU_VK_KEPT - 1u)) {
+        gpu_vk_kept* const e = &dd->kept[i];
+        if (e->key == key && e->p) return 0;
+        if (!e->key || e->key == key) {
+            e->key = key;
+            e->p = p;
+            e->dyn_dw = dyn_dw;
+            dd->nkept++;
+            return 1;
+        }
+    }
+}
+
 gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc, uint32_t flags, uint32_t* how)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
@@ -523,6 +589,7 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     VkPipelineCache cache;
     uint32_t vs_in = ~0u, ps_out = 0, ps_st = 0, ps_nwords = 0;   /* (step VC1) */
     const uint32_t* ps_words = NULL;
+    uint64_t code[3] = {0, 0, 0};   /* (kept_key) */
     memset(st, 0, sizeof st);
     gpu_vk_lock(&dd->lock);
     if (gpu_vk_slot_valid(&dd->layout_slots, desc->layout.id)) pl = dd->layout[GPU_HANDLE_INDEX(desc->layout.id)].pl;
@@ -533,6 +600,7 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
             break;
         }
         const gpu_vk_shader* const s = &dd->shader[GPU_HANDLE_INDEX(sh[k].id)];
+        code[k] = fnv_more(s->hash, s->entry, strlen(s->entry));
         st[nst].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st[nst].stage = stage[k];
         st[nst].module = s->module;
@@ -548,6 +616,29 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     }
     gpu_vk_unlock(&dd->lock);
     if (!pl || !GPU_VALID(desc->vs) || (GPU_VALID(desc->gs) && !dd->has_gs) || desc->nrt > 4) return r;
+    const int keep = (dd->base.caps.bits & GPU_CAP_PIPELINES_KEPT) != 0;
+    const uint64_t kkey = keep ? kept_key(desc, code) : 0;
+    if (keep && !(flags & GPU_PIPELINE_STORE_ONLY)) {   /* the start's build of this one, if it made it */
+        VkPipeline kp = VK_NULL_HANDLE;
+        uint32_t kdw = 0, idx = UINT32_MAX;
+        gpu_vk_lock(&dd->pso_lock);
+        const int got = kept_take(dd, kkey, &kp, &kdw);
+        if (got && dd->npso < GPU_VK_MAX_PIPELINES) {
+            idx = dd->npso++;
+            dd->pso[idx].p = kp;
+            dd->pso[idx].dyn_dw = kdw;
+        }
+        gpu_vk_unlock(&dd->pso_lock);
+        if (got) {
+            if (idx == UINT32_MAX) {
+                dd->vk.vkDestroyPipeline(dd->device, kp, NULL);
+                return r;
+            }
+            if (how) *how = GPU_PIPELINE_LOADED;
+            r.v = (uint64_t)idx + 1u;
+            return r;
+        }
+    }
 
     VkVertexInputBindingDescription vb;
     VkVertexInputAttributeDescription va[GPU_MAX_VERTEX_ATTRS];
@@ -716,7 +807,13 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) dd->pso_ns += fb.duration;
     gpu_vk_unlock(&dd->pso_lock);
     if (flags & GPU_PIPELINE_STORE_ONLY) {
-        dd->vk.vkDestroyPipeline(dd->device, p, NULL);
+        int kept = 0;
+        if (keep) {
+            gpu_vk_lock(&dd->pso_lock);
+            kept = kept_put(dd, kkey, p, desc->depth_write ? 1u : 0u);
+            gpu_vk_unlock(&dd->pso_lock);
+        }
+        if (!kept) dd->vk.vkDestroyPipeline(dd->device, p, NULL);
         if (how) *how = made;
         return r;
     }
@@ -885,6 +982,15 @@ void gpu_vk_pipe_release(gpu_vk_device* dd)
     if (dd->pso_made && getenv("PS3_PSO_LOG"))   /* (step VC2: what the pipeline cache's file saves) */
         printf("[VK] pipelines made on this device: %u, %u of them from the pipeline cache; %.1f ms in the driver\n",
                dd->pso_made, dd->pso_hits, (double)dd->pso_ns / 1e6);
+    if (dd->kept) {   /* (GPU_CAP_PIPELINES_KEPT: those no draw took) */
+        if (getenv("PS3_PSO_LOG"))
+            printf("[VK] kept start pipelines: %u taken by draws, %u never asked for\n", dd->kept_taken, dd->nkept);
+        for (uint32_t i = 0; i < GPU_VK_KEPT; i++)
+            if (dd->kept[i].p) dd->vk.vkDestroyPipeline(dd->device, dd->kept[i].p, NULL);
+        free(dd->kept);
+        dd->kept = NULL;
+        dd->nkept = dd->kept_taken = 0;
+    }
     if (dd->pso)
         for (uint32_t i = 0; i < dd->npso; i++) dd->vk.vkDestroyPipeline(dd->device, dd->pso[i].p, NULL);
     dd->npso = 0;

@@ -20,13 +20,14 @@
  * path's on Windows, the legacy renderer off it), the new path's D3D12 the
  * legacy renderer.
  */
-#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D))
+#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL_VULKAN)))
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS   /* getenv */
 #endif
 #include "rsx_out.h"
 #include "rsx_d3d12_backend.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,6 +169,127 @@ const char* rsx_out_renderer_info(const char** why)
     if (why) *why = r != ROUTE_NONE ? s_why : NULL;
     return route_name(r);
 }
+
+#if defined(_WIN32)
+int gpu_d3d12_crash_note(char* line, size_t cap);   /* (gpu/gpu.h) */
+#endif
+int rsx_out_crash_note(char* line, size_t cap)
+{
+#if defined(_WIN32)
+    return gpu_d3d12_crash_note(line, cap);   /* (only a thread inside its library notes one) */
+#else
+    if (line && cap) line[0] = 0;
+    return 0;
+#endif
+}
+
+/* The Upscaler row's reason and its footer: each renderer keeps its own (rsxc_up_why_<backend> in rsxc_dlss.inc,
+ * rsxc_up_drawing_<backend> in rsxc_up.inc), and the menu hears from the one that runs. Before a route is picked, the
+ * default's (D3D12's on Windows, Vulkan's elsewhere); on the routes without one (the legacy renderer, null): D3D12's on
+ * Windows, as before, and "none" elsewhere (nothing drew there). */
+#if defined(_WIN32)
+int rsxc_up_why_d3d12(void);
+int rsxc_up_drawing_d3d12(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+#endif
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+int rsxc_up_why_vk(void);
+int rsxc_up_drawing_vk(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+/* Vulkan's answers: its route, or no route yet where it is the default. */
+static int up_asks_vk(void)
+{
+    const long r = s_route;
+    return r == ROUTE_VULKAN || (ROUTE_DEFAULT == ROUTE_VULKAN && r == ROUTE_NONE);
+}
+#endif
+int rsxc_up_why(void);
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct);
+
+int rsxc_up_why(void)
+{
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+    if (up_asks_vk()) return rsxc_up_why_vk();
+#endif
+#if defined(_WIN32)
+    return rsxc_up_why_d3d12();
+#else
+    return 0;   /* (UP_WHY_NONE) */
+#endif
+}
+
+int rsxc_up_drawing(unsigned* rw, unsigned* rh, unsigned* ow, unsigned* oh, unsigned* pct)
+{
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+    if (up_asks_vk()) return rsxc_up_drawing_vk(rw, rh, ow, oh, pct);
+#endif
+#if defined(_WIN32)
+    return rsxc_up_drawing_d3d12(rw, rh, ow, oh, pct);
+#else
+    if (rw) *rw = 0u;
+    if (rh) *rh = 0u;
+    if (ow) *ow = 0u;
+    if (oh) *oh = 0u;
+    if (pct) *pct = 0u;
+    return 0;
+#endif
+}
+
+/* Frame generation's counters, amount and reason, for the menu and the frame counter: as the Upscaler row's above,
+ * each renderer keeps its own (rsxc_fg_*_d3d12 in rsxc_fg.inc, rsxc_fg_*_vk in rsxc_fgvk.inc) and these ask the one
+ * that runs. Vulkan makes frames on every platform (rsxc_vk.c's RC_FG_VK: FSR's everywhere, DLSS's on Windows and
+ * Linux); the routes without frame generation answer "none". */
+#if defined(PS3RECOMP_RSX_HAL_VULKAN)
+#define RSX_OUT_FG_VK 1
+#endif
+#if defined(_WIN32)
+#define RSX_OUT_FG_D3D12 1
+#endif
+#if defined(RSX_OUT_FG_D3D12) || defined(RSX_OUT_FG_VK)
+#define RSX_OUT_FG_DECL(sfx)                                                                                           \
+    uint64_t rsxc_fg_generated_count_##sfx(void);                                                                      \
+    uint64_t rsxc_fg_shown_count_##sfx(void);                                                                          \
+    int rsxc_fg_dlss_most_##sfx(void);                                                                                 \
+    int rsxc_fg_auto_pick_##sfx(void);                                                                                 \
+    int rsxc_fg_why_##sfx(void);                                                                                       \
+    int rsxc_fg_maker_##sfx(void);                                                                                     \
+    int rsxc_fg_counter_line_##sfx(char* out, int n, int base_fps);
+#if defined(RSX_OUT_FG_D3D12)
+RSX_OUT_FG_DECL(d3d12)
+#endif
+#if defined(RSX_OUT_FG_VK)
+RSX_OUT_FG_DECL(vk)
+#endif
+#undef RSX_OUT_FG_DECL
+#endif
+#if defined(RSX_OUT_FG_D3D12) && defined(RSX_OUT_FG_VK)
+#define RSX_OUT_FG_CALL(name, args, none) return s_route == ROUTE_VULKAN ? name##_vk args : name##_d3d12 args
+#elif defined(RSX_OUT_FG_D3D12)
+#define RSX_OUT_FG_CALL(name, args, none) return name##_d3d12 args
+#elif defined(RSX_OUT_FG_VK)
+#define RSX_OUT_FG_CALL(name, args, none) return s_route == ROUTE_VULKAN ? name##_vk args : (none)
+#else
+#define RSX_OUT_FG_CALL(name, args, none) return (none)
+#endif
+uint64_t rsxc_fg_generated_count(void);
+uint64_t rsxc_fg_shown_count(void);
+int rsxc_fg_dlss_most(void);
+int rsxc_fg_auto_pick(void);
+int rsxc_fg_why(void);
+int rsxc_fg_maker(void);
+int rsxc_fg_counter_line(char* out, int n, int base_fps);
+uint64_t rsxc_fg_generated_count(void) { RSX_OUT_FG_CALL(rsxc_fg_generated_count, (), 0); }
+uint64_t rsxc_fg_shown_count(void) { RSX_OUT_FG_CALL(rsxc_fg_shown_count, (), 0); }
+int rsxc_fg_dlss_most(void) { RSX_OUT_FG_CALL(rsxc_fg_dlss_most, (), 0); }
+int rsxc_fg_auto_pick(void) { RSX_OUT_FG_CALL(rsxc_fg_auto_pick, (), 0); }
+int rsxc_fg_why(void) { RSX_OUT_FG_CALL(rsxc_fg_why, (), 0); }
+int rsxc_fg_maker(void) { RSX_OUT_FG_CALL(rsxc_fg_maker, (), 0); }
+int rsxc_fg_counter_line(char* out, int n, int base_fps)
+{
+#if !defined(RSX_OUT_FG_D3D12)
+    if (out && n > 0) out[0] = 0;   /* (Vulkan's writes its own) */
+#endif
+    RSX_OUT_FG_CALL(rsxc_fg_counter_line, (out, n, base_fps), 0);
+}
+#undef RSX_OUT_FG_CALL
 
 /* The new path's table on d3d12, null and vulkan, NULL on legacy. One load
  * and up to three compares once the route is picked. */
@@ -459,4 +581,4 @@ int rsx_out_backend_init(uint32_t width, uint32_t height, const char* title)
 }
 #endif /* RSX_OUT_FALLS_BACK */
 
-#endif /* PS3RECOMP_RSX_HAL && (_WIN32 || PS3RECOMP_RSX_D3D12_VKD3D) */
+#endif /* PS3RECOMP_RSX_HAL && (_WIN32 || PS3RECOMP_RSX_D3D12_VKD3D || (__APPLE__ && PS3RECOMP_RSX_HAL_VULKAN)) */

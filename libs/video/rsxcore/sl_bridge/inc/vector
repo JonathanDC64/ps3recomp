@@ -1,0 +1,21 @@
+/*
+ * vector: a stand-in so the Streamline headers parse with no C++ library (MIT).
+ * This source is ours. The bridge is built with no standard include folders
+ * (build_sl_bridge.cmake); the headers name these and use them only in inline
+ * helpers the bridge never calls, so declarations are all that is needed.
+ */
+#pragma once
+#include <stddef.h>
+#include <type_traits>
+namespace std {
+template <class T> class vector {
+public:
+    vector();
+    ~vector();
+    size_t size() const;
+    void resize(size_t);
+    void push_back(const T&);
+    T& operator[](size_t);
+    const T& operator[](size_t) const;
+};
+}

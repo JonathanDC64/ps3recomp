@@ -190,7 +190,8 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->ucode_hash == k->ucode_hash && q->cmask == k->cmask &&
             q->cull == k->cull && q->depth == k->depth &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
-            q->uvclamp == k->uvclamp && q->hdrv == k->hdrv)
+            q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv &&
+            q->mv == k->mv)
             return q;
     }
     return NULL;
@@ -362,6 +363,193 @@ static void psj_finish(void)
     s_psj_fix_n = 0;
 }
 
+/* RSX_MV_BG (default 1, live; 0: as before): a missing motion-vector twin
+ * is built on a background thread instead of in the frame's batch. Its draws
+ * keep their plain pipeline meanwhile (no velocity of their own, as when a
+ * twin cannot be made) and take the twin from the first pre-pass after it is
+ * built. Nothing builds twins at the start (the pipeline index and the
+ * neutral manifest leave them out), so turning ambient occlusion or motion
+ * vectors on, or reaching a new area with them on, brought tens of twins in
+ * one frame at 20-47 ms each, and the frame waited for all of them. The
+ * builder compiles a twin's shaders too (hlsl, and vtext for a vertex
+ * program whose motion-vector form is not made yet): on the render thread
+ * they cost 20-200 ms a program in a place not seen before. The twins'
+ * vertex shaders are never freed (the VS cache only grows: mvb_collect gives
+ * the slot its form), and each job owns its pixel shader, freed on the
+ * render thread (mvb_collect).
+ * RSX_SHADOW_SOFT's variants (FXV_PCF, dr_pcfv) take the same road, their
+ * text compiled there too (hlsl): with the knob turned on, every program that
+ * samples a shadow map wants its variant at once (about 200 in Boletaria, up
+ * to 185 ms each, the load and the first turns of the camera stalling for
+ * seconds). Until one is built its draws keep the original program
+ * (vp_get_fp_pso), the edges hard for those frames. */
+#define MVB_MAX 512
+typedef struct {
+    gpu_pipeline_desc pd;
+    gpu_shader ps;
+    gm_rec rec;
+    char* hlsl;                         /* the pixel shader's text to compile first (pd.ps then), else NULL */
+    size_t hlsl_n;
+    char* vtext;                        /* RSX_MV: the vertex program's motion-vector form to compile first (pd.vs
+                                         * then), else NULL */
+    size_t vtext_n;
+    int vslot;                          /* its VS cache slot (vtext's), else -1 */
+    gpu_shader vs;                      /* vtext compiled: the slot's from mvb_collect */
+    int entry;                          /* its VPFPEntry, pending 2 until taken */
+    gpu_pipeline pso;
+    volatile LONG state;                /* 0 free, 1 queued, 2 building, 3 built */
+} MvbJob;
+static MvbJob s_mvb[MVB_MAX];
+static HANDLE s_mvb_sem;                /* one count per queued job */
+static int s_mvb_threads;               /* -1: none could start */
+static int s_mvb_pass;                  /* set during the draw pre-pass */
+
+static int mvb_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_MV_BG", 1));
+    return on;
+}
+
+static DWORD WINAPI mvb_worker(LPVOID arg)
+{
+    (void)arg;
+    t_mvb_builder = 1;
+    for (;;) {
+        WaitForSingleObject(s_mvb_sem, INFINITE);
+        for (int i = 0; i < MVB_MAX; i++) {
+            MvbJob* j = &s_mvb[i];
+            if (j->state != 1 || InterlockedCompareExchange(&j->state, 2, 1) != 1) continue;
+            if (j->vtext) {   /* (a twin's vertex program without its motion-vector form yet: that first) */
+                j->vs = sc_shader(GPU_SC_VS, j->vtext, j->vtext_n, "guest_vpmv", NULL, 0);
+                free(j->vtext);
+                j->vtext = NULL;
+                j->pd.vs = j->vs;
+                if (!GPU_VALID(j->vs)) {
+                    static int said;
+                    if (said < 4 && ++said)
+                        printf("[VP] RSX_MV: slot %d's motion-vector form did not build%s%s%c", j->vslot,
+                               t_sc_msg[0] ? ": " : "", t_sc_msg, 10);
+                }
+            }
+            if (j->vslot >= 0 && !GPU_VALID(j->vs))
+                j->pso = k_rc_no_pipe;   /* (no twin) */
+            else if (j->hlsl) {   /* (a soft-edge variant or a twin: its text first; none if it fails) */
+                j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
+                j->pd.ps = j->ps;
+                j->pso = GPU_VALID(j->ps) ? pso_create_cached(&j->pd, &j->rec) : k_rc_no_pipe;
+            } else
+                j->pso = pso_create_cached(&j->pd, &j->rec);
+            free(j->hlsl);
+            j->hlsl = NULL;
+            InterlockedExchange(&j->state, 3);
+            break;
+        }
+    }
+}
+
+/* vp_get_fp_pso in the pre-pass, on a twin's miss: the key goes into the
+ * cache as pending in the background (2) and the pipeline to the builders.
+ * 1 if queued (the caller returns none and the draw keeps its plain
+ * pipeline), 0 if not (the frame's batch builds it, as before). hlsl: the
+ * pixel shader's text, compiled by the builder (copied; pd.ps none and ps
+ * none), else NULL. vtext: VS cache slot vslot's motion-vector form, compiled
+ * by the builder first (pd.vs none; the job takes it when queued, else it
+ * stays the caller's), else NULL. */
+static int mvb_can(void) { return s_mvb_pass && s_mvb_threads >= 0 && mvb_on(); }
+static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key,
+                   const char* hlsl, int vslot, char* vtext)
+{
+    if (!s_mvb_pass || s_mvb_threads < 0 || !mvb_on()) return 0;
+    if (!s_mvb_threads) {
+        if (!s_mvb_sem && !(s_mvb_sem = CreateSemaphoreW(NULL, 0, MVB_MAX, NULL))) { s_mvb_threads = -1; return 0; }
+        const int want = psj_threads() > 1 ? 2 : 1;   /* below normal: the game's threads come first */
+        for (int t = 0; t < want; t++) {
+            HANDLE h = CreateThread(NULL, 0, mvb_worker, NULL, 0, NULL);
+            if (!h) break;
+            SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+            CloseHandle(h);
+            s_mvb_threads++;
+        }
+        if (!s_mvb_threads) { s_mvb_threads = -1; return 0; }
+    }
+    int slot = -1;
+    for (int i = 0; i < MVB_MAX; i++)
+        if (s_mvb[i].state == 0) { slot = i; break; }
+    if (slot < 0) return 0;
+    char* text = NULL;
+    const size_t tn = hlsl ? strlen(hlsl) : 0;
+    if (hlsl && !(text = (char*)malloc(tn + 1))) return 0;
+    if (text) memcpy(text, hlsl, tn + 1);
+    const int at = s_d3d.vp_fp_n;
+    VPFPEntry e = *key;
+    e.pso = k_rc_no_pipe; e.pending = 2;
+    vp_fp_insert(&e);
+    if (s_d3d.vp_fp_n != at + 1) { free(text); return 0; }   /* the cache could not grow */
+    MvbJob* j = &s_mvb[slot];
+    j->pd = *pd;
+    j->ps = ps;
+    j->rec = *rec;
+    j->hlsl = text;
+    j->hlsl_n = tn;
+    j->vtext = vtext;
+    j->vtext_n = vtext ? strlen(vtext) : 0;
+    j->vslot = vtext ? vslot : -1;
+    j->vs = (gpu_shader){0};
+    j->entry = at;
+    j->pso = k_rc_no_pipe;
+    InterlockedIncrement(&s_mvb_live);
+    InterlockedExchange(&j->state, 1);
+    ReleaseSemaphore(s_mvb_sem, 1, NULL);
+    if (key->fxv & FXV_PCF) {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_SHADOW_SOFT: the soft-edge variants build in the background; their draws keep "
+                   "the original shadow until then (RSX_MV_BG)%c", 10);
+    } else {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_MV: twins build in the background; their draws keep the plain pipeline until then (RSX_MV_BG)%c", 10);
+    }
+    return 1;
+}
+
+/* Before the draw pre-pass, on the render thread: the built twins into their
+ * cache entries (a failed one stays none, and its draws plain). */
+static void mvb_collect(void)
+{
+    if (!s_mvb_live) return;
+    int took = 0;
+    for (int i = 0; i < MVB_MAX; i++) {
+        MvbJob* j = &s_mvb[i];
+        if (j->state != 3) continue;
+        VPFPEntry* e = &s_d3d.vp_fp[j->entry];
+        e->pso = j->pso;
+        e->pending = 0;
+        if (!j->pso.v) {
+            static int said;
+            if (said < 16 && ++said)
+                printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
+                       (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original" : "motion-vector twin", 10);
+        }
+        if (j->vslot >= 0) {   /* (the slot's motion-vector form from now: none if it failed, as mv_vs) */
+            VPVSEntry* const ve = &s_d3d.vp_vs[j->vslot];
+            ve->vsm = j->vs;
+            ve->vsm_bg = 0;
+            free(ve->vsm_code);
+            ve->vsm_code = NULL;
+            j->vs = (gpu_shader){0};
+            j->vslot = -1;
+        }
+        sc_shader_drop(&j->ps);
+        InterlockedExchange(&j->state, 0);
+        InterlockedDecrement(&s_mvb_live);
+        took++;
+    }
+    { static int said;
+      if (took && said < 3 && ++said) printf("[D3D12] %d pipelines built in the background (RSX_MV_BG)%c", took, 10); }
+}
+
 /* The fragment programs' texts are rsxc_shader.c's (step C3a): the b1
  * binding, the variants list (fp_variants.txt), the program memo, the
  * sprite-edge clamp's pixel half and the HDR variants. These keep the names
@@ -440,8 +628,8 @@ static u32 fp_units_at(u32 off) { return rsxc_fp_units_at(off); }
  * then a candidate, as all targets are 1:1. The margin is still half a guest
  * pixel: for art drawn at half size that is one texel, which keeps the
  * filter inside the sprite, and for art drawn 1:1 it is the edge texel's
- * centre, where 1:1 already samples. Art drawn larger than 1:1 is not helped
- * (its margin stays under half a texel).
+ * centre, where 1:1 already samples. Art drawn larger than 1:1 keeps half a
+ * texel instead (rsx_texscale[unit].zw, uvclamp_margin).
  *
  * The scale reaches the shader as a constant (rsx_alphatest.w, vp_record_cb),
  * not in its text: one shader and one pipeline serve every scale, so a
@@ -508,6 +696,51 @@ static gpu_shader uvc_vs4(int i)
     free(e->vs4_code);
     e->vs4_code = NULL;
     return e->vs4;
+}
+
+/* RSX_MV: VS cache slot i's program in its motion-vector form
+ * (rsxc_vs_inject_mv: b0 is the draw's bank and the next, its match's
+ * constants), made from the copy of its bytes at its first twin draw and
+ * never freed; none if it does not build, and the draw then has no twin.
+ * mv_vs_make: its text into s_mv_vs_hlsl (the render thread's). */
+static char s_mv_vs_hlsl[262144];
+static int mv_vs_make(const VPVSEntry* e)
+{
+    rsxc_vs_program vp;
+    memset(&vp, 0, sizeof vp);
+    vp.code = e->vsm_code; vp.vlen = e->vsm_len; vp.vstart = e->start * 16u; vp.hash = e->hash;
+    return rsxc_vs_text(&vp, e->fetch, s_mv_vs_hlsl, sizeof s_mv_vs_hlsl, NULL) > 0 &&
+           rsxc_vs_inject_mv(s_mv_vs_hlsl, sizeof s_mv_vs_hlsl, VP_CB_STRIDE / 16u);
+}
+static gpu_shader mv_vs(int i)
+{
+    if (i < 0 || i >= s_d3d.vp_vs_n) return (gpu_shader){0};
+    VPVSEntry* e = &s_d3d.vp_vs[i];
+    if (GPU_VALID(e->vsm) || !e->vsm_code) return e->vsm;
+    if (mv_vs_make(e))
+        e->vsm = sc_shader(GPU_SC_VS, s_mv_vs_hlsl, strlen(s_mv_vs_hlsl), "guest_vpmv", NULL, 0);
+    if (!GPU_VALID(e->vsm)) {
+        static int said;
+        if (said < 4 && ++said)
+            printf("[VP] RSX_MV: slot %d's motion-vector form did not build%s%s%c", i,
+                   t_sc_msg[0] ? ": " : "", t_sc_msg, 10);
+    }
+    free(e->vsm_code);
+    e->vsm_code = NULL;
+    return e->vsm;
+}
+/* RSX_MV_BG: slot i's motion-vector form's text for the builder (mvb_add),
+ * malloc'd; NULL when it is made already, being made, or its text cannot be
+ * made (mv_vs then says so). */
+static char* mv_vs_text(int i)
+{
+    if (i < 0 || i >= s_d3d.vp_vs_n) return NULL;
+    const VPVSEntry* e = &s_d3d.vp_vs[i];
+    if (GPU_VALID(e->vsm) || !e->vsm_code || e->vsm_bg || !mv_vs_make(e)) return NULL;
+    const size_t n = strlen(s_mv_vs_hlsl);
+    char* const t = (char*)malloc(n + 1);
+    if (t) memcpy(t, s_mv_vs_hlsl, n + 1);
+    return t;
 }
 
 /* Step V5: a kind-4 draw's corners (the table rsxc_vs_inject_uvclamp reads),
@@ -667,6 +900,106 @@ static u32 dr_hdrv(const D3D12DrawRecord* dr)
  * makes it (rsxc_shader_hdr); also the route's shader_hdr. Returns how many
  * clamps or samples it changed. */
 static int rc_shader_hdr(char* hlsl, u32 cap, u32 hdrv) { return rsxc_shader_hdr(hlsl, cap, hdrv); }
+
+/* RSX_FX_BOX_FP=<hex fp>[,...], RSX_FX_LINE_FP=<hex fp>[,...] and
+ * RSX_FX_SPREAD_FP=<hex fp>[,...] (live; the port names 0xB41801, 0xB40D01 and
+ * 0xB41881,0xB41C81): the programs that get each effects-quality variant while
+ * RSX_FX is on. 1 if fp is in list w (FX_BOX, FX_LINE, FX_SPREAD). */
+#define FX_FP_MAX 8
+enum { FX_BOX, FX_LINE, FX_SPREAD, FX_LISTS };
+static int fx_fp_named(int w, u32 fp)
+{
+    static const char* const k_name[FX_LISTS] = { "RSX_FX_BOX_FP", "RSX_FX_LINE_FP", "RSX_FX_SPREAD_FP" };
+    static u32 s_fp[FX_LISTS][FX_FP_MAX];
+    static int n[FX_LISTS];
+    static unsigned gen[FX_LISTS];
+    if (gen[w] != ps3_env_gen) {
+        gen[w] = ps3_env_gen;
+        n[w] = 0;
+        const char* e = getenv(k_name[w]);
+        while (e && *e && n[w] < FX_FP_MAX) {
+            char* end = NULL;
+            const unsigned long v = strtoul(e, &end, 16);
+            if (end == e) break;
+            if (v) s_fp[w][n[w]++] = (u32)v;
+            e = end;
+            while (*e == ',' || *e == ' ') e++;
+        }
+    }
+    for (int i = 0; i < n[w]; i++) if (s_fp[w][i] == fp) return 1;
+    return 0;
+}
+
+/* The effects-quality variant of a draw (PSO key; RSX_FX): 0 with RSX_FX off,
+ * for a program not named, or when the target it samples (unit 0) is not
+ * scaled above 100% (then the game's taps already meet).
+ * LINE (a line blur with few taps): FXV_LINE.
+ * SPREAD (the depth-of-field blur passes, taps 2 game texels apart): a named
+ * program whose unit-0 source is scaled above 100%: FXV_BOX and FXV_ALL (every
+ * tap) with the source's scale in percent (at most 800); otherwise 0.
+ * BOX (the one-tap shrink): a named program that shrinks the target it samples
+ * (unit 0) 2:1 or more at its guest size. How many host texels its tap spans
+ * is the source's scale over the destination's, s_eff (the destination: the
+ * scale rt_host_dim gives a target of the draw's guest viewport size):
+ * FXV_BOX and s_eff in percent (at most 800) when it is above 100, else 0, as
+ * the tap then reads one texel's worth of the destination's. */
+/* RSX_SHADOW_SOFT=1 (live, default 0; a port's "Shadow edges: Soft" row):
+ * soft shadow edges. A draw that samples a shadow map (dr_shadow_mask) gets
+ * the program's FXV_PCF variant (fx_pcf in rsxc_shader.c): each compare tap
+ * a rotated 9-tap filter whose step is RSX_SHADOW_SOFT_RADIUS (default 10)
+ * tenths of a guest texel, so the same piece of the world at every shadow
+ * resolution (RSX_SHADOW_SCALE, or the render scale the map follows without
+ * it); the taps stay in their cell of an atlas RSX_SHADOW_SOFT_CELLS (default
+ * 1, the whole map; the port names Demon's Souls's 2x2 of cascades) a side.
+ * The scale is the first shadow unit's surface's (tex_z, from the pre-pass);
+ * a draw with no depth surface bound on a shadow unit gets no variant.
+ * 0 with the knob off, so no variant and no text change. Integrated GPUs keep
+ * their atlas cap (RSX_SHADOW_MAX, zeta_shadow_pct), which bounds the step. */
+static u32 zeta_scale_pct(int slot);   /* rsxc_targets.inc */
+static u32 dr_pcfv(const D3D12DrawRecord* dr)
+{
+    static int on = 0, cells = 1, rad = 10;
+    PS3_KNOB(on, ps3_env_int("RSX_SHADOW_SOFT", 0) != 0);
+    if (!on || !dr->fp_addr) return 0;
+    const u32 m = dr_shadow_mask(dr);
+    if (!m) return 0;
+    PS3_KNOB(cells, ps3_env_int("RSX_SHADOW_SOFT_CELLS", 1));
+    PS3_KNOB(rad, ps3_env_int("RSX_SHADOW_SOFT_RADIUS", 10));
+    u32 pct = 0;   /* (tex_z: only the units the program samples, so stale state on another unit is no shadow) */
+    for (int u = 0; u < RSX_FP_UNITS; u++)
+        if (((m >> u) & 1u) && dr->tex_z[u] >= 0) { pct = zeta_scale_pct(dr->tex_z[u]); break; }
+    if (!pct) return 0;
+    if (pct < 25) pct = 25;
+    if (pct > 800) pct = 800;
+    return FXV_PCF_MAKE(pct, cells < 1 ? 1 : cells > 15 ? 15 : cells, rad < 1 ? 1 : rad > 255 ? 255 : rad);
+}
+
+static u32 dr_fxv(const D3D12DrawRecord* dr)
+{
+    { const u32 pv = dr_pcfv(dr); if (pv) return pv; }   /* (no shadow-sampling program is a post-chain one) */
+    if (!rsx_fx_on() || !dr->fp_addr) return 0;
+    const int line = fx_fp_named(FX_LINE, dr->fp_addr);
+    const int spread = !line && fx_fp_named(FX_SPREAD, dr->fp_addr);
+    if (!line && !spread && !fx_fp_named(FX_BOX, dr->fp_addr)) return 0;
+    const int k = dr->tex_rt[0];
+    if (k < 0 || k >= MAX_OFF_RTS || !GPU_VALID(s_d3d.off_rt[k].tex)) return 0;
+    const OffRT* r = &s_d3d.off_rt[k];
+    if (!r->w || !r->h || (!line && (!dr->vp_w || !dr->vp_h))) return 0;
+    const u32 pct = (u32)(((u64)off_rt_own_hw(r) * 100 + r->w / 2) / r->w);
+    if (pct <= 100) return 0;
+    if (line) return FXV_LINE;
+    if (spread) return FXV_BOX | FXV_ALL | (pct > 800 ? 800u : pct);
+    if ((u64)dr->vp_w * 2 > r->w || (u64)dr->vp_h * 2 > r->h) return 0;
+    const u32 dst = rt_host_dim(dr->vp_w, dr->vp_h, 100);
+    const u32 eff = dst ? (u32)(((u64)pct * 100 + dst / 2) / dst) : 0;
+    if (eff <= 100) return 0;
+    return FXV_BOX | (eff > 800 ? 800u : eff);
+}
+
+/* A fragment program's text in effects-quality variant fxv (dr_fxv), as
+ * vp_get_fp_pso makes it (rsxc_shader_fx). Returns how many samples it
+ * changed. */
+static int rc_shader_fx(char* hlsl, u32 cap, u32 fxv) { return rsxc_shader_fx(hlsl, cap, fxv); }
 
 /* At a batch's start, before any target is made: the targets promoted in this
  * batch, as the last batch found them. */

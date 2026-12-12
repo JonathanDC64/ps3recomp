@@ -72,6 +72,17 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
         vsize > (SYS_VM_REGION_END - SYS_VM_REGION_BASE))
         return (int64_t)(int32_t)CELL_EINVAL;
 
+    /* The sys_memory window's second range covers this region (vm.h, PS3_SYSMEM_HIGH_MB) */
+    if (vm_sysmem_high_size()) {
+        static int said;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[sys_vm] sys_vm_memory_map refused: PS3_SYSMEM_HIGH_MB puts the sys_memory window "
+                            "over the sys_vm region (0x%08X-0x%08X)\n", SYS_VM_REGION_BASE, SYS_VM_REGION_END);
+        }
+        return (int64_t)(int32_t)CELL_ENOMEM;
+    }
+
     if (s_vm_bump_ptr + vsize > SYS_VM_REGION_END)
         return (int64_t)(int32_t)CELL_ENOMEM;
 

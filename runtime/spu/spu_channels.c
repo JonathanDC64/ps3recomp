@@ -27,6 +27,22 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <xmmintrin.h>   /* _mm_getcsr / _mm_setcsr: the SPU's float mode, spu_run_with_halt */
 #define SPU_HAVE_MXCSR 1
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+/* arm64: the float mode is FPCR. Its FZ bit (24) flushes denormal inputs and
+ * results to zero alike, for scalar and Advanced SIMD (NEON) single and double
+ * precision: x86's DAZ and FTZ together. */
+#define SPU_HAVE_FPCR 1
+#define SPU_FPCR_FZ (1ull << 24)
+static inline uint64_t spu_fpcr_get(void)
+{
+    uint64_t v;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(v));
+    return v;
+}
+static inline void spu_fpcr_set(uint64_t v)
+{
+    __asm__ volatile("msr fpcr, %0" : : "r"(v) : "memory");
+}
 #endif
 #ifndef _WIN32
 #include <sched.h>   /* sched_yield */
@@ -355,7 +371,7 @@ static int spu_interp_img(uint32_t* entry_lsa);
 int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
 {
     int halted = 0;
-#ifdef SPU_HAVE_MXCSR
+#if defined(SPU_HAVE_MXCSR) || defined(SPU_HAVE_FPCR)
     /* The SPU's single precision has no denormals: one read is zero, and a
      * result too small to be normal is zero. RPCS3 runs its SPU threads with
      * DAZ and FTZ for that (gv_set_zeroing_denormals). Without them x86 does
@@ -365,11 +381,18 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
      * denormal and underflow flags in every 2 s window. Its mixer fell behind
      * and the sound looped (#403). The caller's mode comes back on the way
      * out, as a PPU thread can run a job inline; a halt's longjmp restores the
-     * mode setjmp saw, which is this one. SPU_FTZ=0 keeps the host's mode. */
+     * mode setjmp saw, which is this one. SPU_FTZ=0 keeps the host's mode.
+     * On arm64 the same is FPCR's FZ bit (above); the mode comes back at the
+     * end in both cases, after a halt too. */
     static int s_ftz = -1;
     PS3_KNOB(s_ftz, ps3_env_int("SPU_FTZ", 1));
+#endif
+#ifdef SPU_HAVE_MXCSR
     const unsigned csr_in = _mm_getcsr();
     if (s_ftz) _mm_setcsr(csr_in | 0x8040u);   /* FTZ (bit 15) and DAZ (bit 6) */
+#elif defined(SPU_HAVE_FPCR)
+    const uint64_t fpcr_in = spu_fpcr_get();
+    if (s_ftz) spu_fpcr_set(fpcr_in | SPU_FPCR_FZ);
 #endif
     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
      * with r3/r4 zeroed in SOME runs while the jm2 runner sets them -- count
@@ -451,6 +474,8 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
 #ifdef SPU_HAVE_MXCSR
     if (s_ftz) _mm_setcsr(csr_in);
+#elif defined(SPU_HAVE_FPCR)
+    if (s_ftz) spu_fpcr_set(fpcr_in);
 #endif
     return halted;
 }
@@ -507,18 +532,25 @@ static SRWLOCK      s_mfc_claim_lock = SRWLOCK_INIT;
 static SPU_TLS int t_mfc_slot = -1;
 static int g_spu_mfc_hint = 1;
 static MFC_NOINLINE mfc_engine* mfc_for_slow(spu_context* ctx);
+/* A slot's owner, read with acquire: a thread that finds its context there (another's too: the PPU's proxy
+ * commands) sees the engine as the claim initialized it. On x86 a plain load; on arm64 a plain load could see the
+ * owner before the engine's reset. */
+static inline spu_context* mfc_slot_owner(int i)
+{
+    return (spu_context*)ReadPointerAcquire((PVOID const volatile*)&s_mfc_slots[i].ctx);
+}
 static inline mfc_engine* mfc_for(spu_context* ctx)
 {
     const uint32_t h = ctx->mfc_slot1 - 1u;
-    if (h < SPU_MAX_CONTEXTS && g_spu_mfc_hint && s_mfc_slots[h].ctx == ctx) return &s_mfc_slots[h].mfc;
+    if (h < SPU_MAX_CONTEXTS && g_spu_mfc_hint && mfc_slot_owner((int)h) == ctx) return &s_mfc_slots[h].mfc;
     const int s = t_mfc_slot;
-    if (s >= 0 && s_mfc_slots[s].ctx == ctx) { ctx->mfc_slot1 = (uint32_t)s + 1u; return &s_mfc_slots[s].mfc; }
+    if (s >= 0 && mfc_slot_owner(s) == ctx) { ctx->mfc_slot1 = (uint32_t)s + 1u; return &s_mfc_slots[s].mfc; }
     return mfc_for_slow(ctx);
 }
 static MFC_NOINLINE mfc_engine* mfc_for_slow(spu_context* ctx)
 {
     for (int i = 0; i < SPU_MAX_CONTEXTS; i++)
-        if (s_mfc_slots[i].ctx == ctx) {
+        if (mfc_slot_owner(i) == ctx) {
             t_mfc_slot = i;
             ctx->mfc_slot1 = (uint32_t)i + 1u;
             return &s_mfc_slots[i].mfc;
@@ -531,7 +563,7 @@ static MFC_NOINLINE mfc_engine* mfc_for_slow(spu_context* ctx)
     for (int i = 0; i < SPU_MAX_CONTEXTS && !e; i++) {
         if (s_mfc_slots[i].ctx != NULL) continue;
         mfc_engine_init(&s_mfc_slots[i].mfc);
-        s_mfc_slots[i].ctx = ctx;
+        WritePointerRelease((PVOID volatile*)&s_mfc_slots[i].ctx, ctx);   /* (after the reset: mfc_slot_owner) */
         e = &s_mfc_slots[i].mfc;
     }
     if (!e) {
@@ -571,12 +603,12 @@ void spu_mfc_release(spu_context* ctx)
     /* Only this thread puts ctx in a slot, so a scan without the lock that
      * does not find it is final: a job that never did a DMA skips the lock. */
     int in = 0;
-    for (int i = 0; i < SPU_MAX_CONTEXTS && !in; i++) in = s_mfc_slots[i].ctx == ctx;
+    for (int i = 0; i < SPU_MAX_CONTEXTS && !in; i++) in = mfc_slot_owner(i) == ctx;
     if (!in) return;
     AcquireSRWLockExclusive(&s_mfc_claim_lock);
     for (int i = 0; i < SPU_MAX_CONTEXTS; i++) {
         if (s_mfc_slots[i].ctx != ctx) continue;
-        s_mfc_slots[i].ctx = NULL;
+        WritePointerRelease((PVOID volatile*)&s_mfc_slots[i].ctx, NULL);
         break;
     }
     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
@@ -590,7 +622,7 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
 {
     int any = 0;
     for (int i = 0; i < SPU_MAX_CONTEXTS && !any; i++) {
-        const uintptr_t c = (uintptr_t)s_mfc_slots[i].ctx;
+        const uintptr_t c = (uintptr_t)mfc_slot_owner(i);
         any = c >= lo && c < hi;
     }
     if (!any) return;
@@ -602,7 +634,7 @@ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
         if (n < 16 && ++n)
             fprintf(stderr, "[SPU] MFC slot of ctx %p (img=%d) given back after its job%c",
                     (void*)c, s_mfc_slots[i].ctx->image_id, 10);
-        s_mfc_slots[i].ctx = NULL;
+        WritePointerRelease((PVOID volatile*)&s_mfc_slots[i].ctx, NULL);
     }
     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
 }
@@ -1326,11 +1358,26 @@ static int channel_is_mfc(uint32_t ch)
  * gave it: the number to compare between builds. Ticks from spu_wrch_full,
  * the clock is read once per 1024 calls. */
 static SPU_THREAD_LOCAL unsigned long long t_nap_ticks;   /* QPC ticks in spu_llar_idle_wait */
+/* The calling thread's CPU time (user + kernel), in ns: what the image's host
+ * thread really costs, beside the steps it ran. */
+static unsigned long long spu_rate_thread_cpu_ns(void)
+{
+#ifdef _WIN32
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) return 0;
+    return ((((unsigned long long)k.dwHighDateTime << 32) | k.dwLowDateTime) +
+            (((unsigned long long)u.dwHighDateTime << 32) | u.dwLowDateTime)) * 100ull;
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
+}
 static void spu_rate_tick(spu_context* ctx)
 {
     const int s_img = spu_rate_img();
     if (s_img < 0 || ctx->image_id != s_img) return;
-    static SPU_THREAD_LOCAL unsigned long long wr, t0, st0, wr0, x0, ll0, nt0, pt0, lu0, ls0;
+    static SPU_THREAD_LOCAL unsigned long long wr, t0, st0, wr0, x0, ll0, nt0, pt0, lu0, ls0, cpu0;
     static SPU_THREAD_LOCAL long nap0;
     extern volatile long g_spu_llar_naps;
     if ((++wr & 1023u) != 0) return;
@@ -1341,7 +1388,7 @@ static void spu_rate_tick(spu_context* ctx)
 #endif
     if (!t0) { t0 = now; st0 = ctx->steps; wr0 = wr; x0 = t_spu_xfers;
                ll0 = ctx->dbg_getllar; nap0 = g_spu_llar_naps; nt0 = t_nap_ticks;
-               pt0 = t_poll_ticks; lu0 = t_llu_n; ls0 = t_llu_same; return; }
+               pt0 = t_poll_ticks; lu0 = t_llu_n; ls0 = t_llu_same; cpu0 = spu_rate_thread_cpu_ns(); return; }
     if (now - t0 < 2ull * (unsigned long long)f.QuadPart) return;
     const double s = (double)(now - t0) / (double)f.QuadPart;
     const double nap_s = (double)(t_nap_ticks - nt0) / (double)f.QuadPart;
@@ -1349,12 +1396,16 @@ static void spu_rate_tick(spu_context* ctx)
     double poll_s = (double)(t_poll_ticks - pt0) / (double)f.QuadPart - nap_s;
     if (poll_s < 0) poll_s = 0;
     const double steps = (double)(uint32_t)(ctx->steps - (uint32_t)st0);
+    const unsigned long long cpu = spu_rate_thread_cpu_ns();
+    const double cpu_s = (double)(cpu - cpu0) / 1e9;
     fprintf(stderr, "[spu-rate] img=%d per s: steps=%.0f wrch_full=%.0f dma=%.0f getllar=%.0f"
-                    " naps=%.0f napping=%.0f%% polling=%.0f%% putllc=%.0f (same %.0f) | %.0f steps per busy ms%c",
+                    " naps=%.0f napping=%.0f%% polling=%.0f%% putllc=%.0f (same %.0f) | %.0f steps per busy ms"
+                    " | thread cpu %.1f%%, %.2f ns per step%c",
             s_img, steps / s, (wr - wr0) / s, (t_spu_xfers - x0) / s,
             (ctx->dbg_getllar - ll0) / s, (g_spu_llar_naps - nap0) / s, 100.0 * nap_s / s,
             100.0 * poll_s / s, (t_llu_n - lu0) / s, (t_llu_same - ls0) / s,
-            s > nap_s ? steps / ((s - nap_s) * 1000.0) : 0.0, 10);
+            s > nap_s ? steps / ((s - nap_s) * 1000.0) : 0.0,
+            100.0 * cpu_s / s, steps > 0 ? cpu_s * 1e9 / steps : 0.0, 10);
 #ifdef SPU_HAVE_MXCSR
     /* The thread's float mode and sticky flags since the last line: a
      * denormal operand (DE) or an underflow (UE) in its code. With SPU_FTZ=0
@@ -1365,7 +1416,7 @@ static void spu_rate_tick(spu_context* ctx)
 #endif
     t0 = now; st0 = ctx->steps; wr0 = wr; x0 = t_spu_xfers;
     ll0 = ctx->dbg_getllar; nap0 = g_spu_llar_naps; nt0 = t_nap_ticks; pt0 = t_poll_ticks;
-    lu0 = t_llu_n; ls0 = t_llu_same;
+    lu0 = t_llu_n; ls0 = t_llu_same; cpu0 = cpu;
 }
 
 #if defined(_MSC_VER)
@@ -1908,6 +1959,54 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
  * ===========================================================================*/
 static SPU_NOINLINE u128 spu_rdch_full(spu_context* ctx, uint32_t channel);
 
+/* SPU_SLOW_CPU=<image>:<factor> (live), a test knob: that image's code as on
+ * a CPU <factor> times slower. Before each channel read that takes the full
+ * path (the mailbox, signal and event reads a program waits on between its
+ * rounds of work), its thread spins for (factor - 1) times the CPU time it
+ * used since the previous such read returned. The spin follows the thread's
+ * own CPU clock, so time it waits or is preempted doesn't count, and a faster
+ * build of the code gets a proportionally shorter spin. For checking on a
+ * fast PC how much headroom a program has before it falls behind (Demon's
+ * Souls' synth: its sound repeats when it does). -1 if unset. */
+static int spu_slow_cpu_img(double* factor)
+{
+    const char* e = getenv("SPU_SLOW_CPU");
+    if (!e) return -1;
+    char* end;
+    const long img = strtol(e, &end, 0);
+    if (end == e || *end != ':') return -1;
+    const double f = strtod(end + 1, NULL);
+    if (!(f > 1.0) || f > 100.0) return -1;
+    *factor = f;
+    return (int)img;
+}
+
+static unsigned long long spu_slow_thread_clock(void)   /* the calling thread's CPU time, in its own units */
+{
+#ifdef _WIN32
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return (unsigned long long)c;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
+}
+
+static SPU_NOINLINE u128 spu_rdch_slow_cpu(spu_context* ctx, uint32_t channel, double factor)
+{
+    static SPU_THREAD_LOCAL unsigned long long base;
+    const unsigned long long now = spu_slow_thread_clock();
+    if (base && now > base) {
+        const unsigned long long until = now + (unsigned long long)((double)(now - base) * (factor - 1.0));
+        while (spu_slow_thread_clock() < until) YieldProcessor();
+    }
+    const u128 v = spu_rdch_full(ctx, channel);
+    base = spu_slow_thread_clock();
+    return v;
+}
+
 /* The MFC status reads that follow each DMA and atomic (see spu_wrch). */
 u128 spu_rdch(spu_context* ctx, uint32_t channel)
 {
@@ -1919,6 +2018,11 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
         default: break;
         }
     }
+    static int s_slow_img = -1;
+    static double s_slow_f = 1.0;
+    PS3_KNOB(s_slow_img, spu_slow_cpu_img(&s_slow_f));
+    if (__builtin_expect(s_slow_img >= 0, 0) && ctx->image_id == s_slow_img)
+        return spu_rdch_slow_cpu(ctx, channel, s_slow_f);
     return spu_rdch_full(ctx, channel);
 }
 

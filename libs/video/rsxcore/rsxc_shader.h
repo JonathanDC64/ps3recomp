@@ -30,6 +30,8 @@ struct rsx_state;
  *                     shaders; their key is a vertex shader's
  *                     (rsxc_shader_key(0, ...)).
  *  rsxc_shader_hdr    rsx_d3d12_shader_hdr: the HDR variant hdrv, in place.
+ *  rsxc_shader_fx     (no export has it) the effects-quality variant fxv, in
+ *                     place; see FXV_BOX, FXV_LINE and FXV_PCF.
  *  rsxc_shader_key    rsx_d3d12_shader_key: the .dxbc cache key of a text.
  *  rsxc_program_hash64  rsx_d3d12_program_hash64: the pipeline index's
  *                     fingerprint of a program.
@@ -38,6 +40,40 @@ struct rsx_state;
 int rsxc_shader_hlsl(int fragment, const u8* ucode, u32 ucode_len, u32 vp_start_slot,
                      int exp32, u32 cube_mask, u32 d2c_mask, char* out, u32 cap);
 int rsxc_shader_hdr(char* hlsl, u32 cap, u32 hdrv);
+
+/* The effects-quality variants of a fragment program (RSX_FX, dr_fxv in
+ * rsxc_fp.inc; a port's "Effects quality: High" row): fxv is 0, or
+ * one of these, with BOX's low 16 bits the scale of the target it reads, in
+ * percent (101-800). rsxc_shader_fx rewrites the text in place and returns
+ * how many samples it changed; 0, with the text as it was, when fxv is 0, the
+ * program is not the shape the variant expects, or the text would not fit
+ * in cap.
+ *   FXV_BOX   a program with one tap of unit 0 (the shrink into the
+ *             depth-of-field and bloom targets): that tap averages the
+ *             host texels the tap covers at the game's size.
+ *   FXV_ALL   with FXV_BOX: every unit-0 tap of the program becomes the
+ *             average (the depth-of-field blur passes, whose 16 taps lie
+ *             2 game texels apart and so skip host texels at 200%), not
+ *             only a program with one; the helper is made once.
+ *   FXV_LINE  a program with one centre tap of unit 0 (its coordinate is the
+ *             interpolant's) and taps along a line from it (the camera
+ *             motion blur's): each tap averages a short run along that line
+ *             as far as the line's step is long in host texels. */
+#define FXV_BOX  0x01000000u
+#define FXV_LINE 0x02000000u
+#define FXV_ALL  0x04000000u
+/* FXV_PCF (RSX_SHADOW_SOFT, dr_pcfv in rsxc_fp.inc; a port's "Shadow edges:
+ * Soft" row), apart from the three above: every depth-compare tap of the
+ * program becomes a rotated 9-tap filter (fx_pcf in rsxc_shader.c). Its low
+ * 12 bits are the shadow map's host size over its guest size in percent
+ * (25-800), bits 12-15 the atlas cells a side (1-15), bits 16-23 the kernel's
+ * step in tenths of a guest texel (1-255). */
+#define FXV_PCF  0x08000000u
+#define FXV_PCF_MAKE(pct, cells, rad) (FXV_PCF | ((u32)(pct) & 0xFFFu) | (((u32)(cells) & 0xFu) << 12) |                                        (((u32)(rad) & 0xFFu) << 16))
+#define FXV_PCF_PCT(v)    ((v) & 0xFFFu)
+#define FXV_PCF_CELLS(v)  (((v) >> 12) & 0xFu)
+#define FXV_PCF_RADIUS(v) (((v) >> 16) & 0xFFu)
+int rsxc_shader_fx(char* hlsl, u32 cap, u32 fxv);
 u64 rsxc_shader_key(int fragment, const char* hlsl);
 u64 rsxc_program_hash64(int fragment, const u8* ucode, u32 ucode_len);
 int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max);
@@ -70,6 +106,26 @@ int rsxc_fp_baked(void);
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap);
 const char* rsxc_uvclamp_gs_hlsl(size_t* len);
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch);
+/* RSX_MV (rsxc_mv.inc): a vertex text that also outputs the clip position
+ * from a second bank in b0, bank_f4 float4s on (MVCUR, MVPREV), and a
+ * single-target fragment text that writes the motion between them to
+ * target 1. 0 leaves the text as it was. */
+int rsxc_vs_inject_mv(char* hlsl, size_t cap, u32 bank_f4);
+int rsxc_fp_inject_mv(char* hlsl, size_t cap, int blended);
+/* RSX_MV's camera cut test (rsxc_mv.inc's mv_cm_pick; the unit test is libs/video/tests/test_mv_cut.c): the limits
+ * at 60 fps are 25 degrees and 2 m a batch. rsxc_mv_cut (rsxc_shader.c) says what a rate of 2 (a base of 30 fps) does
+ * to them. 1 for a cut; *widened is set if the plain limits would have cut where it did not. */
+#define RSXC_MV_CUT_COS  0.9063f
+#define RSXC_MV_CUT_STEP 2.0f
+int rsxc_mv_cut(double co, double sn, double pdeg, double pstep, int rate, int* widened);
+/* RSX_MV_REACH (rsxc_mv.inc's mv_reach; tested in test_mv_cut.c): how far (m) from where a draw stood in the last
+ * scene its match may be: RSXC_MV_JUMP at 60 fps or more, scaled by the time between the two scenes up to twice
+ * that at 30 fps or less (dt in seconds; 0 or less: no time known, the 60 fps reach). The knob is on by default.
+ * A gap under RSXC_MV_REACH_SLACK 60ths (up to 18.3 ms) counts as a 60 fps one: a frame's timer noise at 60 fps
+ * leaves the reach alone. */
+#define RSXC_MV_JUMP 5.0f
+#define RSXC_MV_REACH_SLACK 1.1
+float rsxc_mv_reach(double dt);
 char* rsxc_fp_out_anchor(char* hlsl, char** end, int want_stmt);
 int rsxc_fp_set_out(char* hlsl, size_t cap, const char* expr);
 u32 rsxc_fp_hash_at(u32 off, u32* size_out);

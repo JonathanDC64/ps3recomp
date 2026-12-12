@@ -73,7 +73,7 @@ file(GLOB_RECURSE HLE_SOURCES CONFIGURE_DEPENDS
     "runtime/diag/*.c"      # yz_frontier_trace, used by the live draw engine
 )
 # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
-list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
+list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/|/dlss_bridge/|/sl_bridge/")   # (the DLSS and Streamline bridges are their own DLLs: libs/video/rsxcore/dlss_bridge/build_bridge.cmake, sl_bridge/build_sl_bridge.cmake)
 # Exclude sceNpCommerce.c: it is a pure duplicate of sceNpCommerce2.c (defines the
 # same sceNpCommerce2* symbols, no v1 API of its own). MSVC lib only warned
 # (LNK4006) but lld-link errors on the duplicate symbols when linking an exe.
@@ -229,33 +229,30 @@ if(WIN32)
         bcrypt      # BCryptGenRandom for SSL RNG
         user32 gdi32  # cellOskDialog's host text-input window
     )
+    # The pads through SDL3 (cellPad.c's SDL3 backend), built from the pinned release (cmake/sdl3_dep.cmake). Off:
+    # XInput, as before. Either way Sony's pads are read over HID (pad_hid_sony.c).
+    option(PS3RECOMP_PAD_SDL3 "Windows: read the controllers through SDL3 in place of XInput" ON)
+    if(PS3RECOMP_PAD_SDL3)
+        include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3_dep.cmake")
+        ps3recomp_sdl3_available()
+        target_link_libraries(ps3recomp_runtime PRIVATE SDL3::SDL3-static)
+        target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_SDL3)
+    endif()
     if(PS3RECOMP_UPNP)
         # miniupnpc: GetAdaptersAddresses. net_upnp.c names it too (#pragma comment), for a host that links the
         # runtime as an imported library.
         target_link_libraries(ps3recomp_runtime PRIVATE iphlpapi)
     endif()
 else()
-    # cellPad and cellAudio select their SDL2 backends unconditionally off
-    # Windows (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required
-    # here -- docs/BUILDING.md already lists it as the Linux/macOS dependency.
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND)
-        if(TARGET SDL2::SDL2)
-            target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
-        else()
-            target_include_directories(ps3recomp_runtime PRIVATE ${SDL2_INCLUDE_DIRS})
-            target_link_libraries(ps3recomp_runtime PRIVATE ${SDL2_LIBRARIES})
-        endif()
-        message(STATUS "  SDL2:         found (input + audio backends enabled)")
-    else()
-        message(FATAL_ERROR
-            "SDL2 not found. It provides the cellPad and cellAudio backends on "
-            "non-Windows hosts.\n"
-            "  macOS:  brew install sdl2\n"
-            "  Debian: apt install libsdl2-dev\n"
-            "If SDL2 is installed in a non-standard prefix, pass "
-            "-DCMAKE_PREFIX_PATH=<prefix>.")
-    endif()
+    # Off Windows SDL3 is the host: the pads (cellPad), the sound (cellAudio) and the window (the RSX backends),
+    # built from the pinned release (cmake/sdl3_dep.cmake) and linked statically. SDL opens the system's video and
+    # sound libraries (X11, Wayland, PipeWire, PulseAudio, ALSA) at run time, so the build needs only their headers.
+    # PUBLIC: a game's host that links the runtime uses this same SDL for its window and menus, never a second one
+    # (SDL2 and SDL3 share symbol names, and two SDLs in one process don't mix).
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdl3_dep.cmake")
+    ps3recomp_sdl3_available()
+    target_link_libraries(ps3recomp_runtime PUBLIC SDL3::SDL3-static)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_SDL3)
 
     find_package(Threads REQUIRED)
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
@@ -565,6 +562,25 @@ if(PS3RECOMP_RSX_HAL)
     enable_testing()
     add_test(NAME gpu_contract COMMAND test_gpu_contract)
 
+    # The effects-quality variants' text rewrite (rsxc_shader_fx; RSX_FX, the port's "Effects quality: High" row):
+    # the box, spread and line variants on short texts shaped like the programs they are made for, and every shape or
+    # buffer that must leave a text as it was. Whether the variant texts compile is test_gpu_sc_spv's.
+    #   cmake --build build --target test_shader_fx
+    #   ctest --test-dir build -R shader_fx
+    add_executable(test_shader_fx EXCLUDE_FROM_ALL
+        libs/video/tests/test_shader_fx.c
+        runtime/host/host_stubs.c
+    )
+    target_compile_definitions(test_shader_fx PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(test_shader_fx PRIVATE ps3recomp_runtime)
+    target_include_directories(test_shader_fx PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/tests"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    )
+    set_target_properties(test_shader_fx PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME shader_fx COMMAND test_shader_fx)
+
     # The compile service's spv target (PS3RECOMP_RSX_HAL_SPV from gpu_deps.cmake): glslang and SPIRV-Tools, static.
     # Public, as PS3RECOMP_RSX_HAL is: a backend or setup asks gpu_sc_available(GPU_SC_SPV) at run time anyway.
     # Its test puts the seeded generator's programs and the built-in passes through it: every module compiles and
@@ -672,15 +688,32 @@ endif()
 # ---------------------------------------------------------------------------
 if(PS3RECOMP_BUILD_TESTS)
     include(CTest)
-    # Controller slots must survive SDL device-index changes and non-gamepad devices.
-    add_executable(test_pad_sdl_slots libs/input/tests/test_pad_sdl_slots.c)
-    target_include_directories(test_pad_sdl_slots PRIVATE libs/input)
+    # A mod's file whatever the case of its folder and file names (ps3_vfs_find_any_case): the test includes the source.
+    add_executable(test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c)
+    target_include_directories(test_vfs_any_case PRIVATE include)
+    add_test(NAME vfs_any_case COMMAND test_vfs_any_case)
+    set_tests_properties(vfs_any_case PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    # Controller slots must survive SDL device changes and non-gamepad devices, by instance ID (pad_sdl3_slots.h).
+    add_executable(test_pad_sdl3_slots libs/input/tests/test_pad_sdl3_slots.c)
+    target_include_directories(test_pad_sdl3_slots PRIVATE libs/input)
     if(MSVC)
-        target_compile_options(test_pad_sdl_slots PRIVATE /UNDEBUG)
+        target_compile_options(test_pad_sdl3_slots PRIVATE /UNDEBUG)
     else()
-        target_compile_options(test_pad_sdl_slots PRIVATE -UNDEBUG)
+        target_compile_options(test_pad_sdl3_slots PRIVATE -UNDEBUG)
     endif()
-    add_test(NAME pad_sdl_slots COMMAND test_pad_sdl_slots)
+    add_test(NAME pad_sdl3_slots COMMAND test_pad_sdl3_slots)
+    if(WIN32)
+        # SDL's gamepads start on a thread of their own and nobody waits (pad_bg_start.h), with a slow stand-in.
+        add_executable(test_pad_bg_start libs/input/tests/test_pad_bg_start.c)
+        target_include_directories(test_pad_bg_start PRIVATE libs/input)
+        target_link_libraries(test_pad_bg_start PRIVATE user32)
+        if(MSVC)
+            target_compile_options(test_pad_bg_start PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_pad_bg_start PRIVATE -UNDEBUG)
+        endif()
+        add_test(NAME pad_bg_start COMMAND test_pad_bg_start)
+    endif()
     # PAD_CONTROLLER's names and the port it finds.
     add_executable(test_pad_controller libs/input/tests/test_pad_controller.c)
     target_include_directories(test_pad_controller PRIVATE libs/input)
@@ -708,6 +741,34 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_pad_held PRIVATE -UNDEBUG)
     endif()
     add_test(NAME pad_held COMMAND test_pad_held)
+    # L2 and R2 as buttons from how far the trigger is in, on every reader (pad_trigger.h).
+    add_executable(test_pad_trigger libs/input/tests/test_pad_trigger.c)
+    target_include_directories(test_pad_trigger PRIVATE libs/input)
+    if(MSVC)
+        target_compile_options(test_pad_trigger PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_pad_trigger PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME pad_trigger COMMAND test_pad_trigger)
+    # PAD_MAP's rules: several host buttons for one of the game's, "none", the extra buttons (pad_map.h).
+    add_executable(test_pad_map libs/input/tests/test_pad_map.c)
+    target_include_directories(test_pad_map PRIVATE libs/input)
+    if(MSVC)
+        target_compile_options(test_pad_map PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_pad_map PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME pad_map COMMAND test_pad_map)
+    # RSX_UPSCALE's rules: waiting for the render targets after a window resize, the sizes an upscaler is asked for, the line (rsxc_up_rules.h).
+    # And the upscaler and frame generation rules: which engine runs and why not, every AA x Upscaler x FG x HDR pairing. No GPU.
+    add_executable(test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c)
+    target_include_directories(test_rsx_up_rules PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_up_rules PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_up_rules PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_up_rules COMMAND test_rsx_up_rules)
     # A port's own image in place of a title's texture: the table of hooks (rsx_texture_override.c).
     add_executable(test_rsx_texture_override libs/video/tests/test_rsx_texture_override.c
                    libs/video/rsx_texture_override.c)
@@ -718,6 +779,82 @@ if(PS3RECOMP_BUILD_TESTS)
         target_compile_options(test_rsx_texture_override PRIVATE -UNDEBUG)
     endif()
     add_test(NAME rsx_texture_override COMMAND test_rsx_texture_override)
+    # Frame generation's Auto: the multiplier a display and a frame rate cap fit (rsxc_fg_auto.h).
+    add_executable(test_rsx_fg_auto libs/video/tests/test_rsx_fg_auto.c)
+    target_include_directories(test_rsx_fg_auto PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_fg_auto PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_fg_auto PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_fg_auto COMMAND test_rsx_fg_auto)
+    # HDR10's encode (rsxc_hdr_pq.h): the PQ curve, HDR10 against scRGB, what AMD's frame generation decodes.
+    add_executable(test_rsx_hdr_pq libs/video/tests/test_rsx_hdr_pq.c)
+    target_include_directories(test_rsx_hdr_pq PRIVATE libs/video/rsxcore)
+    if(MSVC)
+        target_compile_options(test_rsx_hdr_pq PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_hdr_pq PRIVATE -UNDEBUG)
+        target_link_libraries(test_rsx_hdr_pq PRIVATE m)
+    endif()
+    add_test(NAME rsx_hdr_pq COMMAND test_rsx_hdr_pq)
+    # RSX local memory's size and base (vm_local.c): PS3_LOCAL_MB, read once, so one run per value.
+    add_executable(test_vm_local runtime/memory/tests/test_vm_local.c runtime/memory/vm_local.c)
+    target_include_directories(test_vm_local PRIVATE runtime/memory)
+    if(MSVC)
+        target_compile_options(test_vm_local PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_vm_local PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME vm_local_default COMMAND test_vm_local 256)
+    add_test(NAME vm_local_512 COMMAND test_vm_local 512 512)
+    add_test(NAME vm_local_768 COMMAND test_vm_local 768 768)
+    add_test(NAME vm_local_1024 COMMAND test_vm_local 1024 1024)
+    add_test(NAME vm_local_too_big COMMAND test_vm_local 256 2048)
+    add_test(NAME vm_local_too_small COMMAND test_vm_local 256 128)
+    add_test(NAME vm_local_not_a_number COMMAND test_vm_local 256 512MB)
+    # The sys_memory window's size and base (vm_sysmem.c): PS3_SYSMEM_MB, read once, so one run per value.
+    add_executable(test_vm_sysmem runtime/memory/tests/test_vm_sysmem.c runtime/memory/vm_sysmem.c)
+    target_include_directories(test_vm_sysmem PRIVATE runtime/memory)
+    if(MSVC)
+        target_compile_options(test_vm_sysmem PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_vm_sysmem PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME vm_sysmem_default COMMAND test_vm_sysmem 256)
+    add_test(NAME vm_sysmem_384 COMMAND test_vm_sysmem 384 384)
+    add_test(NAME vm_sysmem_511 COMMAND test_vm_sysmem 511 511)
+    add_test(NAME vm_sysmem_too_big COMMAND test_vm_sysmem 256 512)
+    add_test(NAME vm_sysmem_too_small COMMAND test_vm_sysmem 256 128)
+    add_test(NAME vm_sysmem_not_a_number COMMAND test_vm_sysmem 256 511MB)
+    # The window's second range (PS3_SYSMEM_HIGH_MB) and how blocks are taken from both ranges (vm_sysmem_take).
+    add_executable(test_vm_sysmem_high runtime/memory/tests/test_vm_sysmem_high.c runtime/memory/vm_sysmem.c)
+    target_include_directories(test_vm_sysmem_high PRIVATE runtime/memory)
+    if(MSVC)
+        target_compile_options(test_vm_sysmem_high PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_vm_sysmem_high PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME vm_sysmem_high_default COMMAND test_vm_sysmem_high 0)
+    add_test(NAME vm_sysmem_high_608 COMMAND test_vm_sysmem_high 608 608)
+    add_test(NAME vm_sysmem_high_1 COMMAND test_vm_sysmem_high 1 1)
+    add_test(NAME vm_sysmem_high_too_big COMMAND test_vm_sysmem_high 0 609)
+    add_test(NAME vm_sysmem_high_zero COMMAND test_vm_sysmem_high 0 0)
+    add_test(NAME vm_sysmem_high_not_a_number COMMAND test_vm_sysmem_high 0 608MB)
+    # Patch files for the running program (runtime/patch/ppu_patch.cpp): the key, the write types, what is left out.
+    add_executable(test_ppu_patch runtime/patch/tests/test_ppu_patch.cpp runtime/patch/ppu_patch.cpp)
+    target_include_directories(test_ppu_patch PRIVATE include)
+    add_test(NAME ppu_patch COMMAND test_ppu_patch)
+    # A texture pack (rsx_texture_pack.c): the hash, the names, a pack folder found and read through the table.
+    add_executable(test_rsx_texture_pack libs/video/tests/test_rsx_texture_pack.c
+                   libs/video/rsx_texture_pack.c libs/video/rsx_texture_override.c)
+    target_include_directories(test_rsx_texture_pack PRIVATE libs/video)
+    if(MSVC)
+        target_compile_options(test_rsx_texture_pack PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(test_rsx_texture_pack PRIVATE -UNDEBUG)
+    endif()
+    add_test(NAME rsx_texture_pack COMMAND test_rsx_texture_pack)
     # UPnP port mapping (net_upnp.c, which the test includes) with no router needed: the address check, the
     # gates, one short search. With PS3RECOMP_UPNP off it checks the stub.
     add_executable(test_net_upnp libs/network/tests/test_net_upnp.c ${MINIUPNPC_SOURCES})
@@ -757,6 +894,22 @@ if(PS3RECOMP_BUILD_TESTS)
         endif()
         set_target_properties(test_event_queue_life PROPERTIES LINKER_LANGUAGE CXX)
         add_test(NAME event_queue_life COMMAND test_event_queue_life)
+        # The mods overlay's hook (ps3_vfs_set_mod_hook): told of each file a mod folder serves, and only those.
+        add_executable(test_sys_fs_mod_hook
+            runtime/syscalls/tests/test_sys_fs_mod_hook.c
+            runtime/host/host_stubs.c
+        )
+        target_link_libraries(test_sys_fs_mod_hook PRIVATE ps3recomp_runtime)
+        if(WIN32)
+            target_link_libraries(test_sys_fs_mod_hook PRIVATE dxguid)
+        endif()
+        if(MSVC)
+            target_compile_options(test_sys_fs_mod_hook PRIVATE /UNDEBUG)
+        else()
+            target_compile_options(test_sys_fs_mod_hook PRIVATE -UNDEBUG)
+        endif()
+        set_target_properties(test_sys_fs_mod_hook PROPERTIES LINKER_LANGUAGE CXX)
+        add_test(NAME sys_fs_mod_hook COMMAND test_sys_fs_mod_hook ${CMAKE_CURRENT_BINARY_DIR}/test_sys_fs_mod_hook.dir)
         # Our own SPURS queue families (LIBSRE_OWN) against stand-ins for their SPU side, under load.
         add_executable(test_spurs_queues
             libs/spurs/tests/test_spurs_queues.c
@@ -873,6 +1026,46 @@ if(WIN32)
     set_target_properties(rsx_shader_precompile PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 
+# The DLSS bridge (RSX_AA=5, libs/video/rsxcore/rsxc_dlss.inc), for dev PCs:
+# des_dlss_bridge.dll (Windows: D3D12 and Vulkan) or des_dlss_bridge.so (Linux:
+# Vulkan), ours, built against NVIDIA's NGX SDK, which is theirs and is only
+# read from the folder given (include/ and lib/; nothing of it is copied into
+# this tree), and the Vulkan backend's Vulkan-Headers. Absent unless the folder
+# is given, and never in CI:
+#   cmake -DPS3RECOMP_DLSS_SDK=<NGX SDK folder> ...
+#   cmake --build build --target des_dlss_bridge
+# The bridge lands in <build>/dlss/; the model (nvngx_dlss.dll, or on Linux
+# libnvidia-ngx-dlss.so.<version>, from the SDK's lib/<system>/rel/) goes beside
+# it, and RSX_DLSS_DIR names that folder. The build is build_bridge.cmake, the
+# same a player's setup runs.
+if((WIN32 OR (UNIX AND NOT APPLE)) AND PS3RECOMP_DLSS_SDK AND PS3RECOMP_RSX_HAL_VULKAN)
+    add_custom_target(des_dlss_bridge
+        COMMAND "${CMAKE_COMMAND}" "-DSDK=${PS3RECOMP_DLSS_SDK}" "-DOUT=${CMAKE_BINARY_DIR}/dlss"
+                "-DVULKAN=${vulkan_headers_SOURCE_DIR}/include"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsxcore/dlss_bridge/build_bridge.cmake"
+        COMMENT "Building the DLSS bridge"
+        VERBATIM)
+endif()
+
+# The Streamline bridge (RSX_FG 2-4, DLSS frame generation + Reflex,
+# libs/video/rsxcore/rsxc_fg.inc), for dev PCs: des_sl_bridge.dll, ours, built
+# against NVIDIA's Streamline headers, which are theirs and are only read from
+# the folder given (include/; nothing of it is copied into this tree). Absent
+# unless the folder is given, and never in CI:
+#   cmake -DPS3RECOMP_SL_SDK=<Streamline SDK folder> ...
+#   cmake --build build --target des_sl_bridge
+# The DLL lands in <build>/streamline/. NVIDIA's own DLLs (sl.interposer.dll and
+# the plugins, from the SDK's bin/x64) are not built here: they go in a folder
+# of their own, which the renderer hands to the bridge. The build is
+# build_sl_bridge.cmake, the same a player's setup runs.
+if(WIN32 AND PS3RECOMP_SL_SDK)
+    add_custom_target(des_sl_bridge
+        COMMAND "${CMAKE_COMMAND}" "-DSDK=${PS3RECOMP_SL_SDK}" "-DOUT=${CMAKE_BINARY_DIR}/streamline"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsxcore/sl_bridge/build_sl_bridge.cmake"
+        COMMENT "Building des_sl_bridge.dll"
+        VERBATIM)
+endif()
+
 # The portable renderer's shader texts (libs/video/rsxcore/rsxc_shader.c) and
 # compile service (libs/video/gpu/gpu_shader.c) against today's D3D12
 # renderer's exports, byte for byte: libs/video/tests/test_shader_text_identity.c.
@@ -938,6 +1131,19 @@ if(PS3RECOMP_RSX_HAL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     # stream differs from the fetch path's, so no goldens (--lag); every other check.
     add_test(NAME rsx_synth_cpu_lists COMMAND test_rsx_synth --lag 1 --env VF_TRI_LIST=0
              --out test_rsx_synth_cpu_lists.out)
+
+    # The motion vectors' camera cut test (rsxc_mv_cut), on its own: libs/video/tests/test_mv_cut.c. No GPU.
+    add_executable(test_mv_cut EXCLUDE_FROM_ALL
+        libs/video/tests/test_mv_cut.c
+        runtime/host/host_stubs.c
+    )
+    target_compile_definitions(test_mv_cut PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(test_mv_cut PRIVATE ps3recomp_runtime)
+    if(WIN32)
+        target_link_libraries(test_mv_cut PRIVATE dxguid)
+    endif()
+    set_target_properties(test_mv_cut PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME mv_cut COMMAND test_mv_cut)
 
     # The route switch's choice (libs/video/rsx_out.c: RSX_BACKEND, the starts that fall back, Vulkan's to the
     # default and the new path's D3D12 to the legacy renderer, and Vulkan's start mark), built here against
@@ -1096,7 +1302,7 @@ endif()
 # doesn't contain them, and an imported one doesn't know them.
 # ps3recomp_runtime_deps.cmake, beside the library, sets PS3RECOMP_RUNTIME_DEPS
 # to their files in link order (each before the libraries it uses). Libraries
-# from outside this build (ws2_32, SDL2, a system glslang, the frameworks)
+# from outside this build (ws2_32, a system glslang, the frameworks)
 # aren't listed: a host names those itself. This comes after every
 # target_link_libraries(ps3recomp_runtime ...).
 function(_ps3recomp_static_deps tgt stack)
@@ -1141,8 +1347,14 @@ set(_ps3_rt_files "")
 foreach(_d IN LISTS _ps3_rt_deps)
     string(APPEND _ps3_rt_files "\n    \"$<TARGET_LINKER_FILE:${_d}>\"")
 endforeach()
+# With SDL3 in them (off Windows always), also its headers, for a host's own window and menus on that same SDL.
+set(_ps3_rt_sdl3 "")
+if(TARGET SDL3-static)
+    string(APPEND _ps3_rt_sdl3 "# SDL3's headers (cmake/sdl3_dep.cmake): a host's own SDL code uses this copy, never a second SDL.\n"
+        "set(PS3RECOMP_SDL3_INCLUDE_DIRS \"$<TARGET_PROPERTY:SDL3-static,INTERFACE_INCLUDE_DIRECTORIES>\")\n")
+endif()
 file(GENERATE OUTPUT "$<TARGET_FILE_DIR:ps3recomp_runtime>/ps3recomp_runtime_deps.cmake"
-     CONTENT "# The static libraries built with this runtime that it links (written by ps3recomp's configure).\nset(PS3RECOMP_RUNTIME_DEPS${_ps3_rt_files})\n")
+     CONTENT "# The static libraries built with this runtime that it links (written by ps3recomp's configure).\nset(PS3RECOMP_RUNTIME_DEPS${_ps3_rt_files})\n${_ps3_rt_sdl3}")
 list(LENGTH _ps3_rt_deps _ps3_rt_n)
 message(STATUS "  Link:         ${_ps3_rt_n} static libraries a host links with the runtime (ps3recomp_runtime_deps.cmake)")
 
