@@ -4,6 +4,7 @@
 
 #include <setjmp.h>
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 
 /* sys_ppu_thread_exit never returns on hardware. Returning CELL_OK to the
  * guest lets it run on past the call: Twisted Metal has a thread that exits
@@ -251,6 +252,7 @@ static void* ppu_host_thread_proc(void* param)
     if (info->name[0])
         pthread_setname_np(info->name);
 #endif
+    if (wp_on()) wait_prof_set_class_by_name(info->name);
 
     /* Register this thread's context for lwarx/stwcx cross-thread reservation
      * invalidation (ppu_loader.cpp) -- so a concurrent stwcx breaks this thread's
@@ -394,6 +396,7 @@ uint64_t ppu_thread_register_main(void)
 #endif
     }
     table_unlock();
+    if (wp_on()) wait_prof_set_class(WP_CLS_MAIN);   /* (the boot thread runs main) */
     return 1;
 }
 
@@ -877,7 +880,15 @@ static unsigned long g_cdl_hits;
 static uint32_t g_yield_ctr;
 static uint32_t g_cdl_v0, g_cdl_s0, g_cdl_s1, g_cdl_s6;
 
+static int64_t sys_ppu_thread_yield_impl(ppu_context* ctx);
 int64_t sys_ppu_thread_yield(ppu_context* ctx)
+{
+    int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+    int64_t r = sys_ppu_thread_yield_impl(ctx);
+    if (wp0) wait_prof_add(WP_SLEEP, wp0);
+    return r;
+}
+static int64_t sys_ppu_thread_yield_impl(ppu_context* ctx)
 {
     /* PS1_SPINWAIT=1: who is yielding, and what is it waiting for?
      *

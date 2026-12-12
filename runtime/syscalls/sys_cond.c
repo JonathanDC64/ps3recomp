@@ -7,6 +7,7 @@
  */
 #include "sys_cond.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdlib.h>
@@ -211,6 +212,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
     static int s_cs = -1;
     PS3_KNOB(s_cs, getenv("COND_SHADOW") ? 1 : 0);
     int cs_said = !s_cs;
+    int64_t wp0 = (!waiter.signalled && wp_on()) ? wait_prof_now() : 0;
     while (!waiter.signalled) {
         DWORD ms = INFINITE;
         if (timeout) {
@@ -234,6 +236,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
             result = (int32_t)CELL_EFAULT; break;
         }
     }
+    if (wp0) wait_prof_add(WP_COND, wp0);
 #else
     struct timespec deadline;
     if (timeout) {
@@ -244,6 +247,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
             deadline.tv_sec++; deadline.tv_nsec -= 1000000000L;
         }
     }
+    int64_t wp0 = (!waiter.signalled && wp_on()) ? wait_prof_now() : 0;
     while (!waiter.signalled) {
         int rc = timeout ? pthread_cond_timedwait(&c->cv, &c->signal_lock, &deadline)
                          : pthread_cond_wait(&c->cv, &c->signal_lock);
@@ -252,6 +256,7 @@ int64_t sys_cond_wait(ppu_context* ctx)
             break;
         }
     }
+    if (wp0) wait_prof_add(WP_COND, wp0);
 #endif
     if (!waiter.signalled) {
         /* Timed out or failed: still on the cond. A signal took a signalled
