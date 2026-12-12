@@ -792,15 +792,17 @@ static void rf_vp_pass(RfJob* const j)
                     gpu_cmd_bind_raw(rc, 4, rc_arena_base_par(&s_vf, dr->fdesc >> s_vf_shift, j->par));
                 } else if (dr->uvc && !dr->fetch) vf_in = 0;
                 { int zq = -1;
+                  const u32 zq0 = j->par * ZQ_MAX;   /* (the batch's half of the pool) */
                   if (g_rsx_report_hook && (j->zq_nev || j->zq_on_start) &&
-                      s_zq_n < ZQ_MAX && zq_counted_in(j->ev, j->zq_nev, j->zq_on_start, dr->cb_slot) && zq_ready()) {
-                      zq = s_zq_n++;
-                      s_zq_rec[zq] = dr->cb_slot;
-                      s_zq_area[zq] = tgt_sx * tgt_sy;
+                      s_zq_n[j->par] < ZQ_MAX && zq_counted_in(j->ev, j->zq_nev, j->zq_on_start, dr->cb_slot) &&
+                      zq_ready()) {
+                      zq = s_zq_n[j->par]++;
+                      s_zq_rec[j->par][zq] = dr->cb_slot;
+                      s_zq_area[j->par][zq] = tgt_sx * tgt_sy;
                       /* The batch's queries are reset before its first one
                        * (Vulkan's rule; nothing on D3D12). */
-                      if (!zq) gpu_cmd_query_reset(rc, s_zq_pool, 0, ZQ_MAX);
-                      gpu_cmd_query_begin(rc, s_zq_pool, (u32)zq);
+                      if (!zq) gpu_cmd_query_reset(rc, s_zq_pool, zq0, ZQ_MAX);
+                      gpu_cmd_query_begin(rc, s_zq_pool, zq0 + (u32)zq);
                   }
                 if (dr->uvc) {
                     /* Step V5: the clamp's vertex-shader form, a list of its
@@ -849,7 +851,7 @@ static void rf_vp_pass(RfJob* const j)
                         gpu_cmd_draw(rc, dr->vertex_count, 1, vb_first, 0);
                 }
                   if (zq >= 0)
-                      gpu_cmd_query_end(rc, s_zq_pool, (u32)zq); }
+                      gpu_cmd_query_end(rc, s_zq_pool, zq0 + (u32)zq); }
                 /* VP_SUBMIT=<N>: prove the VP pass actually reaches the GPU.
                  * "records exist" and "draws were submitted" are different
                  * claims, and every blank-output investigation conflates them. */
@@ -1275,8 +1277,8 @@ static void rf_tail(RfJob* const j)
 
     RF_CP(7);
     rt_writeback_record();
-    if (s_zq_n)
-        gpu_cmd_query_resolve(rc, s_zq_pool, 0, (u32)s_zq_n, s_zq_rb_buf, 0);
+    if (s_zq_n[j->par])
+        gpu_cmd_query_resolve(rc, s_zq_pool, j->par * ZQ_MAX, (u32)s_zq_n[j->par], s_zq_rb_buf[j->par], 0);
 
     /* The game's frame, scaled into the window's buffer (and held for the
      * overlay's repaints). */
@@ -1296,13 +1298,8 @@ static void rf_tail(RfJob* const j)
         dred_report("write-back wait");
         if (perf_on()) s_perf_gpu += perf_now() - _g;
     }
-    if (!j->threaded) {   /* (a threaded batch: rf_zq_handoff, on the FIFO thread) */
-        if (s_zq_n && (!write_color_on() || write_color_defer())) {
-            if (zq_defer_on()) {   /* stored by zq_hook or the next render_frame */
-                s_zq_pend = 1; s_zq_pend_nev = s_zq_nev; s_zq_pend_on = s_zq_on;
-            } else { wait_for_gpu(); zq_finish(s_zq_nev, s_zq_on); }
-        } else zq_finish(s_zq_nev, s_zq_on);
-    }
+    /* (The batch's occlusion reports queue at render_frame's end, once its
+     * fence is set: zq_batch_end.) */
 
     /* (The drain of the debug layer's message queue is not copied:
      * this route never enables the debug layer, so the queue holds nothing;
@@ -1469,6 +1466,14 @@ static void rf_tail(RfJob* const j)
      * batch before this one, its last user, must be done first. (Without
      * frames in flight the next render_frame's drain covers it too.) */
     if (!j->threaded) batch_wait(s_rf_par ^ 1u);   /* (a threaded batch: rf_handoff) */
+    if (!j->threaded) {   /* (a threaded batch: rf_zq_handoff, on the FIFO thread) */
+        zq_batch_end(j->par, s_zq_n[j->par] != 0);
+        /* Stored now: the batch before this one's, which the wait above saw
+         * through, and this one's if the GPU has finished it too -- or
+         * waiting for it, without RSX_ZPASS_DEFER or when the write-back's
+         * store has waited for the GPU anyway (RSX_WRITE_COLOR_DEFER=0). */
+        zq_store_done(!zq_defer_mode() || (write_color_on() && !write_color_defer()));
+    }
     swap_resize();
 
     s_d3d.frame_count++;
@@ -1581,12 +1586,9 @@ static void rf_zq_handoff(RfJob* const j)
             counted = dr->is_vp && !dr->is_clear &&
                       zq_counted_in(j->ev, j->zq_nev, j->zq_on_start, dr->cb_slot);
         }
-    if (counted) {
-        s_zq_pend = 1;
-        s_zq_pend_nev = j->zq_nev;
-        s_zq_pend_on = s_zq_on;
-    } else {
-        zq_finish(j->zq_nev, s_zq_on);
+    /* (Its fence is set by its replay's end; zq_store_done waits that out.) */
+    zq_batch_end(j->par, counted);
+    if (!counted) {
         j->zq_nev = 0;
         j->zq_on_start = 0;
     }
@@ -1699,7 +1701,7 @@ static int rf_may_thread(const RfJob* j)
      * it too, so an image comparison looks at a threaded frame. To play, use 1. */
     if (dbg || perf_on() || (on < 2 && !s_rf_at_flip)) return 0;
     if ((on < 2 && (s_d3d.dump_frames_left > 0 || s_sc_dump_pending)) || s_composite_src) return 0;
-    if (!zq_defer_on() || (write_color_on() && !write_color_defer())) return 0;
+    if (!zq_defer_mode() || (write_color_on() && !write_color_defer())) return 0;
 #ifdef _WIN32
     if (!s_window_thread) return 0;    /* (the FIFO thread pumps the window) */
 #endif
@@ -1732,20 +1734,20 @@ static void render_frame(void)
      * before last, render_frame's end waited for: overwriting data a draw
      * still reads tears geometry (gcm/cube: triangles mixing stale and new
      * vertices -> missing/sliver polygons). Without frames in flight
-     * (RSX_FRAMES_IN_FLIGHT=0), or with the last batch's occlusion counts
-     * still to store, the GPU is drained here instead; without frames in
-     * flight, the texture staging, readback buffers and windows are then
-     * always half 0's (s_rf_buf). */
+     * (RSX_FRAMES_IN_FLIGHT=0), the GPU is drained here instead (and with
+     * occlusion counts still to store under RSX_ZPASS_DEFER=2); without
+     * frames in flight, the texture staging, readback buffers and windows
+     * are then always half 0's (s_rf_buf). */
     { LARGE_INTEGER _w0, _w1, _w2, _f;
       QueryPerformanceCounter(&_w0);
-      if (!frames_in_flight_on() || s_zq_pend) wait_for_gpu();
+      if (!frames_in_flight_on() || (zq_defer_mode() == 2 && s_zq_pqn)) wait_for_gpu();
       s_rf_par = (u32)s_d3d.vp_parity;
       s_rf_buf = frames_in_flight_on() ? s_rf_par : 0u;
       QueryPerformanceCounter(&_w1);
       /* Before the pre-pass below resets `used` and reassigns slots. */
       wb_store_done();
-      /* The last batch's counts, when no ZPASS method came since (zq_hook). */
-      if (s_zq_pend) { s_zq_pend = 0; zq_finish(s_zq_pend_nev, s_zq_pend_on); }
+      /* The earlier batches' occlusion counts the GPU is done with (zq_hook). */
+      zq_store_done(0);
       QueryPerformanceCounter(&_w2); QueryPerformanceFrequency(&_f);
       s_fl_wait_ms  = (double)(_w1.QuadPart - _w0.QuadPart) * 1000.0 / (double)_f.QuadPart;
       s_fl_store_ms = (double)(_w2.QuadPart - _w1.QuadPart) * 1000.0 / (double)_f.QuadPart; }
@@ -2372,9 +2374,12 @@ rtt_dump_done:;
     j->present = s_present_this_frame;
     j->ib = s_rc_vp_ib;
     j->icap = s_vp_icap;
-    j->zq_nev = s_zq_nev;
+    /* The batch's ZPASS events follow the earlier batches' not stored yet;
+     * its queries go in its parity half, free of the last batch there. */
+    zq_half_free(j->par);
+    j->zq_nev = s_zq_nev - s_zq_pq_ev;
     j->zq_on_start = s_zq_on_start;
-    j->ev = s_zq_ev;
+    j->ev = s_zq_ev + s_zq_pq_ev;
     j->mv_far = s_mv_cm.m_ok;
     memcpy(j->mv_m, s_mv_cm.m, sizeof j->mv_m);
     j->mv_cam_ok = s_mv_cm.have[s_mv_cur];   /* (before this batch's mv_batch_end, in rf_after1) */
@@ -2393,7 +2398,7 @@ rtt_dump_done:;
         return;
     }
     s_rf_thr++;
-    memcpy(j->ev_copy, s_zq_ev, (size_t)s_zq_nev * sizeof j->ev_copy[0]);
+    memcpy(j->ev_copy, j->ev, (size_t)j->zq_nev * sizeof j->ev_copy[0]);
     j->ev = j->ev_copy;
     rf_pso_retry(j);
     rf_zq_handoff(j);
