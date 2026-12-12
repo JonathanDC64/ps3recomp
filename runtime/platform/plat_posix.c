@@ -424,6 +424,18 @@ int plat_thread_fast_cpus(void)
     return sched_setaffinity(0, sizeof s_fast_cpus, &s_fast_cpus) == 0 ? CPU_COUNT(&s_fast_cpus) : 0;
 }
 
+int plat_thread_slow_cpus(void)
+{
+    if (!s_fast_state) s_fast_state = fast_cpus_find();
+    if (s_fast_state < 0) return 0;
+    cpu_set_t slow;
+    CPU_ZERO(&slow);
+    for (int c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &s_fast_all) && !CPU_ISSET(c, &s_fast_cpus)) CPU_SET(c, &slow);
+    if (!CPU_COUNT(&slow)) return 0;
+    return sched_setaffinity(0, sizeof slow, &slow) == 0 ? CPU_COUNT(&slow) : 0;
+}
+
 int plat_fast_cpu_count(void)
 {
     if (!s_fast_state) s_fast_state = fast_cpus_find();

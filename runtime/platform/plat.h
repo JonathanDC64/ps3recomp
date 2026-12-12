@@ -403,17 +403,23 @@ static inline void plat_core_keep(void) {}
  * any thread; it reads the thread list only when the number of threads
  * changed, and every 16th call. A thread it moved calls
  * plat_thread_fast_release before it ends (64 threads can be there at once).
- * plat_fast_cpu_count: how many CPUs that is (0: all alike). */
+ * plat_fast_cpu_count: how many CPUs that is (0: all alike).
+ * plat_thread_slow_cpus is the other way: the calling thread onto the
+ * slowest CPUs only, for work that must not take a fast one from the game
+ * (plat_fast_keep leaves it there). How many CPUs, or 0 when it changed
+ * nothing. */
 #if defined(__linux__)
 int  plat_thread_fast_cpus(void);
 void plat_thread_fast_release(void);
 int  plat_fast_cpu_count(void);
 void plat_fast_keep(void);
+int  plat_thread_slow_cpus(void);
 #else
 static inline int  plat_thread_fast_cpus(void) { return 0; }
 static inline void plat_thread_fast_release(void) {}
 static inline int  plat_fast_cpu_count(void) { return 0; }
 static inline void plat_fast_keep(void) {}
+static inline int  plat_thread_slow_cpus(void) { return 0; }
 #endif
 
 /* ---- The process's threads, as the kernel counts them (Linux, macOS) ------ */

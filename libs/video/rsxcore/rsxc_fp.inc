@@ -291,10 +291,27 @@ static void psj_take(LONG n)
     }
 }
 
+/* RSX_BG_LITTLE (diagnostic, default 0): where a phone has big and little cores, 1 keeps the background
+ * builders (RSX_MV_BG, RSX_VRAW_BG) on the little ones, 2 the pipeline jobs as well, so that a build does not
+ * take a big core from the game's threads. Their draws keep the form they have until the build lands, as now. */
+#include "../../../runtime/platform/plat.h"   /* plat_thread_slow_cpus */
+static void bg_little(int level)
+{
+    static int lv = -1;
+    PS3_KNOB(lv, ps3_env_int("RSX_BG_LITTLE", 0));
+    if (lv < level) return;
+    const int n = plat_thread_slow_cpus();
+    static volatile LONG said;
+    if (n && InterlockedIncrement(&said) <= 2)
+        printf("[RSX] RSX_BG_LITTLE=%d: a background %s on the %d slowest CPUs%c", lv,
+               level > 1 ? "pipeline job" : "builder", n, 10);
+}
+
 static DWORD WINAPI psj_worker(LPVOID arg)
 {
     const int me = (int)(intptr_t)arg;
     u32 seen = 0;
+    bg_little(2);
     for (;;) {
         AcquireSRWLockExclusive(&s_psjp.lk);
         while (s_psjp.gen == seen)
@@ -475,6 +492,7 @@ static DWORD WINAPI mvb_worker(LPVOID arg)
 {
     (void)arg;
     t_mvb_builder = 1;
+    bg_little(1);
     for (;;) {
         WaitForSingleObject(s_mvb_sem, INFINITE);
         for (int i = 0; i < MVB_MAX; i++) {
