@@ -184,7 +184,10 @@ static void lose_device_test(void)
  * frame while the next batch records. The batch's vertices go to the other
  * parity half, and frame_cmd_begin waits for the slot before its recorder is
  * reset. */
-/* RSX_GPU_TIMES=1 or 2 (gpu/gpu_times.h): every 600 batches (render_frame
+/* The GPU's own time for a problem report: while g_rsx_gpu_times_want is set the
+ * backend's timestamps are on (gpu_times_on), and the totals so far go to
+ * the waits set (gpu_busy_ns, gpu_busy_n), as with RSX_GPU_TIMES. Normal play
+ * pays nothing. Then RSX_GPU_TIMES=1 or 2 (gpu/gpu_times.h): every 600 batches (render_frame
  * calls), the GPU's own time from the backend's timestamps, a game frame
  * (the title's flips that drew: s_pc_flip_render) or, with no flips (a
  * replay), a batch. The stamps are read a few batches late, so a window is
@@ -195,6 +198,19 @@ static void gpu_times_note(void)
 {
     static int on = -1;
     PS3_KNOB(on, ps3_env_int("RSX_GPU_TIMES", 0));
+    const int want = g_rsx_gpu_times_want != 0;
+    static int had;
+    if (want != had) {
+        gpu_times_on(s_rc_dev, want);
+        had = want;
+    }
+    if (want || on > 0) {
+        u64 gn = 0;
+        const u64 gns = gpu_gpu_ns(s_rc_dev, &gn);
+        rsx_waits* const w = rc_waits_mine();
+        w->gpu_busy_ns = gns;
+        w->gpu_busy_n = gn;
+    }
     if (on <= 0) return;
     static u32 batches, flips0;
     static u64 ns0, n0;

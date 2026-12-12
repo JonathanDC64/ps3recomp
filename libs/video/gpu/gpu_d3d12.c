@@ -1488,8 +1488,8 @@ static int gt_make(gpu_d3d12_device* dd)
         dd->slot[i].gt_base = i * GPU_TIMES_MAX;
         dd->slot[i].gt_pass = gpu_times_mode() == 2;
     }
-    fprintf(stderr, "[D3D12] RSX_GPU_TIMES=%d: GPU timestamps at %llu Hz\n", gpu_times_mode(),
-            (unsigned long long)hz);
+    fprintf(stderr, "[D3D12] GPU timestamps at %llu Hz (RSX_GPU_TIMES=%d, or a problem report's window)\n",
+            (unsigned long long)hz, gpu_times_mode());
     return 1;
 }
 
@@ -1517,7 +1517,7 @@ static gpu_cmd* d12_cmd_begin(gpu_device* d, uint32_t slot)
     gpu_cmd* const c = &dd->slot[slot];
     c->alloc->lpVtbl->Reset(c->alloc);
     c->cl->lpVtbl->Reset(c->cl, c->alloc, NULL);
-    if (gpu_times_mode() && gt_make(dd)) {
+    if ((gpu_times_mode() || dd->gt_want) && gt_make(dd)) {
         gt_read(dd, c);
         c->cl->lpVtbl->EndQuery(c->cl, c->gt_heap, D3D12_QUERY_TYPE_TIMESTAMP, c->gt_base);
         c->gt_n = 1;
@@ -1541,6 +1541,12 @@ static uint64_t d12_gpu_ns(gpu_device* d, uint64_t* n)
     gpu_d3d12_device* const dd = GPU_D3D12_DEV(d);
     if (n) *n = dd->gt.n;
     return dd->gt.ns;
+}
+
+/* The timestamps on for a problem report's window (times_on), beside RSX_GPU_TIMES. */
+static void d12_times_on(gpu_device* d, int on)
+{
+    GPU_D3D12_DEV(d)->gt_want = on != 0;
 }
 
 static gpu_fence d12_signal(gpu_device* d);

@@ -3414,6 +3414,13 @@ static uint64_t nl_gpu_ns(gpu_device* d, uint64_t* n)
     return 0;
 }
 
+/* No GPU, no timestamps (times_on). Not an event: it records nothing. */
+static void nl_times_on(gpu_device* d, int on)
+{
+    (void)d;
+    (void)on;
+}
+
 static uint32_t nl_lost(gpu_device* d)
 {
     return at_load32(&GPU_NULL_DEV(d)->lost);
