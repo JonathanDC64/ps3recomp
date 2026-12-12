@@ -389,12 +389,25 @@ void spu_lockline_unlock(void)
  * holder needed: on two cores at 60 fps, Havok's usleeps came to 25-32 ms of
  * a slow frame, and the jobs it waited for queued behind it.
  *
- * SYNC_POLL_PARK=<n> (0, the default, keeps the wait in place): after n
- * failed tries in a row on the same lock, the thread's next short sleep lasts
- * until the lock's line is written (the holder's unlock takes the line's
- * stripe, and its give wakes the sleeper), or 1 ms. The tries are guest
- * state: a lock held for a few tries gets the precise wait, a lock that stays
- * held gives its core back. */
+ * SYNC_POLL_PARK=<n> (default 1; 0 keeps the wait in place): after n failed
+ * tries in a row on the same lock, the thread's next short sleep lasts until
+ * the lock's line is written (the holder's unlock takes the line's stripe,
+ * and its give wakes the sleeper), or 1 ms. It goes by guest state alone: a
+ * try that takes the lock costs nothing, and a poller of a held lock gives its
+ * core back until the holder lets go.
+ *
+ * Breaking objects in 1-1 on two cores at 60 fps (Windows, four runs each,
+ * the first 15 s left out): frames over 50 ms 316-376 -> 87-193, over 100 ms
+ * 77 / 128 -> 7 / 6, Havok's usleeps 5.4-6.6 -> 0.1-0.2 ms a frame. On eight
+ * threads no frame went over 50 ms either way. 0 on Android: on the Retroid
+ * Pocket 4 Pro, whose short usleeps sleep on the timer (USLEEP_YIELD_US=0),
+ * the park was no better (frames over 50 ms 77 / 62 -> 99 / 76). The Mac has
+ * no sleep for it yet (SPU_LL_CAN_SLEEP). */
+#if defined(__ANDROID__)
+#define SYNC_POLL_PARK_DEF 0
+#else
+#define SYNC_POLL_PARK_DEF 1
+#endif
 static PLAT_THREAD_LOCAL uint32_t t_poll_line;   /* lock of the failed tries */
 static PLAT_THREAD_LOCAL unsigned t_poll_fails;  /* failed tries in a row */
 static PLAT_THREAD_LOCAL uint32_t t_poll_armed;  /* lock the next sleep waits on */
@@ -420,7 +433,7 @@ int spu_lockline_poll_park(void)
 {
 #if SPU_LL_CAN_SLEEP
     static int s_n = -1;
-    PS3_KNOB(s_n, ps3_env_int("SYNC_POLL_PARK", 0));
+    PS3_KNOB(s_n, ps3_env_int("SYNC_POLL_PARK", SYNC_POLL_PARK_DEF));
     const uint32_t ea = t_poll_armed;
     if (s_n <= 0 || !ea || t_poll_fails < (unsigned)s_n) return 0;
     t_poll_armed = 0;   /* one sleep per failed try */
