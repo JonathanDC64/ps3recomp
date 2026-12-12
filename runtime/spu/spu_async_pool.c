@@ -107,6 +107,22 @@ static int spu_job_fast_mode(void)
     return s_cpus >= 4 ? s_mode : 0;
 }
 
+/* SPU_JOB_RAISE (diagnostic, default 0): the pool's workers one step up (2:
+ * two), as the guest's own threads are (ps3_host_raise_current; nice -5 on
+ * Linux and Android, where every guest thread goes up, PPU_RAISE_BELOW). On
+ * the PS3 these jobs have SPUs of their own; on a phone they share the fast
+ * cores with the guest's threads, and at normal priority they ran behind all
+ * of them: after breaks in Demon's Souls 1-1 (Retroid Pocket 4 Pro) the
+ * workers waited for a CPU about as long as they ran, while the Havok thread
+ * waited on their completions. */
+static int spu_job_raise(void)
+{
+    static int s_lv = -1;
+    PS3_KNOB(s_lv, ps3_env_int("SPU_JOB_RAISE", 0));
+    return s_lv;
+}
+extern int ps3_host_raise_current(int level);   /* (sys_ppu_thread.c) */
+
 #if defined(__linux__)
 static __thread int t_job_sender;   /* this thread was moved as one that hands out jobs */
 #endif
@@ -144,6 +160,17 @@ static plat_thread_ret PLAT_THREAD_CALL spu_async_thread(void* p)
 #elif defined(__APPLE__)
     pthread_setname_np("SPU job");
 #endif
+    if (!w->own && spu_job_raise() > 0) {
+        const int lv = spu_job_raise() > 1 ? 2 : 1;
+        const int up = ps3_host_raise_current(lv);
+        static int s_told;
+        if (!s_told) {
+            s_told = 1;
+            fprintf(stderr, "[SPU] SPU job workers %s (SPU_JOB_RAISE=%d)\n",
+                    up ? (lv > 1 ? "two steps up" : "one step up") : "stay at normal priority: the system refused the raise",
+                    spu_job_raise());
+        }
+    }
     int fast = 0;
     if (!w->own && spu_job_fast_mode() >= 1) {
         fast = plat_thread_fast_cpus();
