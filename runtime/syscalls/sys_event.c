@@ -56,16 +56,26 @@ static void evt_table_unlock(void)
 #endif
 }
 
-/* EQ_SPIN_US (diagnostic, default 0): an untimed receive on an empty queue
- * first watches the queue for up to this many microseconds before it sleeps,
- * so an event that comes soon after (a SPU job's completion) needs no kernel
- * wake-up. Called with the queue's lock NOT held; the receiver is already
- * counted in `waiters`, so senders still post. Returns as soon as the queue
- * has an event, is closed or cancelled, or the time is up. */
+/* EQ_SPIN_US (live; 150 on Android, 0 elsewhere): an untimed receive on an
+ * empty queue first watches the queue for up to this many microseconds before
+ * it sleeps, so an event that comes soon after (a SPU job's completion) needs
+ * no kernel wake-up. Called with the queue's lock NOT held; the receiver is
+ * already counted in `waiters`, so senders still post. Returns as soon as the
+ * queue has an event, is closed or cancelled, or the time is up.
+ * After breaks in Demon's Souls 1-1, the Havok thread waits here 30-100 times
+ * a long physics step for its SPU jobs, 130-300 us each. On a Retroid Pocket
+ * 4 Pro (Mali-G77) 150 took frames over 45 ms from 131 / 126 to 105 / 96 a
+ * run and over 60 ms from 36 / 37 to 20 / 23, at the same CPU heat; 500 was
+ * no better (109 / 210). On the PC a 100 us spin moved nothing (docs/100). */
+#if defined(__ANDROID__)
+#define EQ_SPIN_US_DEF 150
+#else
+#define EQ_SPIN_US_DEF 0
+#endif
 static int eq_spin_us(void)
 {
     static int s_us = -1;
-    PS3_KNOB(s_us, ps3_env_int("EQ_SPIN_US", 0));
+    PS3_KNOB(s_us, ps3_env_int("EQ_SPIN_US", EQ_SPIN_US_DEF));
     return s_us;
 }
 
