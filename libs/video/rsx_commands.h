@@ -491,9 +491,15 @@ typedef struct rsx_waits {
     u64 present_us, present_n;    /* presents */
     u64 acquire_us, acquire_n;    /* the window's next image */
     u64 batches;                  /* batches drawn (one or more a frame) */
+    u64 gpu_busy_ns, gpu_busy_n;  /* the GPU's own time in the recordings timed so far (timestamps), and how many:
+                                   * totals, written while a problem report asks (g_rsx_gpu_times_want) or
+                                   * RSX_GPU_TIMES is on */
 } rsx_waits;
 extern rsx_waits g_rsx_waits;
 extern rsx_waits g_rsx_waits_rf;
+/* Non-zero while a problem report's window wants the GPU's own time: the renderer then turns the
+ * backend's timestamps on (gpu_busy_ns above). */
+extern volatile long g_rsx_gpu_times_want;
 
 #ifdef __cplusplus
 }
