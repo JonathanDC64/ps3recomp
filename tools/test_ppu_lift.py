@@ -1098,7 +1098,7 @@ static void check_fpr(const char* name, int reg, uint64_t got, uint64_t want) {
  * later memory-op tranches need them. */
 #include <stdlib.h>   /* MSVC _byteswap_* */
 static uint8_t g_vm_stub[65536];
-extern "C" { uint8_t* vm_base = g_vm_stub; }
+extern "C" { uint8_t* const vm_base = g_vm_stub; }   /* read-only, as the preamble declares it */
 #define VMOFF(a) ((uint32_t)(a) & 0xFFFFu)
 /* Trap guard. A "may_trap" case exists to prove lifted code does NOT fault --
  * e.g. divw by zero must be lowered to a defined result, not a hardware trap.

@@ -121,7 +121,7 @@ DRIVER = r"""
 #include <stdio.h>
 static ppu_context g_in, g_new, g_old;
 static uint8_t g_mem[65536 + 16];
-extern "C" { uint8_t* vm_base = g_mem; }
+extern "C" { uint8_t* const vm_base = g_mem; }   /* read-only, as the preamble declares it */
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static uint32_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (uint32_t)(g_rng >> 32); }
 /* lane values: signed zeros, ones, infinities, denormals, the normal limits,

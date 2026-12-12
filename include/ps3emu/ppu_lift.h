@@ -169,7 +169,15 @@ int      ppu_stdcx64(uint64_t addr, uint64_t expected, uint64_t val);
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* A lift whose files define PPU_VM_BASE_CONST declares vm_base read-only: it
+ * is set once, before any lifted code runs, so the compiler may keep it in a
+ * register across the stores made through it instead of loading it again for
+ * every access (under -fno-strict-aliasing any store may alias a global). */
+#ifdef PPU_VM_BASE_CONST
+extern uint8_t* const vm_base;
+#else
 extern uint8_t* vm_base;
+#endif
 extern unsigned g_vm_inl_rd_lim, g_vm_inl_wr_lim, g_vm_inl_rd_hole;
 extern unsigned char g_spu_coh_bitmap[];
 extern struct spu_coh_armed_line_t { int v; unsigned stk_lim; unsigned stk_run; unsigned st_run; } g_spu_coh_armed_line;
