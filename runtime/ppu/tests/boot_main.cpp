@@ -572,6 +572,25 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
     }
 }
 
+/* PPU_TRACE_AT=<s>[,<len>]: the debug console's `trace` where there is no console (a phone): <s> seconds after
+ * the boot, every guest syscall and HLE call, with the RSX and SPU marks, for <len> seconds (default 4), written
+ * to PPU_TRACE_FILE (default trace.txt in the working directory). Diagnostic only. */
+static DWORD WINAPI trace_at_thread(LPVOID)
+{
+    unsigned at = 0, len = 4;
+    sscanf(getenv("PPU_TRACE_AT"), "%u,%u", &at, &len);
+    const char* path = getenv("PPU_TRACE_FILE");
+    if (!path || !*path) path = "trace.txt";
+    Sleep(at * 1000u);
+    g_rsx_trace_mark = ppu_trace_mark;
+    g_spu_trace_mark = ppu_trace_mark;
+    const int n = ppu_trace_run(len ? len : 4, path);
+    g_rsx_trace_mark = nullptr;
+    g_spu_trace_mark = nullptr;
+    fprintf(stderr, "[trace] PPU_TRACE_AT: %d records -> %s\n", n, path);
+    return 0;
+}
+
 extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
 
 /* GCM_VBLANK_THREAD (default 1): vblanks come from a thread of their own,
@@ -2935,6 +2954,7 @@ int main(int argc, char** argv)
     if (vblank_thread_on()) CreateThread(NULL, 1u * 1024 * 1024, vblank_clock, NULL, 0, NULL);
     if (getenv("PS3_GUEST_PROF"))
         CreateThread(NULL, 0, guest_prof_thread, NULL, 0, NULL);
+    if (getenv("PPU_TRACE_AT")) CreateThread(NULL, 0, trace_at_thread, NULL, 0, NULL);
 #ifdef _WIN32
     CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
     CreateThread(NULL, 0, profile_thread, NULL, 0, NULL);   /* F11 profile sessions */

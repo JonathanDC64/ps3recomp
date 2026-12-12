@@ -3496,11 +3496,20 @@ struct ppu_trace_rec { uint64_t t0, t1; uint32_t tid, key, obj; int32_t hle; con
 extern "C" volatile int g_trace_armed = 0;
 static ppu_trace_rec* s_trace;
 static volatile LONG s_trace_n;
+/* PPU_TRACE_SKIP=<HLE name>: that call is not recorded (a poll the game makes
+ * hundreds of thousands of times a second fills the window in seconds).
+ * Diagnostic only. */
+static const char* s_trace_skip;
+static const char* volatile s_trace_skip_at;   /* the name's string, once seen */
 
 extern "C" void ppu_trace_add(uint32_t tid, int hle, uint32_t key, uint32_t obj,
                               const char* name, uint64_t t0, uint64_t t1)
 {
     if (!s_trace) return;
+    if (s_trace_skip && name) {
+        if (name == s_trace_skip_at) return;
+        if (!s_trace_skip_at && !strcmp(name, s_trace_skip)) { s_trace_skip_at = name; return; }
+    }
     const LONG i = InterlockedIncrement(&s_trace_n) - 1;
     if ((uint32_t)i >= PPU_TRACE_CAP) return;
     ppu_trace_rec* r = &s_trace[i];
@@ -3520,6 +3529,8 @@ extern "C" int ppu_trace_run(unsigned sec, const char* path)
     if (!s_trace) s_trace = (ppu_trace_rec*)malloc(sizeof(ppu_trace_rec) * PPU_TRACE_CAP);
     if (!s_trace) return -1;
     s_trace_n = 0;
+    s_trace_skip = getenv("PPU_TRACE_SKIP");
+    if (s_trace_skip && !*s_trace_skip) s_trace_skip = nullptr;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     const uint64_t a = ppu_waits_now();
     g_trace_armed = 1;
