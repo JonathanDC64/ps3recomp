@@ -6,6 +6,7 @@
 #include "ps3emu/ps3_knob.h"
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
+#include "../platform/plat.h"      /* plat_clock_now, plat_relax: EQ_SPIN_US */
 #include "../memory/vm.h"
 #include "../spu/spu_workload.h"   /* spu_elf_image_size, spu_workload_dispatch_async */
 #include <string.h>
@@ -53,6 +54,32 @@ static void evt_table_unlock(void)
 #else
     pthread_mutex_unlock(&s_evt_table_lock);
 #endif
+}
+
+/* EQ_SPIN_US (diagnostic, default 0): an untimed receive on an empty queue
+ * first watches the queue for up to this many microseconds before it sleeps,
+ * so an event that comes soon after (a SPU job's completion) needs no kernel
+ * wake-up. Called with the queue's lock NOT held; the receiver is already
+ * counted in `waiters`, so senders still post. Returns as soon as the queue
+ * has an event, is closed or cancelled, or the time is up. */
+static int eq_spin_us(void)
+{
+    static int s_us = -1;
+    PS3_KNOB(s_us, ps3_env_int("EQ_SPIN_US", 0));
+    return s_us;
+}
+
+static void eq_spin_wait(sys_event_queue_info* q, int us)
+{
+    const volatile int* count = (const volatile int*)&q->count;
+    const volatile int* active = (const volatile int*)&q->active;
+    const volatile int* cancelled = (const volatile int*)&q->cancelled;
+    const int64_t end = plat_clock_now() + (int64_t)us * plat_clock_freq() / 1000000;
+    for (unsigned i = 1;; i++) {
+        if (*count != 0 || !*active || *cancelled) return;
+        plat_relax();
+        if ((i & 31) == 0 && plat_clock_now() >= end) return;
+    }
 }
 
 /* A queue slot's lock and condition variable are made the first time the slot
@@ -507,6 +534,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
 
     if (timeout_us == 0) {
         q->waiters++;
+        if (q->count == 0 && q->active && !q->cancelled && eq_spin_us() > 0) {
+            LeaveCriticalSection(&q->lock);
+            eq_spin_wait(q, eq_spin_us());
+            EnterCriticalSection(&q->lock);
+        }
         while (q->count == 0 && q->active && !q->cancelled) {
             SleepConditionVariableCS(&q->not_empty, &q->lock, INFINITE);
         }
@@ -561,6 +593,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
          * task-completion post (spurs_notify_task_completion) only goes to a
          * queue with a waiter, so without this it never fired here. */
         q->waiters++;
+        if (q->count == 0 && q->active && !q->cancelled && eq_spin_us() > 0) {
+            pthread_mutex_unlock(&q->lock);
+            eq_spin_wait(q, eq_spin_us());
+            pthread_mutex_lock(&q->lock);
+        }
         while (q->count == 0 && q->active && !q->cancelled) {
             pthread_cond_wait(&q->not_empty, &q->lock);
         }
