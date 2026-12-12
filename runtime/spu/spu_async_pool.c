@@ -108,13 +108,13 @@ static int spu_job_fast_mode(void)
 }
 
 /* SPU_JOB_RAISE (diagnostic, default 0): the pool's workers one step up (2:
- * two), as the guest's own threads are (ps3_host_raise_current; nice -5 on
- * Linux and Android, where every guest thread goes up, PPU_RAISE_BELOW). On
- * the PS3 these jobs have SPUs of their own; on a phone they share the fast
- * cores with the guest's threads, and at normal priority they ran behind all
- * of them: after breaks in Demon's Souls 1-1 (Retroid Pocket 4 Pro) the
- * workers waited for a CPU about as long as they ran, while the Havok thread
- * waited on their completions. */
+ * two) through ps3_host_raise_current (nice -5, or -10, on Linux and
+ * Android). On the PS3 these jobs have SPUs of their own; on a phone they
+ * share the fast cores with the guest's threads. Demon's Souls keeps its
+ * threads at normal priority (the port's PPU_RAISE_BELOW=0) but for its
+ * sound threads, and after breaks in 1-1 (Retroid Pocket 4 Pro) the workers
+ * waited for a CPU about as long as they ran, while the Havok thread waited
+ * on their completions. */
 static int spu_job_raise(void)
 {
     static int s_lv = -1;
