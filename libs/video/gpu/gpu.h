@@ -868,6 +868,11 @@ typedef struct gpu_device_desc {
      * at wait_idle. 0 with the knob off, or on a device without timestamps (the null one). \
      * The render thread's. */ \
     X(gpu_ns,            R, uint64_t,       (gpu_device* d, uint64_t* n), (d, n)) \
+    /* Turns the timestamps (gpu_ns) on or off while the program runs, beside RSX_GPU_TIMES (they \
+     * are on with either). A problem report turns them on for its window. Takes effect at the \
+     * next cmd_begin. The render thread's, between recordings. A no-op on a device without \
+     * timestamps. */ \
+    X(times_on,          V, void,           (gpu_device* d, int on), (d, on)) \
     /* Swap chains. On Vulkan one made on a minimized window has no images until it is shown. */ \
     X(swap_create,       R, gpu_swapchain,  (gpu_device* d, const gpu_swapchain_desc* desc), (d, desc)) \
     X(swap_destroy,      V, void,           (gpu_device* d, gpu_swapchain sc), (d, sc)) \
