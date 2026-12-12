@@ -719,9 +719,10 @@ static inline int spu_getllar_read(spu_context* ctx, uint32_t ea, uint8_t* ls, c
      * store that sees the mark takes the stripe and fails the check, and one
      * that does not races the copy just as it does the locked read, which
      * holds a stripe such a store never takes. In Demon's Souls the Havok
-     * jobs' first reads of their lines, under the lock, were most of the time
-     * the job threads spent waiting for a stripe: readers of one line queued
-     * behind one another as well as behind the writer. */
+     * jobs' locked reads were 90% of the job threads' stripe waits (10% of
+     * their time) in breaks on an Arm handheld. Mode 2 removes those waits
+     * (about 10 ms to 0.1 ms per slow frame) but not the slow frames: their
+     * length and count stayed the same, so the default stays 1. */
     int ll_fast = 0;
     { static int s_sq = -1; long seq;
       PS3_KNOB(s_sq, ps3_env_int("SPU_GETLLAR_SEQ", 1));
