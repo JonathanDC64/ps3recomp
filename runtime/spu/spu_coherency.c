@@ -107,6 +107,66 @@ static SPU_LL_INLINE long spu_ll_held(volatile long* l)
  * every line on one stripe: the old global lock, for an A/B. */
 #define SPU_LL_NSTRIPE 64
 static SPU_COH_LINE(volatile long) g_ll[SPU_LL_NSTRIPE];
+
+/* SPU_LL_SLEEP=<n> (read at the first wait for a held stripe; 0, the default,
+ * keeps the spin): a waiter that has spun n pauses sleeps until the holder
+ * gives the stripe back, instead of spinning on with a yield every 4096.
+ * Where more threads want to run than there are cores (phones, 4-thread
+ * CPUs), a holder the system has taken off its core waits for one while the
+ * waiters spin on the cores it needs. Each stripe counts its sleepers, and a
+ * give that sees any wakes them; the wait also ends after 1 ms. The sleep is
+ * the OS's wait on an address (Windows, and the futex on Linux and Android);
+ * elsewhere the knob changes nothing. */
+static SPU_COH_LINE(volatile long) g_ll_w[SPU_LL_NSTRIPE];
+static int s_ll_sleep = -1;   /* pauses before a sleep; 0 off */
+#if defined(_MSC_VER)
+#pragma comment(lib, "synchronization.lib")   /* WaitOnAddress */
+#define SPU_LL_CAN_SLEEP 1
+static void spu_ll_os_wait(volatile long* l, long v) { WaitOnAddress(l, &v, sizeof v, 1); }
+static void spu_ll_os_wake(volatile long* l) { WakeByAddressAll((PVOID)l); }
+static long spu_ll_w_add(volatile long* w, long d) { return _InterlockedExchangeAdd(w, d); }
+static long spu_ll_load_sc(volatile long* l) { return *l; }   /* (x64: after a locked add, in order) */
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <limits.h>
+#include <time.h>
+#define SPU_LL_CAN_SLEEP 1
+/* The futex is the word's low half (little-endian), which every give changes. */
+static void spu_ll_os_wait(volatile long* l, long v)
+{
+    struct timespec ts = { 0, 1000000 };
+    syscall(SYS_futex, (int*)l, FUTEX_WAIT_PRIVATE, (int)v, &ts, NULL, 0);
+}
+static void spu_ll_os_wake(volatile long* l)
+{
+    syscall(SYS_futex, (int*)l, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+static long spu_ll_w_add(volatile long* w, long d) { return __atomic_fetch_add(w, d, __ATOMIC_SEQ_CST); }
+static long spu_ll_load_sc(volatile long* l) { return __atomic_load_n(l, __ATOMIC_SEQ_CST); }
+#else
+#define SPU_LL_CAN_SLEEP 0
+#endif
+#if SPU_LL_CAN_SLEEP
+/* Counted, then the stripe read again: a give after the count sees it and
+ * wakes; one before it changed the word, and the wait returns at once. */
+static SPU_LL_NOINLINE void spu_ll_sleep(unsigned i, volatile long* l)
+{
+    spu_ll_w_add(&g_ll_w[i].v, 1);
+    const long v = spu_ll_load_sc(l);
+    if (v & 1) spu_ll_os_wait(l, v);
+    spu_ll_w_add(&g_ll_w[i].v, -1);
+}
+#endif
+/* Give stripe i back, and wake its sleepers. */
+static SPU_LL_INLINE void spu_ll_release(unsigned i)
+{
+    spu_ll_give(&g_ll[i].v);
+#if SPU_LL_CAN_SLEEP
+    if (s_ll_sleep > 0 && spu_ll_load_sc(&g_ll_w[i].v)) spu_ll_os_wake(&g_ll[i].v);
+#endif
+}
 #if SPU_LL_STATS
 /* SPU_LOCKLINE_STATS: the host thread holding the lock (its own line, so the
  * stats do not add traffic to the lock's). One for all stripes: a hint. */
@@ -202,9 +262,20 @@ static SPU_LL_NOINLINE void spu_ll_acquire_wait(unsigned i, int s_st)
         if (!contended && s_st) { holder = g_lockline_holder_line.v; QueryPerformanceCounter(&w0); }
 #endif
         if (!contended && wp_on()) wp0 = wait_prof_now();
+        if (!contended && s_ll_sleep < 0) s_ll_sleep = ps3_env_int("SPU_LL_SLEEP", 0);
         contended = 1;
+#if SPU_LL_CAN_SLEEP
+        unsigned before_sleep = 0;
+#endif
         do {
             spu_ll_pause();
+#if SPU_LL_CAN_SLEEP
+            if (s_ll_sleep > 0 && ++before_sleep >= (unsigned)s_ll_sleep) {
+                before_sleep = 0;
+                spu_ll_sleep(i, l);
+                continue;
+            }
+#endif
             if (++spins >= 4096) { spins = 0; spu_ll_yield(); }
         } while (spu_ll_held(l));
     }
@@ -265,7 +336,7 @@ static SPU_LL_NOINLINE void spu_ll_lock_set(uint32_t ea, uint32_t len)
 static SPU_LL_NOINLINE void spu_ll_unlock_set(uint32_t ea, uint32_t len)
 {
     unsigned long long s = spu_ll_set(ea, len);
-    while (s) { unsigned long i; spu_ll_ctz(i, s); s &= s - 1; spu_ll_give(&g_ll[i].v); }
+    while (s) { unsigned long i; spu_ll_ctz(i, s); s &= s - 1; spu_ll_release((unsigned)i); }
 }
 void spu_lockline_lock_ea(uint32_t ea, uint32_t len)
 {
@@ -277,7 +348,7 @@ void spu_lockline_unlock_ea(uint32_t ea, uint32_t len)
 {
     const int i = spu_ll_one(ea, len);
     if (i < 0) { spu_ll_unlock_set(ea, len); return; }
-    spu_ll_give(&g_ll[i].v);
+    spu_ll_release((unsigned)i);
 }
 int spu_lockline_read_begin(uint32_t ea, long* seq)
 {
@@ -306,7 +377,7 @@ void spu_lockline_lock(void)
 void spu_lockline_unlock(void)
 {
     const unsigned m = spu_ll_mask();
-    for (unsigned i = 0; i <= m; i++) spu_ll_give(&g_ll[i].v);
+    for (unsigned i = 0; i <= m; i++) spu_ll_release(i);
 }
 
 /* ===========================================================================
