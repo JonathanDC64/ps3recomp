@@ -72,6 +72,9 @@ extern void spu_lockline_lock_ea(uint32_t ea, uint32_t len);
 extern void spu_lockline_unlock_ea(uint32_t ea, uint32_t len);
 extern int  spu_coh_is_reserved(uint32_t ea);
 extern void spu_coh_notify_write(uint32_t ea);
+extern long spu_lockline_seq(uint32_t ea);
+extern void spu_lockline_poll_busy(uint32_t ea, long seq);
+extern void spu_lockline_poll_done(void);
 static int sync_cas(CellSyncMutex* m, uint32_t ea, uint32_t* expected, uint32_t desired)
 {
     spu_lockline_lock_ea(ea, 4);
@@ -136,18 +139,25 @@ s32 cellSyncMutexTryLock(CellSyncMutex* mutex)
         return CELL_SYNC_ERROR_NULL_POINTER;
     SYNC_WATCH_LOG("TRYLOCK", _ea, mutex);
 
+    /* The stripe word first: a short usleep after a BUSY may sleep until it
+     * moves (spu_lockline_poll_park), and every write to the word moves it. */
+    const long seq = spu_lockline_seq(_ea);
     uint32_t raw = atomic_load(&mutex->lock);
     uint32_t g   = sync_bswap32(raw);
     uint16_t freed = (uint16_t)(g >> 16), order = (uint16_t)g;
 
-    if (freed != order)                             /* someone holds it */
+    if (freed != order) {                           /* someone holds it */
+        spu_lockline_poll_busy(_ea, seq);
         return CELL_SYNC_ERROR_BUSY;
+    }
 
     uint32_t ng = ((uint32_t)freed << 16) | (uint16_t)(order + 1);
     if (sync_cas(mutex, _ea, &raw, sync_bswap32(ng))) {
         if (sync_trace()) fprintf(stderr, "[SYNC] TRYLOCK ea=0x%08X tid=%lu OK\n", _ea, SYNC_TID());
+        spu_lockline_poll_done();
         return CELL_OK;
     }
+    spu_lockline_poll_busy(_ea, seq);   /* our own CAS moved the word: no sleep */
     return CELL_SYNC_ERROR_BUSY;                    /* lost the race */
 }
 

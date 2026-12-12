@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include "ps3emu/ps3_knob.h"
 #include "spu_coherency.h"
+#include "../platform/plat.h"   /* PLAT_THREAD_LOCAL */
 
 /* A variable alone on a 64-byte cache line. */
 #if defined(_MSC_VER)
@@ -106,6 +107,47 @@ static SPU_LL_INLINE long spu_ll_held(volatile long* l)
  * every line on one stripe: the old global lock, for an A/B. */
 #define SPU_LL_NSTRIPE 64
 static SPU_COH_LINE(volatile long) g_ll[SPU_LL_NSTRIPE];
+
+/* Threads asleep until a stripe's word moves (spu_lockline_poll_park), counted
+ * per stripe: a give that sees a count wakes them. The sleep is the OS's wait
+ * on an address (Windows; the futex on Linux and Android), and it also ends
+ * after 1 ms. Elsewhere nothing sleeps. */
+static SPU_COH_LINE(volatile long) g_ll_w[SPU_LL_NSTRIPE];
+#if defined(_MSC_VER)
+#pragma comment(lib, "synchronization.lib")   /* WaitOnAddress */
+#define SPU_LL_CAN_SLEEP 1
+static void spu_ll_os_wait(volatile long* l, long v) { WaitOnAddress(l, &v, sizeof v, 1); }
+static void spu_ll_os_wake(volatile long* l) { WakeByAddressAll((PVOID)l); }
+#elif defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <limits.h>
+#include <time.h>
+#define SPU_LL_CAN_SLEEP 1
+/* The futex is the word's low half (little-endian), which every give changes. */
+static void spu_ll_os_wait(volatile long* l, long v)
+{
+    struct timespec ts = { 0, 1000000 };
+    syscall(SYS_futex, (int*)l, FUTEX_WAIT_PRIVATE, (int)v, &ts, NULL, 0);
+}
+static void spu_ll_os_wake(volatile long* l)
+{
+    syscall(SYS_futex, (int*)l, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+}
+#else
+#define SPU_LL_CAN_SLEEP 0
+#endif
+/* Give stripe i back, and wake its sleepers. The count is read after the give
+ * (both sequentially consistent): a sleeper counted before the give is woken,
+ * and one counted after it finds the word moved and does not sleep. */
+static SPU_LL_INLINE void spu_ll_release(unsigned i)
+{
+    spu_ll_give(&g_ll[i].v);
+#if SPU_LL_CAN_SLEEP
+    if (__atomic_load_n(&g_ll_w[i].v, __ATOMIC_SEQ_CST)) spu_ll_os_wake(&g_ll[i].v);
+#endif
+}
 #if SPU_LL_STATS
 /* SPU_LOCKLINE_STATS: the host thread holding the lock (its own line, so the
  * stats do not add traffic to the lock's). One for all stripes: a hint. */
@@ -261,7 +303,7 @@ static SPU_LL_NOINLINE void spu_ll_lock_set(uint32_t ea, uint32_t len)
 static SPU_LL_NOINLINE void spu_ll_unlock_set(uint32_t ea, uint32_t len)
 {
     unsigned long long s = spu_ll_set(ea, len);
-    while (s) { unsigned long i; spu_ll_ctz(i, s); s &= s - 1; spu_ll_give(&g_ll[i].v); }
+    while (s) { unsigned long i; spu_ll_ctz(i, s); s &= s - 1; spu_ll_release((unsigned)i); }
 }
 void spu_lockline_lock_ea(uint32_t ea, uint32_t len)
 {
@@ -273,7 +315,7 @@ void spu_lockline_unlock_ea(uint32_t ea, uint32_t len)
 {
     const int i = spu_ll_one(ea, len);
     if (i < 0) { spu_ll_unlock_set(ea, len); return; }
-    spu_ll_give(&g_ll[i].v);
+    spu_ll_release((unsigned)i);
 }
 int spu_lockline_read_begin(uint32_t ea, long* seq)
 {
@@ -302,7 +344,61 @@ void spu_lockline_lock(void)
 void spu_lockline_unlock(void)
 {
     const unsigned m = spu_ll_mask();
-    for (unsigned i = 0; i <= m; i++) spu_ll_give(&g_ll[i].v);
+    for (unsigned i = 0; i <= m; i++) spu_ll_release(i);
+}
+
+/* A guest that polls a lock with a try-lock and a short sleep between tries
+ * (Havok's job queue: cellSyncMutexTryLock, usleep(1), again, while one of
+ * its SPU jobs holds the queue) is waiting for that lock's word to change.
+ * The usleep waited in place, the precise way, and where every core has a
+ * thread to run (2- and 4-core CPUs, phones) the poller kept a core the
+ * holder needed: on two cores at 60 fps, Havok's usleeps came to 25-32 ms of
+ * a slow frame, and the jobs it waited for queued behind it.
+ *
+ * SYNC_POLL_PARK=<n> (0, the default, keeps the wait in place): after n
+ * failed tries in a row on the same lock, the thread's next short sleep lasts
+ * until the lock's line is written (the holder's unlock takes the line's
+ * stripe, and its give wakes the sleeper), or 1 ms. The tries are guest
+ * state: a lock held for a few tries gets the precise wait, a lock that stays
+ * held gives its core back. */
+static PLAT_THREAD_LOCAL uint32_t t_poll_line;   /* lock of the failed tries */
+static PLAT_THREAD_LOCAL unsigned t_poll_fails;  /* failed tries in a row */
+static PLAT_THREAD_LOCAL uint32_t t_poll_armed;  /* lock the next sleep waits on */
+static PLAT_THREAD_LOCAL long     t_poll_seq;    /* its stripe before that try */
+long spu_lockline_seq(uint32_t ea)
+{
+    return __atomic_load_n(&g_ll[(ea >> 7) & spu_ll_mask()].v, __ATOMIC_ACQUIRE);
+}
+void spu_lockline_poll_busy(uint32_t ea, long seq)
+{
+    if (ea != t_poll_line) { t_poll_line = ea; t_poll_fails = 0; }
+    t_poll_fails++;
+    t_poll_armed = ea;
+    t_poll_seq = seq;
+}
+void spu_lockline_poll_done(void)
+{
+    t_poll_line = 0;
+    t_poll_fails = 0;
+    t_poll_armed = 0;
+}
+int spu_lockline_poll_park(void)
+{
+#if SPU_LL_CAN_SLEEP
+    static int s_n = -1;
+    PS3_KNOB(s_n, ps3_env_int("SYNC_POLL_PARK", 0));
+    const uint32_t ea = t_poll_armed;
+    if (s_n <= 0 || !ea || t_poll_fails < (unsigned)s_n) return 0;
+    t_poll_armed = 0;   /* one sleep per failed try */
+    const unsigned i = (ea >> 7) & spu_ll_mask();
+    (void)__atomic_fetch_add(&g_ll_w[i].v, 1L, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_ll[i].v, __ATOMIC_SEQ_CST) == t_poll_seq)
+        spu_ll_os_wait(&g_ll[i].v, t_poll_seq);
+    (void)__atomic_fetch_sub(&g_ll_w[i].v, 1L, __ATOMIC_SEQ_CST);
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* ===========================================================================
