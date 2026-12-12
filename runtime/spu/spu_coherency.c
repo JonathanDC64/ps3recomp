@@ -14,6 +14,7 @@
 #include "ps3emu/ps3_knob.h"
 #include "ps3emu/wait_prof.h"
 #include "spu_coherency.h"
+#include "../platform/plat.h"   /* PLAT_THREAD_LOCAL */
 
 /* A variable alone on a 64-byte cache line. */
 #if defined(_MSC_VER)
@@ -164,7 +165,7 @@ static SPU_LL_INLINE void spu_ll_release(unsigned i)
 {
     spu_ll_give(&g_ll[i].v);
 #if SPU_LL_CAN_SLEEP
-    if (s_ll_sleep > 0 && spu_ll_load_sc(&g_ll_w[i].v)) spu_ll_os_wake(&g_ll[i].v);
+    if (__atomic_load_n(&g_ll_w[i].v, __ATOMIC_SEQ_CST)) spu_ll_os_wake(&g_ll[i].v);
 #endif
 }
 #if SPU_LL_STATS
@@ -378,6 +379,60 @@ void spu_lockline_unlock(void)
 {
     const unsigned m = spu_ll_mask();
     for (unsigned i = 0; i <= m; i++) spu_ll_release(i);
+}
+
+/* A guest that polls a lock with a try-lock and a short sleep between tries
+ * (Havok's job queue: cellSyncMutexTryLock, usleep(1), again, while one of
+ * its SPU jobs holds the queue) is waiting for that lock's word to change.
+ * The usleep waited in place, the precise way, and where every core has a
+ * thread to run (2- and 4-core CPUs, phones) the poller kept a core the
+ * holder needed: on two cores at 60 fps, Havok's usleeps came to 25-32 ms of
+ * a slow frame, and the jobs it waited for queued behind it.
+ *
+ * SYNC_POLL_PARK=<n> (0, the default, keeps the wait in place): after n
+ * failed tries in a row on the same lock, the thread's next short sleep lasts
+ * until the lock's line is written (the holder's unlock takes the line's
+ * stripe, and its give wakes the sleeper), or 1 ms. The tries are guest
+ * state: a lock held for a few tries gets the precise wait, a lock that stays
+ * held gives its core back. */
+static PLAT_THREAD_LOCAL uint32_t t_poll_line;   /* lock of the failed tries */
+static PLAT_THREAD_LOCAL unsigned t_poll_fails;  /* failed tries in a row */
+static PLAT_THREAD_LOCAL uint32_t t_poll_armed;  /* lock the next sleep waits on */
+static PLAT_THREAD_LOCAL long     t_poll_seq;    /* its stripe before that try */
+long spu_lockline_seq(uint32_t ea)
+{
+    return __atomic_load_n(&g_ll[(ea >> 7) & spu_ll_mask()].v, __ATOMIC_ACQUIRE);
+}
+void spu_lockline_poll_busy(uint32_t ea, long seq)
+{
+    if (ea != t_poll_line) { t_poll_line = ea; t_poll_fails = 0; }
+    t_poll_fails++;
+    t_poll_armed = ea;
+    t_poll_seq = seq;
+}
+void spu_lockline_poll_done(void)
+{
+    t_poll_line = 0;
+    t_poll_fails = 0;
+    t_poll_armed = 0;
+}
+int spu_lockline_poll_park(void)
+{
+#if SPU_LL_CAN_SLEEP
+    static int s_n = -1;
+    PS3_KNOB(s_n, ps3_env_int("SYNC_POLL_PARK", 0));
+    const uint32_t ea = t_poll_armed;
+    if (s_n <= 0 || !ea || t_poll_fails < (unsigned)s_n) return 0;
+    t_poll_armed = 0;   /* one sleep per failed try */
+    const unsigned i = (ea >> 7) & spu_ll_mask();
+    (void)__atomic_fetch_add(&g_ll_w[i].v, 1L, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_ll[i].v, __ATOMIC_SEQ_CST) == t_poll_seq)
+        spu_ll_os_wait(&g_ll[i].v, t_poll_seq);
+    (void)__atomic_fetch_sub(&g_ll_w[i].v, 1L, __ATOMIC_SEQ_CST);
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* ===========================================================================
