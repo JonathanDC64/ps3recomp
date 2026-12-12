@@ -98,9 +98,12 @@ static int ppu_host_raise_level(int32_t prio, const char* name)
  * (plat_thread_fast_cpus), for the calling thread: 0 none, 1 the main thread,
  * 2 every guest thread. The system's own placement put Demon's Souls' main
  * thread on a Retroid Pocket 4 Pro's little cores more than half the time
- * while its big cores were 40% idle, and the frame came late. On by default
- * on Android; elsewhere the system decides. */
-#define PPU_FAST_CPUS_ANDROID 1
+ * while its big cores were 40% idle, and the frame came late. Every guest
+ * thread (2) by default on Android: there its Havok thread ran on the little
+ * cores half the time, and after barrels and crates broke, frames over 60 ms
+ * went from 57-60 to 30-46 a run (1-1, 10 rolls), with the walk unchanged.
+ * Elsewhere the system decides. */
+#define PPU_FAST_CPUS_ANDROID 2
 static void ppu_host_fast_cpus(int main_thread)
 {
     static int mode = -1;
