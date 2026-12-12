@@ -755,12 +755,24 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
         if (own) SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, own);
     }
 #endif
+#if defined(__ANDROID__)
+    /* The whole screen, with the status and navigation bars hidden (SDL's immersive mode) (docs/200). Landscape
+     * only, either way up: SDL lets a resizable window take any orientation, the manifest's notwithstanding. */
+    const SDL_WindowFlags whole = SDL_WINDOW_FULLSCREEN;
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#else
+    const SDL_WindowFlags whole = 0;
+#endif
     SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", cw, ch,
-                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized);
+                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized |
+                                         whole);
     if (w) {
         SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         SDL_SetWindowMinimumSize(w, 640, 360);   /* below that an overlay's text overlaps */
+#if !defined(__ANDROID__)
+        /* (Not on Android: there it opens the on-screen keyboard over the game.) */
         SDL_StartTextInput(w);   /* (SDL3: text input is off until asked for, per window) */
+#endif
     }
     rsx_window_icon_sdl(w);   /* the game's own icon (rsx_window_icon.h) */
     return w;
@@ -814,6 +826,18 @@ static int video_start(void)
 
 typedef struct { u32 w, h; const char* title; HANDLE ready; } window_thread_args;
 
+/* The next event, waiting for one. On Android SDL's wait has nothing to block on and checks for events without a
+ * pause, a whole core for nothing (and a hotter phone): there it looks every 2 ms (docs/200). */
+static bool win_wait_event(SDL_Event* e)
+{
+#if defined(__ANDROID__)
+    while (!SDL_PollEvent(e)) SDL_Delay(2);
+    return true;
+#else
+    return SDL_WaitEvent(e);
+#endif
+}
+
 static DWORD WINAPI window_thread(LPVOID p)
 {
     window_thread_args* a = (window_thread_args*)p;
@@ -847,7 +871,7 @@ static DWORD WINAPI window_thread(LPVOID p)
      * sees each event first, as its messages (win_overlay_event); a close it
      * takes is not one. */
     SDL_Event e;
-    while (SDL_WaitEvent(&e)) {
+    while (win_wait_event(&e)) {
         if (e.type == SDL_EVENT_QUIT) {
             s_d3d.window_closed = 1;
         } else if (s_sdl_mail && e.type == s_sdl_mail) {

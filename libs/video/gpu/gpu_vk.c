@@ -369,11 +369,51 @@ static int instance_make(gpu_vk_device* dd, int validation, uint32_t flags)
  * synchronization2, timeline semaphores, partly bound descriptor sets whose
  * unused entries may be written while in flight (D3D12's tables), and a
  * graphics queue. */
-static int phys_ok(VkPhysicalDevice p, uint32_t* qfamily)
+static int phys_queue(VkPhysicalDevice p, uint32_t* qfamily);
+
+/* A Vulkan 1.1 device (or any, with RSX_VK_LEGACY=1): timeline semaphores
+ * and the same descriptor indexing through their extensions (or 1.2's
+ * core); gpu_vk_legacy.c stands in for the rest. */
+static int phys_ok_legacy(VkPhysicalDevice p, const VkPhysicalDeviceProperties* props, uint32_t* qfamily)
+{
+    if (props->apiVersion < VK_API_VERSION_1_1) return 0;
+    if (props->apiVersion < VK_API_VERSION_1_2) {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(p, NULL, &n, NULL);
+        VkExtensionProperties* ep = (VkExtensionProperties*)calloc(n ? n : 1, sizeof *ep);
+        if (!ep) return 0;
+        vkEnumerateDeviceExtensionProperties(p, NULL, &n, ep);
+        const int ok = ext_has(ep, n, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) &&
+                       ext_has(ep, n, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+        free(ep);
+        if (!ok) return 0;
+    }
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl;
+    VkPhysicalDeviceDescriptorIndexingFeatures di;
+    VkPhysicalDeviceFeatures2 f2;
+    memset(&tl, 0, sizeof tl);
+    memset(&di, 0, sizeof di);
+    memset(&f2, 0, sizeof f2);
+    tl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    di.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &tl;
+    tl.pNext = &di;
+    vkGetPhysicalDeviceFeatures2(p, &f2);
+    if (!tl.timelineSemaphore || !di.descriptorBindingPartiallyBound || !di.descriptorBindingUpdateUnusedWhilePending)
+        return 0;
+    return phys_queue(p, qfamily);
+}
+
+static int phys_ok(VkPhysicalDevice p, uint32_t* qfamily, uint32_t* legacy)
 {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(p, &props);
-    if (props.apiVersion < VK_API_VERSION_1_3) return 0;
+    *legacy = 0;
+    if (props.apiVersion < VK_API_VERSION_1_3 || env_u32("RSX_VK_LEGACY", 0) == 1) {
+        *legacy = 1;
+        return phys_ok_legacy(p, &props, qfamily);
+    }
     VkPhysicalDeviceVulkan12Features f12;
     VkPhysicalDeviceVulkan13Features f13;
     VkPhysicalDeviceFeatures2 f2;
@@ -389,6 +429,12 @@ static int phys_ok(VkPhysicalDevice p, uint32_t* qfamily)
     if (!f12.timelineSemaphore || !f12.descriptorBindingPartiallyBound ||
         !f12.descriptorBindingUpdateUnusedWhilePending || !f13.dynamicRendering || !f13.synchronization2)
         return 0;
+    return phys_queue(p, qfamily);
+}
+
+/* A queue family with graphics and compute. */
+static int phys_queue(VkPhysicalDevice p, uint32_t* qfamily)
+{
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(p, &nq, NULL);
     VkQueueFamilyProperties q[16];
@@ -417,10 +463,10 @@ static int phys_pick(gpu_vk_device* dd, const gpu_device_desc* desc)
     if (!list) return 0;
     vkEnumeratePhysicalDevices(dd->instance, &n, list);
     int best = -1;
-    uint32_t best_rank = 99, best_q = 0;
+    uint32_t best_rank = 99, best_q = 0, best_legacy = 0;
     for (uint32_t i = 0; i < n; i++) {
-        uint32_t qf = 0;
-        if (!phys_ok(list[i], &qf)) continue;
+        uint32_t qf = 0, legacy = 0;
+        if (!phys_ok(list[i], &qf, &legacy)) continue;
         VkPhysicalDeviceIDProperties id;
         VkPhysicalDeviceProperties2 p2;
         memset(&id, 0, sizeof id);
@@ -446,18 +492,21 @@ static int phys_pick(gpu_vk_device* dd, const gpu_device_desc* desc)
         } else {
             rank = 2;
         }
+        rank = rank * 2u + legacy;   /* (a 1.3 device before a 1.1 one of the same kind) */
         if (rank < best_rank) {
             best_rank = rank;
             best = (int)i;
             best_q = qf;
+            best_legacy = legacy;
         }
     }
     if (best >= 0) {
         dd->phys = list[best];
         dd->qfamily = best_q;
+        dd->vk11 = best_legacy;
     }
     free(list);
-    if (best < 0) printf("[VK] no Vulkan 1.3 device with the features the renderer needs\n");
+    if (best < 0) printf("[VK] no Vulkan 1.3 or 1.1 device with the features the renderer needs\n");
     return best >= 0;
 }
 
@@ -511,6 +560,13 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int e_swap = dd->has_surface && ext_has(ep, n, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     const int e_pid = e_swap && ext_has(ep, n, VK_KHR_PRESENT_ID_EXTENSION_NAME);
     const int e_pw = e_pid && ext_has(ep, n, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+#if defined(__ANDROID__)
+    /* (step AH: presents that ask for their time, where no present_wait holds intervals 2-4. Android's swap
+     * chains time them on CLOCK_MONOTONIC, the swap chain's now_ticks.) */
+    const int e_dt = e_swap && ext_has(ep, n, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#else
+    const int e_dt = 0;
+#endif
     const int e_sm1k = e_swap && dd->has_surface_maint1 == 2 && ext_has(ep, n, VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
     const int e_sm1 = e_sm1k || (e_swap && dd->has_surface_maint1 &&
                                  ext_has(ep, n, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME));
@@ -546,13 +602,60 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     /* (a portability driver's device: made with the extension that says so, as Vulkan requires) */
     const int e_port = ext_has(ep, n, "VK_KHR_portability_subset");
 #endif
+    /* A Vulkan 1.1 device (dd->vk11): 1.1's own feature structs and 1.2's through their extensions (or 1.2's
+     * core, with RSX_VK_LEGACY=1 on a newer device), each enabled with its extension where it is one. */
+    const int lg12 = dd->props.apiVersion >= VK_API_VERSION_1_2;
+    const int e_tl = ext_has(ep, n, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    const int e_di = ext_has(ep, n, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+    const int e_hqr = ext_has(ep, n, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+    const int e_sbl = ext_has(ep, n, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+    const int e_ubsl = ext_has(ep, n, VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_EXTENSION_NAME);
+    const int e_f16 = ext_has(ep, n, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+    const int e_mirror = ext_has(ep, n, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+    VkPhysicalDeviceShaderDrawParametersFeatures lsdp;
+    VkPhysicalDevice16BitStorageFeatures l16;
+    VkPhysicalDeviceTimelineSemaphoreFeatures ltl;
+    VkPhysicalDeviceDescriptorIndexingFeatures ldi;
+    VkPhysicalDeviceHostQueryResetFeatures lhqr;
+    VkPhysicalDeviceScalarBlockLayoutFeatures lsbl;
+    VkPhysicalDeviceUniformBufferStandardLayoutFeatures lubsl;
+    VkPhysicalDeviceShaderFloat16Int8Features lf16;
+#define LG_ZERO()                                                                                                     \
+    do {                                                                                                               \
+        memset(&lsdp, 0, sizeof lsdp);                                                                                 \
+        memset(&l16, 0, sizeof l16);                                                                                   \
+        memset(&ltl, 0, sizeof ltl);                                                                                   \
+        memset(&ldi, 0, sizeof ldi);                                                                                   \
+        memset(&lhqr, 0, sizeof lhqr);                                                                                 \
+        memset(&lsbl, 0, sizeof lsbl);                                                                                 \
+        memset(&lubsl, 0, sizeof lubsl);                                                                               \
+        memset(&lf16, 0, sizeof lf16);                                                                                 \
+        lsdp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;                                \
+        l16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;                                          \
+        ltl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;                                     \
+        ldi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;                                    \
+        lhqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;                                      \
+        lsbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;                                   \
+        lubsl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;                       \
+        lf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;                                   \
+    } while (0)
+    LG_ZERO();
+    if (dd->vk11) e_ngx = 0;   /* (NGX's bufferDeviceAddress is 1.2's) */
     free(ep);
     {
         void** tail = &a2.pNext;
 #define CHAIN(cond, s) do { if (cond) { *tail = &(s); tail = &(s).pNext; } } while (0)
-        CHAIN(1, a11);
-        CHAIN(1, a12);
-        CHAIN(1, a13);
+        CHAIN(!dd->vk11, a11);
+        CHAIN(!dd->vk11, a12);
+        CHAIN(!dd->vk11, a13);
+        CHAIN(dd->vk11, lsdp);
+        CHAIN(dd->vk11, l16);
+        CHAIN(dd->vk11, ltl);
+        CHAIN(dd->vk11, ldi);
+        CHAIN(dd->vk11 && (e_hqr || lg12), lhqr);
+        CHAIN(dd->vk11 && (e_sbl || lg12), lsbl);
+        CHAIN(dd->vk11 && (e_ubsl || lg12), lubsl);
+        CHAIN(dd->vk11 && (e_f16 || lg12), lf16);
         CHAIN(e_r2, ar2);
         CHAIN(e_pid, apid);
         CHAIN(e_pw, apw);
@@ -561,6 +664,17 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
         CHAIN(e_ua, aua);
         CHAIN(e_der, ader);
         vkGetPhysicalDeviceFeatures2(dd->phys, &a2);
+    }
+    if (dd->vk11) {   /* (the 1.3 path's fields, read as before below; 1.3's stay 0) */
+        a11.shaderDrawParameters = lsdp.shaderDrawParameters;
+        a11.storageBuffer16BitAccess = l16.storageBuffer16BitAccess;
+        a11.uniformAndStorageBuffer16BitAccess = l16.uniformAndStorageBuffer16BitAccess;
+        a12.samplerMirrorClampToEdge = (VkBool32)(e_mirror != 0);
+        a12.hostQueryReset = lhqr.hostQueryReset;
+        a12.scalarBlockLayout = lsbl.scalarBlockLayout;
+        a12.uniformBufferStandardLayout = lubsl.uniformBufferStandardLayout;
+        a12.shaderFloat16 = lf16.shaderFloat16;
+        LG_ZERO();
     }
 
     /* What is enabled: each optional feature unless RSX_VK_MASK names it. */
@@ -648,13 +762,43 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     const int use_host = e_host && !(mask & GPU_CAP_HOST_IMPORT);
     const int use_hdr = e_hdr && !(mask & GPU_CAP_HDR_METADATA);
     const int use_ll = e_ll && pid.presentId && !(mask & GPU_CAP_LOW_LATENCY);   /* (it needs present ids) */
+    const int use_dt = e_dt && !pw.presentWait && !(mask & GPU_CAP_PRESENT_TIMING);
 
     name_list ext;
     memset(&ext, 0, sizeof ext);
     void** tail = &f2.pNext;
-    CHAIN(1, f11);
-    CHAIN(1, f12);
-    CHAIN(1, f13);
+    CHAIN(!dd->vk11, f11);
+    CHAIN(!dd->vk11, f12);
+    CHAIN(!dd->vk11, f13);
+    if (dd->vk11) {
+        lsdp.shaderDrawParameters = f11.shaderDrawParameters;
+        l16.storageBuffer16BitAccess = f11.storageBuffer16BitAccess;
+        l16.uniformAndStorageBuffer16BitAccess = f11.uniformAndStorageBuffer16BitAccess;
+        ltl.timelineSemaphore = VK_TRUE;
+        ldi.descriptorBindingPartiallyBound = VK_TRUE;
+        ldi.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
+        lhqr.hostQueryReset = f12.hostQueryReset;
+        lsbl.scalarBlockLayout = f12.scalarBlockLayout;
+        lubsl.uniformBufferStandardLayout = f12.uniformBufferStandardLayout;
+        lf16.shaderFloat16 = f12.shaderFloat16;
+        CHAIN(1, lsdp);
+        CHAIN(1, l16);
+        CHAIN(1, ltl);
+        CHAIN(1, ldi);
+        CHAIN(lhqr.hostQueryReset, lhqr);
+        CHAIN(lsbl.scalarBlockLayout, lsbl);
+        CHAIN(lubsl.uniformBufferStandardLayout, lubsl);
+        CHAIN(lf16.shaderFloat16, lf16);
+        if (e_tl) list_add(&ext, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        if (e_di) list_add(&ext, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+        if (e_hqr && lhqr.hostQueryReset) list_add(&ext, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
+        if (e_sbl && lsbl.scalarBlockLayout) list_add(&ext, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+        if (e_ubsl && lubsl.uniformBufferStandardLayout)
+            list_add(&ext, VK_KHR_UNIFORM_BUFFER_STANDARD_LAYOUT_EXTENSION_NAME);
+        if (e_f16 && lf16.shaderFloat16) list_add(&ext, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+        if (e_mirror && f12.samplerMirrorClampToEdge) list_add(&ext, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+    }
+#undef LG_ZERO
     if (e_swap) list_add(&ext, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (e_r2 && (r2.robustBufferAccess2 || r2.nullDescriptor)) {
         list_add(&ext, e_r2k ? VK_KHR_ROBUSTNESS_2_EXTENSION_NAME : VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
@@ -690,6 +834,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     if (use_host) list_add(&ext, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     if (use_cp) list_add(&ext, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
     if (use_hdr) list_add(&ext, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (use_dt) list_add(&ext, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 #ifdef VK_NV_low_latency2
     if (use_ll) list_add(&ext, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 #endif
@@ -735,6 +880,13 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
         return 0;
     }
     volkLoadDeviceTable(&dd->vk, dd->device);
+    dd->has_gs = ff->geometryShader;   /* (before the 1.1 layer's install: its barriers read it) */
+    if (dd->vk11 && !gpu_vk_legacy_install(dd)) {
+        printf("[VK] the Vulkan 1.1 path could not start\n");
+        dd->vk.vkDestroyDevice(dd->device, NULL);
+        dd->device = VK_NULL_HANDLE;
+        return 0;
+    }
     dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 0, &dd->queue);
     if (nq >= 2) dd->vk.vkGetDeviceQueue(dd->device, dd->qfamily, 1, &dd->queue2);
 
@@ -765,6 +917,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     dd->has_checkpoints = (uint32_t)use_cp;
     dd->has_hdr_meta = (uint32_t)use_hdr;
     dd->has_low_latency = (uint32_t)use_ll;
+    dd->has_display_timing = (uint32_t)use_dt;
 #ifdef _WIN32
     dd->has_fse = (uint32_t)e_fse;
 #endif
@@ -805,6 +958,7 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_surface) b |= GPU_CAP_TEARING;
     if (dd->has_swap_maint1) b |= GPU_CAP_PRESENT_MODE_SWITCH;
     if (dd->has_present_wait) b |= GPU_CAP_PRESENT_WAIT;
+    if (dd->has_display_timing) b |= GPU_CAP_PRESENT_TIMING;
     if (dd->queue2) b |= GPU_CAP_QUEUE2;
     if (dd->has_low_latency && dd->ll_sem) b |= GPU_CAP_LOW_LATENCY;
     if (dd->has_colorspace) b |= GPU_CAP_HDR_SCRGB;
@@ -814,8 +968,15 @@ static void caps_make(gpu_vk_device* dd, uint32_t mask)
     if (dd->has_unused_att) b |= GPU_CAP_UNUSED_ATTACHMENTS;
     /* A Mac's drivers keep no compiled code in the pipeline cache from run to
      * run: the start's builds are kept for the draws instead. PS3_PSO_KEEP=0
-     * turns that off, 1 on for any driver (a test). */
-    if (env_u32("PS3_PSO_KEEP", dd->has_portability) != 0) b |= GPU_CAP_PIPELINES_KEPT;
+     * turns that off, 1 on for any driver (a test). Not on a phone: the
+     * Retroid Pocket 4 Pro's driver held 2 GB of the app's memory for the
+     * 12,400 kept pipelines (1-1 asks for about 200), and Android's
+     * low-memory killer ended the game at an area's load. A draw there
+     * makes its pipeline from the cache instead (about 1.5 ms of the GPU
+     * thread each, a few hundred as an area appears), and with the cache
+     * full the start builds none. */
+    const uint32_t keep_default = dd->has_portability;
+    if (env_u32("PS3_PSO_KEEP", keep_default) != 0) b |= GPU_CAP_PIPELINES_KEPT;
     b &= ~mask;
     c->api = GPU_API_VULKAN;
     c->bits = b;
@@ -933,6 +1094,7 @@ static void device_free(gpu_vk_device* dd)
         if (dd->timeline) dd->vk.vkDestroySemaphore(dd->device, dd->timeline, NULL);
         if (dd->timeline2) dd->vk.vkDestroySemaphore(dd->device, dd->timeline2, NULL);
         if (dd->ll_sem) dd->vk.vkDestroySemaphore(dd->device, dd->ll_sem, NULL);
+        if (dd->vk11) gpu_vk_legacy_release(dd);
         dd->vk.vkDestroyDevice(dd->device, NULL);
     }
     if (dd->messenger) vkDestroyDebugUtilsMessengerEXT(dd->instance, dd->messenger, NULL);
@@ -992,6 +1154,14 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &id;
         id.pNext = &drv;
+        if (dd->props.apiVersion < VK_API_VERSION_1_2) {   /* (a 1.1 device: the driver's names from its extension) */
+            uint32_t n = 0;
+            vkEnumerateDeviceExtensionProperties(dd->phys, NULL, &n, NULL);
+            VkExtensionProperties* ep = (VkExtensionProperties*)calloc(n ? n : 1, sizeof *ep);
+            if (ep) vkEnumerateDeviceExtensionProperties(dd->phys, NULL, &n, ep);
+            if (!ep || !ext_has(ep, n, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME)) id.pNext = NULL;
+            free(ep);
+        }
         vkGetPhysicalDeviceProperties2(dd->phys, &p2);
         if (id.deviceLUIDValid) {
             memcpy(dd->luid, id.deviceLUID, 8);
@@ -1008,6 +1178,14 @@ static int device_init(gpu_vk_device* dd, const gpu_device_desc* desc)
         if (drv.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS && !(mask & GPU_CAP_HOST_IMPORT)) {
             mask |= GPU_CAP_HOST_IMPORT;
             printf("[VK] Intel's Windows driver: no host memory import (the write-back stores on the CPU)\n");
+        }
+        /* ARM's Mali driver on the 1.1 path (r32, Vulkan 1.1) crashes in its
+         * shader compiler on the sprite-edge clamp's geometry shader pipelines;
+         * the clamp's vertex-shader form is used instead (as on a Mac).
+         * RSX_VK_GS=1 keeps geometry shaders on this driver (a test). */
+        if (dd->vk11 && dd->props.vendorID == 0x13B5u && !(mask & GPU_CAP_GS) && !env_u32("RSX_VK_GS", 0)) {
+            mask |= GPU_CAP_GS;
+            printf("[VK] ARM's driver: no geometry shaders (the sprite-edge clamp in the vertex shader)\n");
         }
         /* As the D3D12 backend's adapter line: testers' logs name the GPU,
          * even when the device is not made. */
@@ -1351,6 +1529,19 @@ static gpu_cmd* vkb_cmd_begin(gpu_device* d, uint32_t slot)
         dd->vk.vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c->gt_pool, 0);
         c->gt_n = 1;
     }
+    {   /* RSX_PASS_LOG=N: recordings N to N+2 print each pass's targets and draws (gpu_vk_pass_open). */
+        static int at = -1;
+        static uint32_t rec;
+        if (at < 0) {
+            const char* e = getenv("RSX_PASS_LOG");
+            at = e && *e ? atoi(e) : 0;
+        }
+        c->pl_on = at > 0 && ++rec >= (uint32_t)at && rec < (uint32_t)at + 3;
+        c->pl_pass = c->pl_draws = 0;
+        c->pl_verts = 0;
+        memset(c->pl_n, 0, sizeof c->pl_n);
+        if (c->pl_on) fprintf(stderr, "[pass-log] recording %u\n", rec);
+    }
     rec_fresh(dd, c, 1);
     return c;
 }
@@ -1561,6 +1752,14 @@ void gpu_vk_pass_open(gpu_cmd* c)
         if (v->height < h) h = v->height;
     }
     pass_order(c, used, nused);
+    if (c->pl_on) {   /* RSX_PASS_LOG: the targets, their formats (gpu_format) and which are cleared */
+        uint32_t f[5] = {0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < 4 && i < c->pass.nrt; i++)
+            if (GPU_VALID(c->pass.rt[i])) f[i] = (uint32_t)c->tex[c->view[GPU_HANDLE_INDEX(c->pass.rt[i].id)].tex].format;
+        if (GPU_VALID(c->pass.ds)) f[4] = (uint32_t)c->tex[c->view[GPU_HANDLE_INDEX(c->pass.ds.id)].tex].format;
+        fprintf(stderr, "[pass-log] pass %u open %ux%u rt %u/%u/%u/%u ds %u clear 0x%x ro %u draws so far %u\n",
+                c->pl_pass, w, h, f[0], f[1], f[2], f[3], f[4], c->pend_clr, c->ro_depth, c->pl_draws);
+    }
     memset(&ri, 0, sizeof ri);
     ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
     ri.renderArea.extent.width = w;

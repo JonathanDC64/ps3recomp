@@ -1293,6 +1293,45 @@ static void test_cache(void)
         r = gpu_sc_load(GPU_SC_SPV, st, K, &b);
         CHECK(r == GPU_SC_OK && b.size == a.size && !memcmp(a.data, b.data, a.size), "put: not the compile's module");
         gpu_sc_blob_release(&b);
+        /* another machine's files (PS3_SPV_SEED): the pass, a load and a compile take the module from there and copy
+         * it into the cache without glslang; a file whose header is another key's is not taken */
+        snprintf(g_ctx, sizeof g_ctx, "cache %s seed", i ? "ps" : "vs");
+        {
+            char seed[4200], sp[4200];
+            snprintf(seed, sizeof seed, "%s/seed", gpu_sc_cache_dir());
+            make_dir(seed);
+            snprintf(sp, sizeof sp, "%s/%s_%016llx.spv", seed, i ? "ps" : "vs", (unsigned long long)T);
+            size_t ml = 0;
+            char* m = read_file(path, &ml);
+            CHECK(m && ml > 24, "no module to seed");
+            if (m && ml > 24) {
+                write_file(sp, m, ml);
+                set_env("PS3_SPV_SEED", seed);
+                gpu_sc_stats_take(&s0, 1);
+                remove(path);
+                CHECK(gpu_sc_put(GPU_SC_SPV, st, t) == 1, "put: the seed's file not taken");
+                CHECK(file_exists(path), "put: the seed's file not copied in");
+                remove(path);
+                r = gpu_sc_load(GPU_SC_SPV, st, K, &b);
+                CHECK(r == GPU_SC_OK && b.size == a.size && !memcmp(a.data, b.data, a.size), "load: %d", r);
+                gpu_sc_blob_release(&b);
+                CHECK(file_exists(path), "load: the seed's file not copied in");
+                remove(path);
+                r = gpu_sc_compile(GPU_SC_SPV, st, t, n, "sample", 0, &b, err, sizeof err);
+                CHECK(r == GPU_SC_OK && b.size == a.size && !memcmp(a.data, b.data, a.size), "compile: %d", r);
+                gpu_sc_blob_release(&b);
+                CHECK(file_exists(path), "compile: the seed's file not copied in");
+                gpu_sc_stats_take(&s1, 1);
+                CHECK(s1.compiles == 0, "glslang ran %d times with the seed's file there", s1.compiles);
+                m[8] ^= 1;   /* (the header's key: another T's) */
+                write_file(sp, m, ml);
+                remove(path);
+                CHECK(gpu_sc_put(GPU_SC_SPV, st, t) == 2, "put: another key's file was taken");
+                set_env("PS3_SPV_SEED", "");
+                remove(sp);
+            }
+            free(m);
+        }
         gpu_sc_blob_release(&a);
         remove(path);
     }

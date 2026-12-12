@@ -588,7 +588,30 @@ typedef struct gpu_pipeline_desc {
     uint32_t          samples;           /* 1, or the targets' MSAA count */
     uint32_t          sample_mask;       /* 0xFFFFFFFF */
     uint32_t          strip_cut;         /* GPU_STRIP_CUT_* */
+    /* Raw vertex input (Vulkan only; zero in every other pipeline). A vertex
+     * shader input at location k reads binding k (set_vb slot k) at stride
+     * vraw_stride[k] in format vraw_fmt[k] (GPU_VRAW_FMT: unsigned integer
+     * components, the bytes as they are); fmt 0 is a stride-0 read of 16 bytes
+     * the shader ignores. The vertex shader's specialization constant k is
+     * vraw_kind[k]. A pipeline's name takes these only when one is set
+     * (gpu_pipeline_desc_name_bytes), so every other pipeline keeps its name. */
+    uint16_t          vraw_stride[GPU_MAX_VERTEX_ATTRS];
+    uint8_t           vraw_fmt[GPU_MAX_VERTEX_ATTRS];
+    uint8_t           vraw_kind[GPU_MAX_VERTEX_ATTRS];
 } gpu_pipeline_desc;
+
+/* vraw_fmt: component bytes (1, 2 or 4) and count (1-4; 3 reads 4 of 1 or 2
+ * bytes, so the buffer keeps a few bytes past its last vertex). */
+#define GPU_VRAW_FMT(bytes, n) ((uint8_t)(((bytes) << 4) | (n)))
+
+/* The bytes of a description a pipeline's name hashes: all of it with a raw
+ * vertex input, else up to the raw fields (the names pipelines had before). */
+static inline size_t gpu_pipeline_desc_name_bytes(const gpu_pipeline_desc* d)
+{
+    for (int k = 0; k < GPU_MAX_VERTEX_ATTRS; k++)
+        if (d->vraw_fmt[k] || d->vraw_kind[k] || d->vraw_stride[k]) return sizeof *d;
+    return offsetof(gpu_pipeline_desc, vraw_stride);
+}
 
 /* pipeline_create's flags. STORE_ONLY: a pipeline made only for the cache,
  * as the start's builds make the pipelines a later draw loads: loaded, or
@@ -838,7 +861,8 @@ typedef struct gpu_device_desc {
     X(pipeline_create,   R, gpu_pipeline,   (gpu_device* d, const gpu_pipeline_desc* desc, uint32_t flags, uint32_t* how), (d, desc, flags, how)) \
     /* The pipeline cache's file. Load once, before pipelines are made: GPU_PIPELINE_CACHE_* \
      * (NONE on a device without GPU_CAP_PIPELINE_CACHE, or when the API cannot make one). Save \
-     * may run on a thread of its own while pipelines are made: 1 when written. It writes a new \
+     * may run on a thread of its own while pipelines are made: 1 when written, 2 when the file \
+     * held them already. It writes a new \
      * file and moves it over path, never into the old one: the file loaded may still be in use \
      * (D3D12 maps it for the library's life). */ \
     X(pipeline_cache_load, R, int,          (gpu_device* d, const char* path), (d, path)) \

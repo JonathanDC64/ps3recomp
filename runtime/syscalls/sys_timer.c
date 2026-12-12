@@ -4,6 +4,7 @@
 
 #include "sys_timer.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "sys_event.h"
 #include "../memory/vm.h"
 #include "../platform/plat.h"
@@ -114,11 +115,24 @@ static void write_be64(uint32_t addr, uint64_t val)
 void (*g_shadow_stack_dump_hook)(void) = 0;
 
 /* A usleep of at most USLEEP_YIELD_US microseconds (default 10; 0 = none)
- * is a yield, not idling: see the sub-millisecond branch below. */
+ * is a yield, not idling: see the sub-millisecond branch below.
+ *
+ * 0 on Android: there the timer wakes within ~50 us, and the in-place wait
+ * kept the Havok thread's usleep(1) poll on a big core the SPU jobs it
+ * waits for needed. With the poll asleep after a streak, after breaks in
+ * 1-1 (Retroid Pocket 4 Pro, six runs XYZZYX, cooled before each) frames
+ * over 45 ms went 195 / 124 -> 94 / 87 and over 60 ms 50 / 32 -> 27 / 24,
+ * with all threads using 0.2-0.4 of a core less. A yield to the scheduler
+ * (USLEEP_SHORT_SWITCH=1) did about as well as the timer (104 / 109). */
+#if defined(__ANDROID__)
+#define USLEEP_YIELD_US_DEF 0
+#else
+#define USLEEP_YIELD_US_DEF 10
+#endif
 static uint64_t usleep_yield_us(void)
 {
     static int s_yield = -1;
-    PS3_KNOB(s_yield, getenv("USLEEP_YIELD_US") ? atoi(getenv("USLEEP_YIELD_US")) : 10);
+    PS3_KNOB(s_yield, getenv("USLEEP_YIELD_US") ? atoi(getenv("USLEEP_YIELD_US")) : USLEEP_YIELD_US_DEF);
     return s_yield > 0 ? (uint64_t)s_yield : 0;
 }
 
@@ -131,12 +145,57 @@ static int usleep_short_in_place(void)
     return s_on;
 }
 
+extern int spu_lockline_poll_park(void);   /* runtime/spu/spu_coherency.c */
+
 /* Short-usleep idle detection (see the sub-millisecond branch below). */
 static PLAT_THREAD_LOCAL int64_t t_last_end;
 static PLAT_THREAD_LOCAL unsigned t_streak;
 static PLAT_THREAD_LOCAL plat_timer t_timer;   /* opened on first use */
 
+/* USLEEP_STATS=<seconds>: every that many seconds, how late the precise
+ * sub-millisecond sleeps (the spin below, not the yields or a streak's timer
+ * sleeps) ended: how many, the time asked for and taken on average, how many
+ * ended over 100 us late, and the latest. A shorter USLEEP_SPIN_TAIL_US costs
+ * less CPU only while these still end on time. */
+static void usleep_stats(uint64_t usec, int64_t start, int64_t end)
+{
+    static int s_on = -1;
+    PS3_KNOB(s_on, getenv("USLEEP_STATS") ? atoi(getenv("USLEEP_STATS")) : 0);
+    if (s_on <= 0) return;
+    static uint64_t n, asked, taken, late, worst;
+    static int64_t window;
+    const int64_t f = plat_clock_freq();
+    const uint64_t us = (uint64_t)((end - start) * 1000000LL / f);
+    const uint64_t over = us > usec ? us - usec : 0;
+    __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&asked, usec, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&taken, us, __ATOMIC_RELAXED);
+    if (over > 100) __atomic_fetch_add(&late, 1, __ATOMIC_RELAXED);
+    { uint64_t w = __atomic_load_n(&worst, __ATOMIC_RELAXED);
+      while (over > w && !__atomic_compare_exchange_n(&worst, &w, over, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} }
+    int64_t w0 = __atomic_load_n(&window, __ATOMIC_RELAXED);
+    if (!w0) { __atomic_compare_exchange_n(&window, &w0, end, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return; }
+    if (end - w0 < (int64_t)s_on * f ||
+        !__atomic_compare_exchange_n(&window, &w0, end, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        return;
+    const uint64_t cn = __atomic_exchange_n(&n, 0, __ATOMIC_RELAXED), ca = __atomic_exchange_n(&asked, 0, __ATOMIC_RELAXED);
+    const uint64_t ct = __atomic_exchange_n(&taken, 0, __ATOMIC_RELAXED), cl = __atomic_exchange_n(&late, 0, __ATOMIC_RELAXED);
+    const uint64_t cw = __atomic_exchange_n(&worst, 0, __ATOMIC_RELAXED);
+    if (cn)
+        fprintf(stderr, "[usleep-stats] %llu precise sleeps: asked %llu us, took %llu on average; %llu over 100 us late, "
+                "latest +%llu us\n", (unsigned long long)cn, (unsigned long long)(ca / cn), (unsigned long long)(ct / cn),
+                (unsigned long long)cl, (unsigned long long)cw);
+}
+
+static int64_t sys_timer_usleep_impl(ppu_context* ctx);
 int64_t sys_timer_usleep(ppu_context* ctx)
+{
+    int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+    int64_t r = sys_timer_usleep_impl(ctx);
+    if (wp0) wait_prof_add(WP_SLEEP, wp0);
+    return r;
+}
+static int64_t sys_timer_usleep_impl(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
     /* USLEEP_SHADOW=<guest tid>[:<n>]: after that thread's n-th usleep (default
@@ -314,6 +373,11 @@ int64_t sys_timer_usleep(ppu_context* ctx)
          * then waited behind it for a whole quantum: about 1 in 40 of its
          * usleep(1) calls took 0.05-1.7 ms, and the SPU tasks it feeds jobs
          * to waited with it. */
+        /* A poll of a guest lock that stays held (Havok's job queue: a
+         * failed cellSyncMutexTryLock, then usleep(1)) sleeps until the
+         * lock's line is written instead: SYNC_POLL_PARK, in
+         * spu_coherency.c. */
+        if (spu_lockline_poll_park()) { t_last_end = plat_clock_now(); return CELL_OK; }
         const int64_t start = plat_clock_now();
         { static int s_spin = -1;
           PS3_KNOB(s_spin, getenv("USLEEP_SPIN") ? 1 : 0);
@@ -337,11 +401,25 @@ int64_t sys_timer_usleep(ppu_context* ctx)
            * fires on ~0.5 ms boundaries, so a 250 us tail let usleep(800)
            * average 1040 us; 500 gives ~830 us at ~13% of a core (was 50%).
            * -1 disables the timer part. Needs a precise timer; Windows'
-           * plain one rounds to the 1 ms tick and would oversleep. */
+           * plain one rounds to the 1 ms tick and would oversleep.
+           *
+           * Android's timer wakes within ~50 us (the kernel's timer slack),
+           * and the spin there is sched_yield + clock reads in the kernel,
+           * mostly on the little cores: 500 cost the streamer 0.20 of a core.
+           * 100 gives 0.04, with the sleeps as close to the deadline (Retroid
+           * Pocket 4 Pro: usleep(~680) ends 45 us late on average against
+           * 55, ~8% over 100 us late against ~6%, fps and frame times the
+           * same). */
           { static int s_tail = -1;
-            PS3_KNOB(s_tail, getenv("USLEEP_SPIN_TAIL_US") ? atoi(getenv("USLEEP_SPIN_TAIL_US")) : 500);
+#if defined(__ANDROID__)
+            enum { k_tail_default = 100 };
+#else
+            enum { k_tail_default = 500 };
+#endif
+            PS3_KNOB(s_tail, getenv("USLEEP_SPIN_TAIL_US") ? atoi(getenv("USLEEP_SPIN_TAIL_US")) : k_tail_default);
             const int in_place = usec <= usleep_yield_us() && usleep_short_in_place();
             t_last_end = plat_sleep_precise(&t_timer, start, usec, s_spin ? -1 : s_tail, in_place);
+            if (!in_place) usleep_stats(usec, start, t_last_end);
           }
         }
     }
@@ -357,12 +435,14 @@ int64_t sys_timer_usleep(ppu_context* ctx)
 int64_t sys_timer_sleep(ppu_context* ctx)
 {
     uint32_t sec = LV2_ARG_U32(ctx, 0);
+    int64_t wp0 = wp_on() ? wait_prof_now() : 0;
 
 #ifdef _WIN32
     Sleep(sec * 1000);
 #else
     sleep(sec);
 #endif
+    if (wp0) wait_prof_add(WP_SLEEP, wp0);
 
     return CELL_OK;
 }

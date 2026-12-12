@@ -72,7 +72,7 @@ void rsx_d3d12_pso_index_ready(uint64_t hash);
  * the route switch has no renderer to take them. */
 /* (the route switch is built where rsx_out.c is: Windows, vkd3d, and a Mac
  * with the Vulkan backend) */
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL_VULKAN))
+#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || ((defined(__APPLE__) || defined(__ANDROID__)) && defined(PS3RECOMP_RSX_HAL_VULKAN))
 #define PRECOMPILE_ROUTE_SWITCH 1
 #endif
 #if defined(PRECOMPILE_ROUTE_SWITCH)
@@ -424,6 +424,14 @@ static uint64_t text_hash(const char* t, size_t n)
     for (size_t i = 0; i < n; i++) { h ^= (uint8_t)t[i]; h *= 1099511628211ull; }
     return h;
 }
+/* The list's hash, for its built mark: its text's, with the rows this pass
+ * makes of it (INDEX_PASS_ROWS), so a list an older pass built is built
+ * again. 2: a clamp row also in the vertex-shader form (index_resolve). */
+#define INDEX_PASS_ROWS 2u
+static uint64_t rows_hash(const char* rows, size_t len)
+{
+    return text_hash(rows, len) ^ ((uint64_t)INDEX_PASS_ROWS * 0x9E3779B97F4A7C15ull);
+}
 
 /* A Cg binary's ucode, as add_program reads it; 0 if it is not one. */
 static int cg_ucode(const Program* p, const uint8_t** uc, uint32_t* usz, int* fragment)
@@ -545,10 +553,34 @@ static void index_resolve(void)
         rsx_d3d12_pso_index_add((int)w->vfetch, vk, (int)w->clamp, pk, w->blend, (int)w->nrt, w->rtfmt,
                                 w->cmask, w->cull, w->depth);
         s_rows_found++;
+#if defined(PS3RECOMP_RSX_HAL)
+        /* A clamp row once more in the other form, for a device without
+         * geometry shaders (step V5, the renderer's s_uvc_vs: Vulkan on most
+         * phones, Metal): the vertex shader is the program's text with the
+         * clamp (kind 4, or 5 in the fetch form: uvc_vs4's at the draw), with
+         * no input layout (the fetch form's description), and the fragment
+         * text the same. Clamp 2 names it; the renderer builds the form it
+         * draws and leaves the other (pxi_build_one). Without it, each clamp
+         * draw on such a device waited for its pipeline (22 draws at the
+         * Tutorial's end, 26-447 ms each). Not the legacy renderer's: it has
+         * no such form. */
+        if (w->clamp && strcmp(s_sink->name, "d3d12") != 0) {
+            const uint64_t v4 = form_key(vp, w->vfetch ? 5 : 4, 0, 0, 0, 0, 0, buf);
+            if (v4)
+                rsx_d3d12_pso_index_add(1, v4, 2, pk, w->blend, (int)w->nrt, w->rtfmt, w->cmask, w->cull,
+                                        w->depth);
+        }
+#endif
     }
     free(t); free(buf);
     free(s_fk); s_fk = NULL; s_fk_n = s_fk_cap = 0;
 }
+
+/* 1 from a list this process's renderer takes until the pass has handed it over (thread_done; a pass that
+ * stops before that is reset, rsx_shader_precompile_reset), so the renderer's start hold can wait for a list
+ * that is still coming (rsx_shader_precompile_rows_pending). */
+static volatile long s_rows_pending;
+int rsx_shader_precompile_rows_pending(void) { return s_rows_pending != 0; }
 
 int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
 {
@@ -594,8 +626,11 @@ int rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
         }
         i = e + 1;
     }
-    s_rows_hash = s_nrows ? text_hash(rows, len) : 0;
+    s_rows_hash = s_nrows ? rows_hash(rows, len) : 0;
     s_index_only = s_nrows && index_only;
+#if defined(PS3RECOMP_RSX_HAL)
+    s_rows_pending = s_nrows && taken;
+#endif
     return (int)s_nrows;
 }
 
@@ -618,9 +653,31 @@ int rsx_shader_precompile_index_built(const char* rows, size_t len)
     FILE* f = fopen(path, "rb");
     if (!f) return 0;
     unsigned long long h = 0;
-    const int ok = fscanf(f, "%llx", &h) == 1;
+    char lib[128] = "";   /* (after the hash: the library the rows went into, rsxc_pipeline.inc) */
+    const int got = fscanf(f, "%llx %127s", &h, lib);
     fclose(f);
-    return ok && h == text_hash(rows, len);
+    if (got < 1 || h != rows_hash(rows, len)) return 0;
+#if defined(PS3RECOMP_RSX_HAL_SPV) && defined(PS3RECOMP_RSX_HAL_VULKAN) && \
+    (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+    /* The Vulkan renderer keeps one library file per driver and GPU, and opens it after this check (which its
+     * start deletes the mark for when the file is new: too late for this pass). So the rows count as built only
+     * into the file this device's renderer will open, and only while it is there: after a driver update, or a
+     * mark without a file (an older build's), the list is built again; over a library that has its pipelines
+     * that took 2 s on a Mali-G77 (3765 rows), where a skipped list left a play session of first-draw waits. */
+    if (s_sink == &s_sink_spv) {
+        extern const char* rsxc_vk_lib_file(void);   /* (rsxcore/rsxc_vk.c: once the probe made a device) */
+        const char* mine = rsxc_vk_lib_file();
+        if (mine) {
+            if (got < 2 || strcmp(lib, mine)) return 0;
+            char lp[MAX_PATH + 160];
+            snprintf(lp, sizeof lp, "%s/gpu/vulkan/%s", dir, mine);
+            FILE* l = fopen(lp, "rb");
+            if (!l) return 0;
+            fclose(l);
+        }
+    }
+#endif
+    return 1;
 }
 
 /* The last thread out tells the backend the index is complete (a stopped
@@ -634,6 +691,7 @@ static void thread_done(void)
         QueryPerformanceCounter(&s_t1);
 #endif
         if (s_nrows) rsx_d3d12_pso_index_ready(s_cancel ? 0 : s_rows_hash);
+        s_rows_pending = 0;
     }
 }
 
@@ -789,6 +847,19 @@ const rsx_shader_precompile_sink* rsx_shader_precompile_sink_of(int target)
 
 const rsx_shader_precompile_sink* rsx_shader_precompile_current(void) { return s_sink; }
 
+#if defined(PS3RECOMP_RSX_HAL_SPV) && defined(PS3RECOMP_RSX_HAL_VULKAN) && \
+    (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+int rsxc_vk_spv_probe(void);   /* (rsxcore/rsxc_vk.c) */
+#endif
+int rsx_shader_precompile_spv_probe(void)
+{
+#if defined(PS3RECOMP_RSX_HAL_SPV) && defined(PS3RECOMP_RSX_HAL_VULKAN) && \
+    (defined(_WIN32) || defined(__linux__) || defined(__APPLE__))
+    if (s_sink == &s_sink_spv) return rsxc_vk_spv_probe();
+#endif
+    return 0;
+}
+
 int rsx_shader_precompile_use(const rsx_shader_precompile_sink* sink)
 {
     if (s_nhandles || !sink) return 0;
@@ -816,6 +887,7 @@ void rsx_shader_precompile_reset(void)
     free(s_rows);
     s_rows = NULL; s_nrows = s_rows_found = 0;
     s_rows_hash = 0; s_index_only = 0;
+    s_rows_pending = 0;
     memset(&s_conv, 0, sizeof s_conv);
     memset(s_alt, 0, sizeof s_alt);
     s_nalt = 0;
@@ -839,6 +911,7 @@ int  rsx_shader_precompile_index(const char* rows, size_t len, int index_only)
     return 0;
 }
 int  rsx_shader_precompile_index_built(const char* rows, size_t len) { (void)rows; (void)len; return 0; }
+int  rsx_shader_precompile_rows_pending(void) { return 0; }
 int  rsx_shader_precompile_start(int threads) { (void)threads; return -1; }
 void rsx_shader_precompile_get(rsx_shader_precompile_stats* st) { if (st) { static const rsx_shader_precompile_stats z; *st = z; } }
 float rsx_shader_precompile_fraction(void) { return 1.0f; }

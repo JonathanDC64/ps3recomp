@@ -32,6 +32,7 @@ endif()
 add_executable(test_plat_threads
     test_plat_threads.c
     "${PS3RECOMP_TREE_ROOT}/runtime/spu/spu_async_pool.c"
+    "${PS3RECOMP_TREE_ROOT}/runtime/diag/wait_prof.c"
     "${PS3RECOMP_TREE_ROOT}/runtime/platform/plat_posix.c"
 )
 target_compile_definitions(test_plat_threads PRIVATE

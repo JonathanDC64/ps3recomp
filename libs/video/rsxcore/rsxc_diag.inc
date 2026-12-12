@@ -278,15 +278,18 @@ static long long s_rf_entry_qpc = 0;
 #define RF_CPS 10
 static long long s_rf_cp[RF_CPS];
 /* With PERF=1, the draw pre-pass split: texture uploads, SRVs, pipeline
- * lookups and creation, shader compiles (ms) and counts. */
-static double s_rf_pp[6], s_rf_pp0[6]; static int s_rf_ppn[3], s_rf_ppn0[3];
+ * lookups and creation, shader compiles (ms) and counts; of the lookups
+ * that missed, the decompile (and how many of its texts were kept ones,
+ * RSX_FP_TEXT_MEMO) and the pixel shader. */
+static double s_rf_pp[8], s_rf_pp0[8]; static int s_rf_ppn[5], s_rf_ppn0[5];
 static void rf_pp_snap(double* d, int* n)
 {
     gpu_sc_stats sc;   /* the shader compiles: the compile service's counters */
     gpu_sc_stats_take(&sc, 0);
     d[0] = s_perf_tex; d[1] = s_perf_srv; d[2] = s_perf_pso; d[3] = s_perf_cpso;
-    d[4] = sc.compile_s; d[5] = s_perf_pmiss;
+    d[4] = sc.compile_s; d[5] = s_perf_pmiss; d[6] = s_perf_pm_dec; d[7] = s_perf_pm_sc;
     n[0] = s_perf_ntex; n[1] = s_perf_cpso_n; n[2] = sc.compiles;
+    rsxc_fp_memo_counts(&n[3], &n[4]);
 }
 #define RF_CP(i) do { LARGE_INTEGER _c; QueryPerformanceCounter(&_c); s_rf_cp[i] = _c.QuadPart; } while (0)
 static void rf_slow_report(void)
@@ -310,12 +313,26 @@ static void rf_slow_report(void)
         prev = s_rf_cp[i];
     }
     if (perf_on())
-        fprintf(stderr, " | pre-pass: tex %.1f (%d) srv %.1f pso %.1f create-pso %.1f (%d) fxc %.1f (%d) miss %.1f",
+        fprintf(stderr, " | pre-pass: tex %.1f (%d) srv %.1f pso %.1f create-pso %.1f (%d) fxc %.1f (%d) miss %.1f"
+                        " (decompile %.1f, %d of %d texts kept; pixel shader %.1f)",
                 (s_rf_pp[0] - s_rf_pp0[0]) * 1000, s_rf_ppn[0] - s_rf_ppn0[0],
                 (s_rf_pp[1] - s_rf_pp0[1]) * 1000, (s_rf_pp[2] - s_rf_pp0[2]) * 1000,
                 (s_rf_pp[3] - s_rf_pp0[3]) * 1000, s_rf_ppn[1] - s_rf_ppn0[1],
                 (s_rf_pp[4] - s_rf_pp0[4]) * 1000, s_rf_ppn[2] - s_rf_ppn0[2],
-                (s_rf_pp[5] - s_rf_pp0[5]) * 1000);
+                (s_rf_pp[5] - s_rf_pp0[5]) * 1000, (s_rf_pp[6] - s_rf_pp0[6]) * 1000,
+                s_rf_ppn[4] - s_rf_ppn0[4], s_rf_ppn[3] - s_rf_ppn0[3],
+                (s_rf_pp[7] - s_rf_pp0[7]) * 1000);
+    if (perf_on() && s_tup_n)
+        fprintf(stderr, " | uploads %u (%u new, %.1f MB): before %.1f create %.1f staging %.1f decode %.1f"
+                        " (bc %.1f) record %.1f view+sum %.1f",
+                s_tup_n, s_tup_new, (double)s_tup_bytes / 1048576.0, s_tup_s[0] * 1000, s_tup_s[1] * 1000,
+                s_tup_s[2] * 1000, s_tup_s[3] * 1000, s_tup_s[4] * 1000, s_tup_s[5] * 1000, s_tup_s[6] * 1000);
+    if (perf_on() && s_tup_s[7] > 0.0)
+        fprintf(stderr, " | decode jobs' wait %.1f", s_tup_s[7] * 1000);   /* (RSX_TEX_JOBS: tdj_join) */
+    if (s_tp_heap_n || s_ts_one_n)
+        fprintf(stderr, " | new texture heaps %u (%u made ahead; the others %.1f ms), one-off staging buffers %u"
+                        " (%.1f MB)", s_tp_heap_n, s_tp_heap_pre, s_tp_heap_s * 1000, s_ts_one_n,
+                (double)s_ts_one_bytes / 1048576.0);
     fprintf(stderr, "%c", 10);
 }
 
@@ -497,6 +514,15 @@ static void rc_prof_title(const char* note)
     win_set_title(t);
 #endif
 }
+/* FRAME_LOG's last column (bg): what ran beside the frame, as bits: 1 the pipeline library's save, 2 the
+ * background pipeline builders (RSX_MV_BG, RSX_VRAW_BG), 4 the pipeline index's build, 8 the start's
+ * pipeline builds (manifest, neutral manifest). */
+static unsigned fl_bg(void)
+{
+    return (s_pso_lib_saving ? 1u : 0u) | (s_mvb_live ? 2u : 0u) | (s_pxb_live ? 4u : 0u) |
+           ((s_pso_pre_live || s_gmb_live) ? 8u : 0u);
+}
+#include "ps3emu/wait_prof.h"
 static void frame_log(long long q0, long long q1)
 {
     static FILE* f = NULL; static int st = -1;
@@ -509,7 +535,7 @@ static void frame_log(long long q0, long long q1)
             snprintf(path, sizeof path, "%s", e);
             f = fopen(path, "w");
             if (!f) st = 0;
-            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store\n");
+            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store bg%s\n", wp_on() ? wait_prof_header() : "");
             LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); freq = fr.QuadPart;
         }
     }
@@ -523,15 +549,36 @@ static void frame_log(long long q0, long long q1)
         memset(&fs, 0, sizeof fs);
     const u32 fw = g_gcm_flip_words;
     const long long fq = g_gcm_flip_word_qpc;
-    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f\n",
+    char wpb[256]; wpb[0] = 0;
+    if (wp_on()) wait_prof_columns(wpb, sizeof wpb);
+    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f %u%s\n",
             (q0 - first) * ms, prev ? (q0 - prev) * ms : 0.0,
             s_rf_entry_qpc ? (q0 - s_rf_entry_qpc) * ms : 0.0, (q1 - q0) * ms,
             fq ? (q0 - fq) * ms : -1.0, fw - fw_prev, s_dbg_last_draws,
             fs.present_count, fs.present_refresh_count, fs.sync_refresh_count,
-            s_fl_wait_ms, s_fl_store_ms);
+            s_fl_wait_ms, s_fl_store_ms, fl_bg(), wpb);
     prev = q0; fw_prev = fw;
     { static int n = 0; if (++n % 64 == 0) fflush(f); }
 }
+
+#if defined(__ANDROID__)
+#include "../../../runtime/platform/plat.h"   /* plat_android_frame_hint */
+/* Android's performance hint (plat_android_frame_hint), at each present: the time since the last one, and the
+ * GPU's time in the recordings read since then (RSX_GPU_TIMES, on by default there; the reads run a few batches
+ * late, which a hint does not mind). */
+static void frame_hint(long long q0)
+{
+    static long long prev = 0, freq = 0;
+    static u64 gpu_prev = 0;
+    if (!freq) { LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); freq = fr.QuadPart; }
+    const u64 g = gpu_gpu_ns(s_rc_dev, NULL);
+    const u64 gpu = g >= gpu_prev ? g - gpu_prev : 0;
+    gpu_prev = g;
+    const u64 ns = prev && q0 > prev ? (u64)((double)(q0 - prev) * 1e9 / (double)freq) : 0;
+    prev = q0;
+    plat_android_frame_hint(ns, gpu);
+}
+#endif
 
 /* RSX_SCALE changed (the port's Settings window sets it while the game runs):
  * at the start of a batch, with the GPU idle and the last write-back stored,

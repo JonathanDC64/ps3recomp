@@ -327,7 +327,8 @@ void gpu_sc_stats_take(gpu_sc_stats* out, int reset)
  * options of the moment, so one file serves every device; only
  * GPU_SC_SPV_FETCH_CLAMP, an edit, has files of its own. Debug builds (and
  * RSX_SPV_VALIDATE=1) validate each one. gpu_sc_load, gpu_sc_put and
- * gpu_sc_cache_path are the guest layout's. */
+ * gpu_sc_cache_path are the guest layout's. PS3_SPV_SEED: a folder of
+ * another machine's files, read when the cache has none (spv_seed_load). */
 #ifndef _WIN32
 #include <pthread.h>
 #include <sys/stat.h>
@@ -355,9 +356,20 @@ unsigned gpu_sc_spv_options(void)
     return s_spv_opts;
 }
 
+/* RSX_SPV_FETCH_CLAMP=1: edit E3 whatever the device, so its files (their
+ * names carry it) are a device's without robustBufferAccess2: a PC's shader
+ * pass making a phone's. 0: never (a test). Unset: the device's options
+ * (rsxc_vk.c). */
+static int spv_fetch_clamp(void)
+{
+    static int fc = -1;
+    PS3_KNOB(fc, ps3_env_int("RSX_SPV_FETCH_CLAMP", -1));
+    return fc >= 0 ? fc > 0 : (s_spv_opts & GPU_SC_SPV_FETCH_CLAMP) != 0;
+}
+
 unsigned gpu_spv_edits(void)
 {
-    return (s_spv_opts & GPU_SC_SPV_FETCH_CLAMP) ? GPU_SPV_EDITS_ALL : (GPU_SPV_EDITS_ALL & ~GPU_SPV_E3);
+    return spv_fetch_clamp() ? GPU_SPV_EDITS_ALL : (GPU_SPV_EDITS_ALL & ~GPU_SPV_E3);
 }
 
 static void spv_stats_take(gpu_sc_stats* out, int reset)
@@ -466,6 +478,27 @@ static int spv_exists(const char* path)
     return 1;
 }
 
+/* PS3_SPV_SEED=<folder>: modules another machine's pass made, named as in
+ * the cache (setup on a PC makes a phone's: RSX_SPV_FETCH_CLAMP=1 for a
+ * device without robustBufferAccess2, 0 for one with it). Looked at only
+ * when the cache has no file for T, before glslang. T hashes the whole tag
+ * (compiler, options, edits, layout) and the loader checks it in the header,
+ * so a module made for another tag is never taken. One found is copied into
+ * the cache, so the next start reads it there; the folder is only read. */
+static uint32_t* spv_seed_load(gpu_sc_stage stage, u64 t, const char* path, size_t* nwords)
+{
+    const char* seed = getenv("PS3_SPV_SEED");   /* (on a cache miss only) */
+    if (!seed || !seed[0]) return NULL;
+    char sp[4200];
+    snprintf(sp, sizeof sp, "%s/%s_%016llx.spv", seed, s_spv_stage[stage], (unsigned long long)t);
+    uint32_t* w = spv_file_load(sp, t, nwords);
+    if (!w) return NULL;
+    if (path && path[0]) spv_file_store(path, t, w, *nwords);
+    static int said = 0;
+    if (!said && ++said) printf("[GPU] spv: modules from %s (PS3_SPV_SEED)\n", seed);
+    return w;
+}
+
 static int spv_validate_on(void)
 {
 #ifndef NDEBUG
@@ -536,6 +569,7 @@ static int spv_compile_entry(gpu_sc_stage stage, const char* src, size_t n, cons
         if (!spv_path(stage, t, path, sizeof path)) path[0] = 0;
         size_t nw = 0;
         uint32_t* w = path[0] ? spv_file_load(path, t, &nw) : NULL;
+        if (!w) w = spv_seed_load(stage, t, path, &nw);
         if (w) {
             if (s_sc_perf) s_spv_hits++;
             const int r = spv_hand_out(stage, w, nw, out, err, err_cap);
@@ -571,6 +605,7 @@ static int spv_load(gpu_sc_stage stage, u64 key, gpu_sc_blob* out)
     if (!spv_path(stage, t, path, sizeof path)) return GPU_SC_NOT_CACHED;
     size_t nw = 0;
     uint32_t* w = spv_file_load(path, t, &nw);
+    if (!w) w = spv_seed_load(stage, t, path, &nw);
     if (!w) return GPU_SC_NOT_CACHED;
     const int r = spv_hand_out(stage, w, nw, out, NULL, 0);
     free(w);
@@ -585,6 +620,11 @@ static int spv_put(gpu_sc_stage stage, const char* src)
     const u64 t = gpu_spv_key(shader_key(src, n, s_k_profile[stage]), NULL);
     if (!spv_path(stage, t, path, sizeof path)) return 0;
     if (spv_exists(path)) return 1;
+    {   /* (one from the seed folder is copied in: there already) */
+        size_t ns = 0;
+        uint32_t* s = spv_seed_load(stage, t, path, &ns);
+        if (s) { free(s); return 1; }
+    }
     uint32_t* w = NULL; size_t nw = 0;
     if (spv_compile(stage, src, n, stage == GPU_SC_PS ? "guest_fp" : "guest_vp2", NULL, NULL, 0, &w, &nw, NULL,
                     NULL, 0) != GPU_SC_OK)

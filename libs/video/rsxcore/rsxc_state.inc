@@ -149,6 +149,14 @@ typedef struct {
      * fetch is 1 for a triangle list, 2 for a strip with cuts
      * (vf_strip_native). */
     u32   fetch, fdesc;
+    /* RSX_VRAW: the fetch draw's raw layout (s_vrl, 0 none: the VS reads
+     * vf_raw itself), the lowest index it reaches, and each attribute's x
+     * (s_fx.x: where vertex 0's element sits, virtual). The draw binds
+     * attribute k's bytes from vertex vlo on and draws with vertex offset
+     * -vlo. vmask: the attributes its vertex shader reads (set at the
+     * pipeline pick). */
+    u32   vlay, vmask, vlo;
+    u32   vx[16];
     /* Step V5: 1 when the pre-pass drew it in the clamp's vertex-shader form
      * (kind 4): uvc_n vertices from the table at uvc_tab (uvc_table). */
     u32   uvc, uvc_tab, uvc_n;
@@ -336,7 +344,94 @@ typedef struct {
     u8* vsm_code;           /* RSX_MV: a copy of the program's bytes for that; freed once made */
     u32 vsm_len;
     int vsm_bg;             /* RSX_MV_BG: 1 while the background builder compiles vsm (mvb_add, mvb_collect) */
+    gpu_shader vsr;         /* RSX_VRAW: the raw-input form (rsx_vp_decompile_raw), made with vs; none: no form */
+    u32 vsr_mask;           /* RSX_VRAW: the inputs vsr declares (bindings a draw on it binds) */
+    int vsr_bg;             /* RSX_VRAW_BG: 1 while the background builder compiles vsr (mvb_add_vs, mvb_collect) */
 } VPVSEntry;
+
+/* RSX_VRAW (read once; default 1 on Android, else 0; Vulkan only): a fetch
+ * draw's vertex arrays reach its vertex shader through the vertex input, the
+ * guest's bytes as they are (one binding an array), and the shader decodes
+ * them (rsx_vp_decompile_raw), instead of loading them from vf_raw itself.
+ * Mali-G77 spent about a third of a frame's GPU time in those loads. A draw
+ * the input cannot take (an array with a frequency, a misaligned array, the
+ * sprite-edge clamp's form, an RSX_MV twin) is drawn as before. */
+static gpu_device* s_rc_dev;   /* (defined below) */
+static int vraw_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        if (!s_rc_dev) return 0;   /* (not decided before the device) */
+#if defined(__ANDROID__)
+        const int def = 1;
+#else
+        const int def = 0;
+#endif
+        on = ps3_env_int("RSX_VRAW", def) != 0 && s_rc_dev->caps.api == GPU_API_VULKAN;
+    }
+    return on;
+}
+/* RSX_VRAW_BG (default 1, live; 0: as before): a raw form that is not made
+ * yet is built in the background (mvb_add), and its draws keep the fetch
+ * pipeline until then: the same picture, and no draw waits for one. A raw
+ * form's first build took 200 ms to 1.9 s on Mali-G77, and a new place
+ * brought tens of them in one frame. The fetch forms are the pipeline
+ * index's and the manifest's, built at the start. A raw form's vertex
+ * shader, when the cache does not have it, is compiled there too
+ * (mvb_add_vs), its draws on the fetch form meanwhile. */
+static int vraw_bg_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_VRAW_BG", 1));
+    return on;
+}
+/* RSX_VRAW's vertex layouts: per array k its binding's stride, format
+ * (GPU_VRAW_FMT) and kind (type | size << 4, the shader's constant k).
+ * Interned (vrl_intern); a draw names one by index, 0 none. Never freed. */
+typedef struct { u16 stride[16]; u8 fmt[16]; u8 kind[16]; } VRawLayout;
+#define VRL_MAX 4096u
+static VRawLayout s_vrl[VRL_MAX];
+static u32 s_vrl_n = 1;           /* (0 is none) */
+static u16 s_vrl_head[1024];      /* hash buckets, index + 1 */
+static u16 s_vrl_next[VRL_MAX];
+static u32 vrl_intern(const VRawLayout* l)
+{
+    u32 h = 2166136261u;
+    const u8* b = (const u8*)l;
+    for (u32 i = 0; i < sizeof *l; i++) { h ^= b[i]; h *= 16777619u; }
+    h = (h ^ (h >> 16)) & 1023u;
+    for (u32 i = s_vrl_head[h]; i; i = s_vrl_next[i - 1])
+        if (!memcmp(&s_vrl[i - 1], l, sizeof *l)) return i - 1;
+    if (s_vrl_n >= VRL_MAX) return 0;
+    const u32 id = s_vrl_n++;
+    s_vrl[id] = *l;
+    s_vrl_next[id] = s_vrl_head[h];
+    s_vrl_head[h] = (u16)(id + 1);
+    return id;
+}
+/* Layout id with only the arrays in mask (a program's inputs): the
+ * pipeline's, so programs that read fewer arrays share pipelines. */
+static u32 vrl_masked(u32 id, u32 mask)
+{
+    if (!id || id >= s_vrl_n) return 0;
+    VRawLayout l = s_vrl[id];
+    for (u32 k = 0; k < 16; k++)
+        if (!((mask >> k) & 1u)) { l.stride[k] = 0; l.fmt[k] = 0; l.kind[k] = 0; }
+    return vrl_intern(&l);
+}
+/* RSX_VRAW_LOG=1 (diagnostic): every 20,000 fetch draws with a layout, how
+ * many took the variant, and the layouts so far. */
+static void vraw_count(int raw)
+{
+    static int lg = -1;
+    static u64 n[2];
+    PS3_KNOB(lg, ps3_env_int("RSX_VRAW_LOG", 0));
+    if (!lg) return;
+    n[raw != 0]++;
+    if ((n[0] + n[1]) % 20000u == 0)
+        fprintf(stderr, "[VRAW] draws: %llu through vertex buffers, %llu as before | layouts %u%c",
+                (unsigned long long)n[1], (unsigned long long)n[0], s_vrl_n - 1, 10);
+}
 /* The per-draw VS cache grows and never evicts. Draws record a slot index
  * (vs_idx) and PSO keys carry it, so a slot must keep meaning the same
  * program for the life of the run. A fixed 16-entry cache that evicted by
@@ -373,6 +468,7 @@ typedef struct {
     u32 hdrv;               /* HDR: a scene program's clamp limit (dr_hdrv), float bits, or 0 (PSO key) */
     u32 fxv;                /* RSX_FX: an effects-quality variant (dr_fxv), or 0 (PSO key) */
     u32 mv;                 /* RSX_MV: 1 for the motion-vector twin, velocity in target nrt (PSO key) */
+    u32 vlay;               /* RSX_VRAW: the raw layout (s_vrl) of the variant, or 0 (PSO key) */
     gpu_pipeline pso;       /* none: this key failed to build; not retried */
     int pending;            /* not built yet: 1 in this frame's batch (psj), 2 a twin in the background (mvb_add) */
     int next;               /* vp_fp_find: next entry in this fp_addr's bucket */
@@ -707,7 +803,12 @@ static int rc_arena_make(rc_arena* a, u32 k)
     while (a->n <= k) {
         if (a->n >= a->most) return 0;
         gpu_buffer b; void* mp = NULL;
-        if (!rc_buf_make(a->half * 2, a->use, GPU_MEM_UPLOAD, &b, &mp) || !mp) {
+        /* A raw buffer read through vertex buffers too (RSX_VRAW's vf_buf):
+         * room after the second half for a three-component element's fourth,
+         * which the vertex input reads past the guest's bytes. */
+        const u64 pad = vraw_on() && (a->use & (GPU_USE_RAW | GPU_USE_VERTEX)) == (GPU_USE_RAW | GPU_USE_VERTEX)
+                      ? 256u : 0u;
+        if (!rc_buf_make(a->half * 2 + pad, a->use, GPU_MEM_UPLOAD, &b, &mp) || !mp) {
             if (GPU_VALID(b)) gpu_buffer_destroy(s_rc_dev, b, 0);   /* made, not mapped: never used */
             fprintf(stderr, "[RAM] %s: chunk %u (%llu MB) could not be made; staying at %u%c",
                     a->name, a->n, (unsigned long long)(a->half * 2 >> 20), a->n, 10);
@@ -1199,6 +1300,8 @@ static void rc_acquire(void)
  * float it samples to 24 bits either way. */
 static int s_uvc_vs;
 static int s_fp_vs4;      /* vp_get_fp_pso: the pipeline it returned is kind 4's */
+static u32 s_fp_vlay;     /* vp_get_fp_pso's caller: the raw layout (s_vrl) to make the
+                           * fetch pipeline's RSX_VRAW variant for, 0 the pipeline */
 static int s_rc_d32;
 static gpu_format rc_ds_format(void)      /* the depth target and its views */
 {

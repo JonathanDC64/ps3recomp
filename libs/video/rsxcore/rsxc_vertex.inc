@@ -362,10 +362,16 @@ static void vpj_run(LONG j)
         memcpy(&J->out[i * 16], tmp, sizeof tmp);
     }
 }
+/* `next` is read with acquire: vpj_sync zeroes `pub` before `next`, so a worker that
+ * sees the new `next` sees the new `pub` too. On ARM plain loads may pass each other:
+ * a worker read a zeroed `next` with the old `pub`, claimed job 0 of the batch just
+ * finished, and its count went to the next batch (whose job 0 nobody took: the FIFO
+ * thread waited in vpj_sync for good, or the draw kept old vertices). x86 kept the
+ * order by itself. */
 static LONG vpj_claim(void)
 {
     for (;;) {
-        const LONG n = s_vpj_next;
+        const LONG n = ReadAcquire(&s_vpj_next);
         if (n >= s_vpj_pub) return -1;
         if (InterlockedCompareExchange(&s_vpj_next, n + 1, n) == n) return n;
     }
@@ -1487,6 +1493,31 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
  * CPU path. */
 static u32 s_up_fdesc;
 static u64 s_vf_stat[6];   /* new, reuse, append, sparse, type/addr, room */
+/* RSX_VRAW: the upload's raw layout (0 none), its lowest index, and the
+ * descriptor's x per attribute (virtual, s_fx.x). */
+static u32 s_up_vlay, s_up_vlo, s_up_vx[16];
+
+/* The draw's layout for the vertex fetch hardware (RSX_VRAW): each enabled
+ * array is binding idx, its elements read as unsigned integers of the
+ * attribute's component size (the vertex shader swaps and decodes them).
+ * 0 when an array has a divisor, or its copy or stride is not aligned to
+ * that size (Vulkan reads a component only at its own alignment). */
+static u32 vf_raw_layout(const rsx_fetch_plan* pl, const u32* x)
+{
+    VRawLayout l;
+    memset(&l, 0, sizeof l);
+    for (u32 k = 0; k < pl->n_on; k++) {
+        const rsx_fetch_slot* sl = &pl->on[k];
+        if (sl->freq) return 0;
+        const u32 t = sl->type;
+        const u32 csz = t == 2 ? 4u : (t == 1 || t == 3 || t == 5) ? 2u : 1u;
+        if (sl->stride % csz || x[sl->idx] % csz) return 0;
+        l.stride[sl->idx] = (u16)sl->stride;
+        l.fmt[sl->idx] = GPU_VRAW_FMT(csz, sl->n);
+        l.kind[sl->idx] = (u8)(t | sl->n << 4);
+    }
+    return vrl_intern(&l);
+}
 
 static int vf_on(void)
 {
@@ -2039,6 +2070,7 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
         if (m == 0) p0 = ix; else p1 = ix;
         m++;
     }
+    s_up_vlay = 0;
     if (ni) {
         /* Each array's bytes over [lo,hi]. A range that reaches far more
          * vertices than it has indices copies more than the CPU path
@@ -2242,6 +2274,9 @@ static int upload_strip_vp_fetch(const rsx_state* state, u32 first, u32 count, i
             s_vf_stat[0]++;
         }
         s_up_fdesc = s_fx.fdesc;
+        s_up_vlay = vraw_on() ? vf_raw_layout(&pl, s_fx.x) : 0;
+        s_up_vlo = lo;
+        if (s_up_vlay) memcpy(s_up_vx, s_fx.x, sizeof s_up_vx);
     }
     if (list) {
         s_ix_carry.valid = 1; s_ix_carry.epoch = state->begin_epoch; s_ix_carry.next = first + count;

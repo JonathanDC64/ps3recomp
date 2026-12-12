@@ -10715,6 +10715,7 @@ void rsx_prof_title(const char* note)
     win_set_title(t);
 #endif
 }
+#include "ps3emu/wait_prof.h"
 static void frame_log(long long q0, long long q1)
 {
     static FILE* f = NULL; static int st = -1;
@@ -10727,7 +10728,7 @@ static void frame_log(long long q0, long long q1)
             snprintf(path, sizeof path, "%s", e);
             f = fopen(path, "w");
             if (!f) st = 0;
-            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store\n");
+            else fprintf(f, "t dt rf pres flat flips draws pc prc src wait store%s\n", wp_on() ? wait_prof_header() : "");
             LARGE_INTEGER fr; QueryPerformanceFrequency(&fr); freq = fr.QuadPart;
         }
     }
@@ -10741,12 +10742,14 @@ static void frame_log(long long q0, long long q1)
         memset(&fs, 0, sizeof fs);
     const u32 fw = g_gcm_flip_words;
     const long long fq = g_gcm_flip_word_qpc;
-    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f\n",
+    char wpb[256]; wpb[0] = 0;
+    if (wp_on()) wait_prof_columns(wpb, sizeof wpb);
+    fprintf(f, "%.2f %.2f %.2f %.2f %.2f %u %u %u %u %u %.2f %.2f%s\n",
             (q0 - first) * ms, prev ? (q0 - prev) * ms : 0.0,
             s_rf_entry_qpc ? (q0 - s_rf_entry_qpc) * ms : 0.0, (q1 - q0) * ms,
             fq ? (q0 - fq) * ms : -1.0, fw - fw_prev, s_dbg_last_draws,
             fs.PresentCount, fs.PresentRefreshCount, fs.SyncRefreshCount,
-            s_fl_wait_ms, s_fl_store_ms);
+            s_fl_wait_ms, s_fl_store_ms, wpb);
     prev = q0; fw_prev = fw;
     { static int n = 0; if (++n % 64 == 0) fflush(f); }
 }
@@ -14035,10 +14038,16 @@ static void vpj_run(LONG j)
         memcpy(&J->out[i * 16], tmp, sizeof tmp);
     }
 }
+/* `next` is read with acquire: vpj_sync zeroes `pub` before `next`, so a worker that
+ * sees the new `next` sees the new `pub` too. On ARM plain loads may pass each other:
+ * a worker read a zeroed `next` with the old `pub`, claimed job 0 of the batch just
+ * finished, and its count went to the next batch (whose job 0 nobody took: the FIFO
+ * thread waited in vpj_sync for good, or the draw kept old vertices). x86 kept the
+ * order by itself. */
 static LONG vpj_claim(void)
 {
     for (;;) {
-        const LONG n = s_vpj_next;
+        const LONG n = ReadAcquire(&s_vpj_next);
         if (n >= s_vpj_pub) return -1;
         if (InterlockedCompareExchange(&s_vpj_next, n + 1, n) == n) return n;
     }

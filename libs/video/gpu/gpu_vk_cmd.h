@@ -55,6 +55,7 @@ static inline void gpu_vk__close(gpu_cmd* c)
 static inline void gpu_vk__ready(gpu_cmd* c)
 {
     if (!c->rendering) gpu_vk_pass_open(c);
+    c->pl_draws += c->pl_on;   /* RSX_PASS_LOG */
     if (c->dirty) {
         const gpu_vk_layout* const l = c->lay;
         if (c->set0_stale || c->have != l->sets_mask || c->dirty == ~0u) {
@@ -107,6 +108,15 @@ static inline void gpu_cmd_pass_begin(gpu_cmd* c, const gpu_pass* pass)
     gpu_vk__close(c);
     if (c->gt_pass && c->gt_n < GPU_TIMES_MAX - 1)   /* RSX_GPU_TIMES=2 (one left for cmd_end) */
         c->vk->vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c->gt_pool, c->gt_n++);
+    if (c->pl_on) {   /* RSX_PASS_LOG: the last pass's draws, then the next pass */
+        fprintf(stderr, "[pass-log] pass %u ends: %u draws, %llu vertices; pipe %u vp %u sc %u query %u vb %u dw %u topo %u table %u\n",
+                c->pl_pass, c->pl_draws, (unsigned long long)c->pl_verts, c->pl_n[0], c->pl_n[1], c->pl_n[2],
+                c->pl_n[3], c->pl_n[4], c->pl_n[5], c->pl_n[6], c->pl_n[7]);
+        memset(c->pl_n, 0, sizeof c->pl_n);
+        c->pl_pass++;
+        c->pl_draws = 0;
+        c->pl_verts = 0;
+    }
     c->pass = *pass;
     if (c->pass.nrt > 4) c->pass.nrt = 4;
 }
@@ -188,6 +198,7 @@ static inline void gpu_vk__dw(gpu_cmd* c)
  * so. */
 static inline void gpu_cmd_set_pipeline(gpu_cmd* c, gpu_pipeline pipeline)
 {
+    c->pl_n[0] += c->pl_on;   /* RSX_PASS_LOG */
     const gpu_vk_pso* const p = &c->pso[pipeline.v - 1u];
     if (p->p != c->last_pipe || !(c->st_ok & GPU_VK_ST_PIPE)) {
         c->vk->vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p);
@@ -204,6 +215,7 @@ static inline void gpu_cmd_set_pipeline(gpu_cmd* c, gpu_pipeline pipeline)
  * list's all-ones index is not a cut on D3D12 either. */
 static inline void gpu_cmd_set_topology(gpu_cmd* c, uint32_t topology)
 {
+    c->pl_n[6] += c->pl_on;   /* RSX_PASS_LOG */
     const uint32_t strip = topology == GPU_TOPO_LINESTRIP || topology == GPU_TOPO_TRIANGLESTRIP;
     if (topology != c->last_topo) {
         c->last_topo = topology;
@@ -217,6 +229,7 @@ static inline void gpu_cmd_set_topology(gpu_cmd* c, uint32_t topology)
 
 static inline void gpu_cmd_set_depth_write(gpu_cmd* c, uint32_t on)
 {
+    c->pl_n[5] += c->pl_on;   /* RSX_PASS_LOG */
     c->dw = on ? 1u : 0u;
     if (c->pipe_dw) gpu_vk__dw(c);
 }
@@ -225,6 +238,7 @@ static inline void gpu_cmd_set_depth_write(gpu_cmd* c, uint32_t on)
  * the vertex shader, so D3D12's viewport is Vulkan's as it is. */
 static inline void gpu_cmd_set_viewport(gpu_cmd* c, const gpu_viewport* vp)
 {
+    c->pl_n[1] += c->pl_on;   /* RSX_PASS_LOG */
     if ((c->st_ok & GPU_VK_ST_VP) && !memcmp(&c->last_vp, vp, sizeof c->last_vp)) return;
     memcpy(&c->last_vp, vp, sizeof c->last_vp);
     c->st_ok |= GPU_VK_ST_VP;
@@ -233,6 +247,7 @@ static inline void gpu_cmd_set_viewport(gpu_cmd* c, const gpu_viewport* vp)
 
 static inline void gpu_cmd_set_scissor(gpu_cmd* c, const gpu_rect* rect)
 {
+    c->pl_n[2] += c->pl_on;   /* RSX_PASS_LOG */
     VkRect2D r;
     r.offset.x = rect->left > 0 ? rect->left : 0;
     r.offset.y = rect->top > 0 ? rect->top : 0;
@@ -281,6 +296,7 @@ static inline void gpu_cmd_bind_raw(gpu_cmd* c, uint32_t slot, gpu_addr addr)
 
 static inline void gpu_cmd_bind_table(gpu_cmd* c, uint32_t slot, gpu_table table)
 {
+    c->pl_n[7] += c->pl_on;   /* RSX_PASS_LOG */
     const uint32_t s = c->lay->slot[slot].set;
     const VkDescriptorSet set = (VkDescriptorSet)(uintptr_t)table.v;
     if (c->sets[s] == set && (c->have & (1u << s))) return;   /* bound already */
@@ -312,9 +328,17 @@ static inline void gpu_cmd_push_const1(gpu_cmd* c, uint32_t slot, uint32_t value
  * the reads, as D3D12's view does. */
 static inline void gpu_cmd_set_vb(gpu_cmd* c, uint32_t slot, gpu_addr addr, uint32_t size, uint32_t stride)
 {
+    c->pl_n[4] += c->pl_on;   /* RSX_PASS_LOG */
     const VkBuffer b = c->buf[GPU_HANDLE_INDEX(GPU_VK_ADDR_ID(addr))];
     const VkDeviceSize off = GPU_VK_ADDR_OFF(addr), sz = size;
     (void)stride;
+    if (!b) {   /* (a handle with no buffer: logged, not bound) */
+        static unsigned said;
+        if (said++ < 16)
+            fprintf(stderr, "[gpu] a vertex buffer bind names no buffer: id 0x%X offset 0x%X size %u slot %u%c",
+                    GPU_VK_ADDR_ID(addr), (unsigned)off, size, slot, 10);
+        return;
+    }
     if (slot < GPU_VK_MAX_VB) {
         if ((c->vb_ok & (1u << slot)) && c->vb_b[slot] == b && c->vb_off[slot] == off && c->vb_sz[slot] == sz) return;
         c->vb_b[slot] = b;
@@ -343,6 +367,7 @@ static inline void gpu_cmd_draw(gpu_cmd* c, uint32_t vertices, uint32_t instance
                                 uint32_t first_instance)
 {
     gpu_vk__ready(c);
+    if (c->pl_on) c->pl_verts += (uint64_t)vertices * instances;   /* RSX_PASS_LOG */
     c->vk->vkCmdDraw(c->cb, vertices, instances, first_vertex, first_instance);
 }
 
@@ -350,6 +375,7 @@ static inline void gpu_cmd_draw_indexed(gpu_cmd* c, uint32_t indices, uint32_t i
                                         int32_t base_vertex, uint32_t first_instance)
 {
     gpu_vk__ready(c);
+    if (c->pl_on) c->pl_verts += (uint64_t)indices * instances;   /* RSX_PASS_LOG */
     c->vk->vkCmdDrawIndexed(c->cb, indices, instances, first_index, base_vertex, first_instance);
 }
 
@@ -441,6 +467,7 @@ static inline void gpu_cmd_query_reset(gpu_cmd* c, gpu_query_pool pool, uint32_t
 /* Inside the pass, which a query's draws open: so it opens here. */
 static inline void gpu_cmd_query_begin(gpu_cmd* c, gpu_query_pool pool, uint32_t index)
 {
+    c->pl_n[3] += c->pl_on;   /* RSX_PASS_LOG */
     const gpu_vk_qpool* const q = &c->qpool[GPU_HANDLE_INDEX(pool.id)];
     if (!c->rendering) gpu_vk_pass_open(c);
     c->vk->vkCmdBeginQuery(c->cb, q->pool, index, q->precise);

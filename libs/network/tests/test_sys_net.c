@@ -12,6 +12,7 @@
 
 #include "../sysNet.c"
 #include "../ps3_net.c"
+#include "../../../runtime/memory/vm_local.c"   /* vm.h's guarded-page touch (vm_guarded_pages, RSX local's range) */
 
 #include <assert.h>
 

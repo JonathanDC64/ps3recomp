@@ -19,3 +19,4 @@ f5c8e6a0c0ba7cc3c9cad0b1c33aabed5c49c230 ported SDL3 off Windows: the vkd3d wind
 b4c501b2538a81a91e9165c00635757fa21b0c13 ported PS3_LOCAL_MB: the GPU write-back's range (WBG_BASE, WBG_SIZE) and the guest framebuffer read take local memory's base and size from vm.h, in rsxc_writeback.inc too, in the same pull request
 56e43fc621ec58c4a85a2d57f0b89897771608a4 ported the write-back's part of local memory: WBG_SIZE is vm_rsx_local_wb_size(), and a target past it is stored by the CPU with a log line (wbg_past), in rsxc_writeback.inc too (Windows; Linux imports per target), in the same pull request
 b85e0eec65febc84d05e5a27be6951fdb847e39b n/a mouse positions in pixels on a scaled SDL window: the core window (rsxc_window.inc, win_pt) already scaled them, in the same pull request
+9816ff6a50899aede54b007f8c2e46acc48a8e0d ported the vertex jobs' claim reads `next` with acquire, in rsxc_vertex.inc too, in the same pull request

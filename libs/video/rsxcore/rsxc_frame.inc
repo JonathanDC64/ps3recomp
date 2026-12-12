@@ -457,6 +457,23 @@ static void rf_vp_pass(RfJob* const j)
                 if (wz >= 0 && !(dr->depth & 2u) && !(dr->clr_flags & 3u))
                     for (int _u = 0; _u < RSX_FP_UNITS; _u++)
                         if (dr->tex_z[_u] == wz) { wro = 1; break; }
+                /* RSX_ZRO_KEEP (live; 1 on Android, else 0): a draw on the depth surface bound
+                 * read-only that neither writes depth nor clears stays in that pass, read-only
+                 * (it tests depth as before; the core writes no stencil). Demon's Souls'
+                 * effects went back and forth between the two, 30-odd passes a frame on the
+                 * scene target; a tiled GPU stores and loads both targets at each one. On the
+                 * Retroid Pocket 4 Pro (Mali-G77) the game's frames went from 22.7 a second to
+                 * 26.6 where it starts in Boletaria. */
+                {   static int keep = -1;
+#if defined(__ANDROID__)
+                    PS3_KNOB(keep, ps3_env_int("RSX_ZRO_KEEP", 1));
+#else
+                    PS3_KNOB(keep, ps3_env_int("RSX_ZRO_KEEP", 0));
+#endif
+                    if (keep && !wro && cur_zro && wz >= 0 && wz == cur_z && !(dr->depth & 2u) &&
+                        !(dr->clr_flags & 3u))
+                        wro = 1;
+                }
                 /* RSX_UI_RES: a draw into T' (the HUD) whose depth surface is
                  * the scene's, at the render scale, binds the shared buffer,
                  * which covers the display buffers' size (depth_buffer_fit). */
@@ -840,13 +857,57 @@ static void rf_vp_pass(RfJob* const j)
                         vb_hi = vb_lo + rc_arena_size(&s_vb, vb_chunk);
                         gpu_cmd_set_vb(rc, 0, rc_arena_base_par(&s_vb, vb_chunk, j->par), (u32)rc_arena_size(&s_vb, vb_chunk), 256);
                     }
-                    const u32 vb_first = dr->fetch ? 0 : (u32)((dr->vb_byte_offset - vb_lo) / 256);
+                    int32_t vb_first = dr->fetch ? 0 : (int32_t)((dr->vb_byte_offset - vb_lo) / 256);
+                    /* RSX_VRAW: the variant reads attribute k from binding k,
+                     * the descriptor's copy from vertex vlo on (vertex 0 of
+                     * the draw is index vlo: vertex offset -vlo); an attribute
+                     * with no array reads the chunk's start at stride 0 (the
+                     * shader takes its constant). Only with the pipeline the
+                     * pre-pass picked for it; slot 0 is vp_vb's again at the
+                     * next draw that reads it. */
+                    if (dr->fetch && dr->vlay && dpso.v && dpso.v == dr->pso.v && dr->pso_serial == s_rf_serial) {
+                        const u32 par = j->par;
+                        const gpu_addr base = rc_arena_base_par(&s_vf, dr->fdesc >> s_vf_shift, par);
+                        const u64 room = (2u - par) * (u64)s_vf_cap + 256u;   /* (to the buffer's end, rc_arena_make's pad) */
+                        const VRawLayout* const L = &s_vrl[dr->vlay];
+                        /* Attribute k's bytes from vertex vlo on. The sum is a
+                         * u32, as the shader's: x is vertex 0's offset, below
+                         * the chunk (wrapped) when the draw's first vertex is
+                         * past the copy's first bytes; in 64 bits it carried
+                         * into the address's buffer bits and named the next
+                         * buffer, or none (a crash in the driver). An offset
+                         * outside the chunk's half still leaves the draw out,
+                         * logged. */
+                        u32 off[16], bad = 0;
+                        for (u32 k = 0; k < 16; k++) {
+                            if (!((dr->vmask >> k) & 1u)) continue;
+                            off[k] = L->fmt[k] ? dr->vx[k] - vf_lo + dr->vlo * (u32)L->stride[k] : 0u;
+                            if (off[k] >= room) bad |= 1u << k;
+                        }
+                        if (bad) {
+                            static u32 said;
+                            if (said++ < 24) {
+                                u32 k = 0;
+                                while (!((bad >> k) & 1u)) k++;
+                                fprintf(stderr, "[VRAW] draw %u left out: attributes 0x%X outside the chunk (attr %u: offset 0x%X x 0x%X vf_lo 0x%X vlo %u stride %u fdesc 0x%X room 0x%llX)%c",
+                                        d, bad, k, off[k], dr->vx[k], vf_lo, dr->vlo, L->stride[k], dr->fdesc,
+                                        (unsigned long long)room, 10);
+                            }
+                            goto vraw_left_out;
+                        }
+                        for (u32 k = 0; k < 16; k++)
+                            if ((dr->vmask >> k) & 1u)
+                                gpu_cmd_set_vb(rc, k, base + off[k], (u32)(room - off[k]), L->stride[k]);
+                        vb_lo = vb_hi = 0;
+                        vb_first = -(int32_t)dr->vlo;
+                    }
                     dred_mark(d, dr);
                     if (dr->index_count)
                         gpu_cmd_draw_indexed(rc, dr->index_count, hang_test_instances(dr->index_count),
                                              dr->ib_first, (int32_t)vb_first, 0);
                     else
                         gpu_cmd_draw(rc, dr->vertex_count, 1, vb_first, 0);
+                    vraw_left_out:;
                 }
                   if (zq >= 0)
                       gpu_cmd_query_end(rc, s_zq_pool, (u32)zq); }
@@ -1458,6 +1519,9 @@ static void rf_tail(RfJob* const j)
           fg_unshown();   /* (RSX_FG_UNSHOWN, a diagnostic: frames made with nothing shown) */
       QueryPerformanceCounter(&_pq1);
       if (j->present) frame_log(_pq0.QuadPart, _pq1.QuadPart);
+#if defined(__ANDROID__)
+      if (j->present) frame_hint(_pq0.QuadPart);
+#endif
       if (j->present && !j->threaded) pso_lib_tick();   /* (a threaded batch: rf_handoff) */
       RSX_MARK("present", j->present, 0); }
     RF_CP(9); rf_slow_report();
@@ -1552,6 +1616,7 @@ static void rf_pso_retry(RfJob* const j)
         D3D12DrawRecord* const dr = &j->draws[d];
         if (!dr->is_vp || dr->is_clear || !dr->fp_addr) continue;
         if (dr->pso.v && dr->pso_serial == s_rf_serial) continue;
+        dr->vlay = 0;   /* (RSX_VRAW: the pipeline, not a variant) */
         for (;;) {
             dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
                                     dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
@@ -1981,6 +2046,7 @@ rtt_dump_done:;
      * A texture whose offset matches an offscreen RT samples the RT directly
      * (tex_slot 1000+idx) -- no guest-memory upload. */
     RF_CP(3); rf_pp_snap(s_rf_pp0, s_rf_ppn0);
+    memset(s_tup_s, 0, sizeof s_tup_s); s_tup_n = s_tup_new = 0; s_tup_bytes = 0;
     late_check();
     double _pre0 = perf_on() ? perf_now() : 0.0;
     tcj_dispatch();
@@ -2269,6 +2335,35 @@ rtt_dump_done:;
         const int _pm0 = s_perf_pso_miss;
         dr->uvc = 0;
         if (dr->fp_addr) {
+            /* RSX_VRAW: a fetch draw with a raw layout takes its pipeline's
+             * variant that reads the vertices through vertex buffers (vlay
+             * becomes the layout of the attributes its vertex shader reads,
+             * vmask those), built with the frame's other missing pipelines
+             * when new. Not the clamp forms or twins; a variant that cannot
+             * be made leaves the draw to its pipeline (vlay 0). */
+            int raw = 0;
+            dr->vmask = 0;
+            if (dr->vlay) {
+                const int vi = dr->vs_idx;
+                u32 c = 0;
+                if (dr->fetch && !(dr->mv & 2u) && vi >= 0 && vi < s_d3d.vp_vs_n &&
+                    GPU_VALID(s_d3d.vp_vs[vi].vsr) && !dr_uvclamp(dr))
+                    c = vrl_masked(dr->vlay, s_d3d.vp_vs[vi].vsr_mask);
+                if (c) {
+                    s_fp_vlay = c;
+                    dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
+                                            dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
+                                                       : GPU_FORMAT_R8G8B8A8_UNORM,
+                                            dr->fp_exp32, dr->cmask, dr->cull, dr->depth,
+                                            _cmask, dr->d2c_mask, 0u, dr_hdrv(dr), dr_fxv(dr), 0u);
+                    s_fp_vlay = 0;
+                    raw = dr->pso.v || s_psj_last >= 0;
+                }
+                if (raw) { dr->vlay = c; dr->vmask = s_d3d.vp_vs[vi].vsr_mask; }
+                else dr->vlay = 0;
+                vraw_count(raw);
+            }
+            if (!raw)
             dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key,
                                     dr_num_rts(dr),
                                     dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)
@@ -2278,7 +2373,7 @@ rtt_dump_done:;
                                     dr_mvt(dr));
             /* RSX_MV: a twin that cannot be made (and is not being built) is
              * drawn as before. */
-            if ((dr->mv & 2u) && !dr->pso.v && s_psj_last < 0) {
+            if (!raw && (dr->mv & 2u) && !dr->pso.v && s_psj_last < 0) {
                 dr->mv &= 1u;
                 dr->pso = vp_get_fp_pso(dr->vs_idx, dr->fp_addr, dr->blend_key, dr_num_rts(dr),
                                         dr->rt_off ? rt_target_format(dr->rt_off, dr->rt_fmt)

@@ -54,6 +54,7 @@
 #include "gpu.h"
 #include "gpu_cmd_ops.h"
 #include "gpu_times.h"
+#include "gpu_present_hold.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -420,6 +421,10 @@ typedef struct gpu_vk_swap {
     /* Step VC2: the window's surface lost (made again at the next acquire),
      * and given up on (it could not be: GPU_PRESENT_SURFACE_LOST). */
     uint32_t         surface_lost, surface_dead;
+#if defined(__ANDROID__)
+    void*            android_window;   /* the ANativeWindow the surface was made from (a new one after the background) */
+    uint32_t         android_away;     /* in the background: no window to make a surface from */
+#endif
     /* Step VC2: intervals 2-4 held by present_wait (present_gate). The
      * display's refresh period and a vblank it was seen at, in now_ticks
      * units (0: not known); when the last present was queued; a wait that
@@ -431,6 +436,21 @@ typedef struct gpu_vk_swap {
     uint64_t         chain_id0;
     uint32_t         gate_miss, gate_n;
     int64_t          gate_ticks;
+    /* Step AH: intervals 2-4 held by asking for present times where present_wait is missing (Android's
+     * VK_GOOGLE_display_timing, present_hold): the hold (gpu_present_hold.h); the display's refresh in ns
+     * (0: not known); the last present id asked for, and the last before this hold began (older times are
+     * an earlier hold's); the images the hold asks for (3: one shown, one waiting for its time, one drawn
+     * into); and the presents held, their times read back, and those that could have gone up a refresh
+     * sooner, and the ticks the reads took (RSX_HOLD_STATS). */
+    gpu_present_hold hold;
+    int64_t          dt_period, hold_read_ticks;
+    uint32_t         dt_id, dt_id0, hold_images, hold_n, hold_seen, hold_early;
+    /* RSX_HOLD_STATS (a diagnostic; V-sync on timed too): each present's call time by id, the last time
+     * read back, and this window's present-to-screen and aim-ahead times and refreshes each frame stayed. */
+    int64_t          hs_call[64], hs_last_shown, hs_lat_max, hs_ahead_max;
+    uint64_t         hs_last_id;
+    double           hs_lat_sum, hs_ahead_sum;
+    uint32_t         hs_lat_n, hs_ahead_n, hs_iv[5];
     uint32_t         fence_next;       /* present_fence's next */
     /* Step L1: a window with no RGBA8 images (X11's and Wayland's on Mesa
      * and NVIDIA): the swap chain is BGRA8, image[] are RGBA8 textures of
@@ -486,6 +506,12 @@ struct gpu_cmd {
      * and whether cmd_end wrote the last. */
     VkQueryPool                  gt_pool;
     uint32_t                     gt_n, gt_pass, gt_done;
+    /* RSX_PASS_LOG=N (diagnostic, off by default): this recording's passes
+     * are printed (it is one of recordings N to N+2), the pass_begins so far
+     * and the draws and vertices (instances counted) since the last. */
+    uint32_t                     pl_on, pl_pass, pl_draws;
+    uint64_t                     pl_verts;
+    uint32_t                     pl_n[8];   /* pipelines, viewports, scissors, queries, vertex buffers, depth writes, topologies, tables */
     VkCommandBuffer              cb;
     const struct VolkDeviceTable* vk;
     struct gpu_vk_device*        dd;
@@ -591,7 +617,9 @@ typedef struct gpu_vk_device {
     uint32_t                   validation;      /* the validation layer is on (RSX_VK_VALIDATION=1) */
     uint32_t                   has_surface, has_host_reset, has_dual_src;
     uint32_t                   has_portability;   /* VK_KHR_portability_subset (a Mac's MoltenVK, KosmicKrisp) */
+    uint32_t                   vk11;   /* a Vulkan 1.1 device, or RSX_VK_LEGACY=1: gpu_vk_legacy.c's table */
     uint32_t                   has_low_latency;   /* VK_NV_low_latency2 (GPU_DEVICE_LOW_LATENCY) */
+    uint32_t                   has_display_timing;   /* VK_GOOGLE_display_timing (Android, no present_wait) */
     uint32_t                   has_ngx;   /* NVIDIA's DLSS extensions and features (GPU_DEVICE_NGX) */
     const char*                dev_ext[48];   /* the device's extensions (GPU_NATIVE_EXTENSION) */
     uint32_t                   n_dev_ext;
@@ -692,9 +720,11 @@ typedef struct gpu_vk_device {
     /* Step VC2: lost by hand (gpu_vk_lose_by_hand), not by the driver. The
      * pipelines made, those the pipeline cache had, and the driver's time
      * for them (creation feedback, ns), under pso_lock: PS3_PSO_LOG=1 prints
-     * them when the device goes. */
+     * them when the device goes. pso_fb: those the driver gave feedback
+     * for (0 on a driver without it: the cache file's save then goes by
+     * its length). */
     volatile uint32_t          lost_by_hand;
-    uint32_t                   pso_made, pso_hits;
+    uint32_t                   pso_made, pso_hits, pso_fb;
     uint64_t                   pso_ns;
 } gpu_vk_device;
 
@@ -798,6 +828,14 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
 int          gpu_vk_pipeline_cache_load(gpu_device* d, const char* path);
 int          gpu_vk_pipeline_cache_save(gpu_device* d, const char* path);
 void         gpu_vk_pipe_release(gpu_vk_device* dd);
+
+/* ---- gpu_vk_legacy.c ----
+ * A Vulkan 1.1 device (dd->vk11): the table's 1.2 and 1.3 entries the
+ * renderer calls are replaced with ones made of 1.1 and its extensions
+ * (render passes for dynamic rendering, pipeline variants for the dynamic
+ * states 1.1 lacks, sync1 for synchronization2). install: 0 when it cannot. */
+int          gpu_vk_legacy_install(gpu_vk_device* dd);
+void         gpu_vk_legacy_release(gpu_vk_device* dd);
 
 /* ---- gpu_vk_swap.c ---- */
 gpu_swapchain gpu_vk_swap_create(gpu_device* d, const gpu_swapchain_desc* desc);

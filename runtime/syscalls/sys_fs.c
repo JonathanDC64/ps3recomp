@@ -689,6 +689,7 @@ int64_t sys_fs_write(ppu_context* ctx)
     }
 
     const void* buf = vm_to_host(buf_addr);
+    vm_touch_guarded(buf_addr, size);   /* (a kernel copy fails on a guarded page) */
     size_t nwritten = fwrite(buf, 1, (size_t)size, f->fp);
     fflush(f->fp);
 

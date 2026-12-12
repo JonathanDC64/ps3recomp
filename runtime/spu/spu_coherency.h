@@ -58,6 +58,16 @@ int spu_lockline_read_ok(uint32_t ea, long seq);
  * same check without the StoreLoad fence _ok needs to publish one. */
 int spu_lockline_read_same(uint32_t ea, long seq);
 
+/* A guest polling a held lock (SYNC_POLL_PARK, in spu_coherency.c): the
+ * try-lock reads the lock's stripe word with _seq before it reads the lock,
+ * and reports a held lock with _poll_busy and a taken one with _poll_done.
+ * A short usleep calls _poll_park: 1 when it slept until the line moved
+ * (or 1 ms), 0 when the sleep is not a poll of a held lock. Per thread. */
+long spu_lockline_seq(uint32_t ea);
+void spu_lockline_poll_busy(uint32_t ea, long seq);
+void spu_lockline_poll_done(void);
+int  spu_lockline_poll_park(void);
+
 /* Mark `ea`'s 128-byte line as SPU-reserved and remember `ctx` as a possible
  * reservation holder. Called from the SPU's GETLLAR with the lock held.
  *

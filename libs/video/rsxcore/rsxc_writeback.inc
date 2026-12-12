@@ -575,6 +575,23 @@ static void wbg_check(const WbCopy* c, OffRT* r)
 /* Copy c's readback into guest memory, converted to the guest's layout: the
  * guest address it went to, or 0 when it could not go. */
 static u8* s_wc_shadow; static u32 s_wc_len;   /* RSX_WRITE_COLOR_LOG */
+
+/* wb_conv_row's kind for c's format. */
+static int wb_conv_kind(const WbCopy* c)
+{
+    return c->gdxgi == GPU_FORMAT_R8G8B8A8_UNORM ? 0 : c->gdxgi == GPU_FORMAT_R16G16B16A16_FLOAT ? 1 : 2;
+}
+
+/* A linear target's readback (mapped at mp) into out, laid out as in guest
+ * memory (vm_base + its address, or a copy of those bytes). */
+static void wb_conv_linear(const WbCopy* c, const u8* mp, u8* out)
+{
+    const u32 bpp = rt_guest_bpp(c->gdxgi), pitch = (c->w * bpp + 255) & ~255u;
+    const int kind = wb_conv_kind(c);
+    for (u32 y = 0; y < c->h; y++)
+        wb_conv_row(out + (u64)y * c->gpitch, mp + (u64)y * pitch, c->w * (bpp / 4), kind);
+}
+
 static u32 wb_store_cpu(const WbCopy* c)
 {
     extern uint8_t* vm_base;
@@ -625,13 +642,10 @@ static u32 wb_store_cpu(const WbCopy* c)
      * FP16 swaps the bytes of each half, 32-bit lanes swap all four.
      * Byte by byte, this was 3.5-6 ms of each Demon's Souls frame (about
      * 25 MB: a 1280x720 target several times per frame, and others). */
-    const int kind = c->gdxgi == GPU_FORMAT_R8G8B8A8_UNORM ? 0 :
-                     c->gdxgi == GPU_FORMAT_R16G16B16A16_FLOAT ? 1 : 2;
+    const int kind = wb_conv_kind(c);
     const u32 wpt = bpp / 4;                     /* words per texel */
     if (!swz) {
-        for (u32 y = 0; y < c->h; y++)
-            wb_conv_row(vm_base + dst + (u64)y * gp, (const u8*)mp + (u64)y * pitch,
-                        c->w * wpt, kind);
+        wb_conv_linear(c, (const u8*)mp, vm_base + dst);
     } else {
         /* rsx_swz_index(x, y) is the x bits' part OR the y bits' part. */
         static u32* xpart; static u32 xpart_n;
@@ -661,6 +675,369 @@ static int wb_copy_live(const WbCopy* c)
     return GPU_VALID(r->tex) && r->gen == c->gen;
 }
 
+/* RSX_WB_LAZY (default 1 on Android, 0 elsewhere): a target the CPU stores is
+ * stored when something first touches its guest memory, not at the next
+ * frame's start. Its readback copy is kept and its pages are protected; the
+ * first access from any thread (the title's PPU or SPU code, the renderer's
+ * own reads, file I/O through vm_touch_host) faults, and the handler stores
+ * the copy, opens the pages and lets the access run. A later copy of the same
+ * bytes replaces a kept one nothing touched. An address that was touched is
+ * stored at once again for WBL_HOT frames (Demon's Souls reads its exposure
+ * targets every frame), then kept again.
+ * Without a GPU path into guest memory (wbg_ready: Mali has no
+ * VK_EXT_external_memory_host) the stores were 3.2 ms of each Demon's Souls
+ * frame on a Retroid Pocket 4 Pro, 12 MB, nearly all of it full-screen
+ * targets nothing reads back. Only linear targets in RSX local memory are
+ * kept; a swizzled one, or one in main memory, is stored at once as before.
+ * On Linux and Android a touch stores through /proc/self/mem while the pages
+ * are still closed, then opens them: no other thread sees the old bytes or
+ * has a write overwritten. Where that is refused (and on Windows) the pages
+ * open first and the store follows, so in that moment another thread can
+ * read old bytes there, or write bytes the store then overwrites.
+ * Host code that hands guest memory to the kernel (file and socket I/O,
+ * vm_commit, vm_protect) touches it first (vm_touch_guarded): a kernel copy
+ * into or out of a closed page fails instead of faulting.
+ * RSX_WB_LAZY_LOG=1: a line of counts every 300 frames. */
+#define WBL_MAX (MAX_OFF_RTS * 2)
+#define WBL_HOT 300
+#ifdef _MSC_VER
+#define WBL_TLS __declspec(thread)
+#else
+#define WBL_TLS __thread
+#endif
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#endif
+typedef struct {
+    int        state;      /* 0 free; 1 kept, its pages protected; 2 open, for wbl_reap */
+    int        stored;     /* state 2: stored by a touch (sum is its checksum), or dropped */
+    WbCopy     c;
+    gpu_buffer rb;         /* the kept readback copy: the entry's own */
+    u64        rb_size;
+    const u8*  mp;         /* rb mapped, invalidated once its batch was done */
+    u32        plo, phi;   /* the host pages it protects (guest addresses) */
+    u32        sum;
+} WbLazy;
+static WbLazy           s_wbl[WBL_MAX];
+static CRITICAL_SECTION s_wbl_lock;
+static int              s_wbl_init;          /* 0 untried, 1 ready, -1 off */
+static u32              s_wbl_lo, s_wbl_hi, s_wbl_pg;   /* RSX local memory; the host page size */
+static u8*              s_wbl_page;          /* per host page of RSX local memory: 0 never closed by us,
+                                              * 1 closed (a kept entry there), 2 opened by us since */
+static u32              s_wbl_epoch;         /* one more at each close and open (under s_wbl_lock) */
+static u8*              s_wbl_tmp;           /* a store's bytes before they go in (wbl_store_closed) */
+static u32              s_wbl_tmp_n;
+static int              s_wbl_mem = -1;      /* /proc/self/mem, open for writing; -1 none */
+static DWORD            s_wbl_tid;           /* the thread that keeps them (RSX_WB_LAZY_LOG) */
+static struct { u32 dst; u64 until; } s_wbl_hot[64];
+static struct { u64 kept, kept_b, now_b, touched, touched_rsx, replaced; } s_wbl_st;
+extern volatile int32_t vm_guarded_pages;    /* vm.h */
+
+static int wbl_hot(u32 dst)
+{
+    for (int i = 0; i < 64; i++)
+        if (s_wbl_hot[i].dst == dst && s_wbl_hot[i].until > s_d3d.frame_count) return 1;
+    return 0;
+}
+static void wbl_mark_hot(u32 dst)
+{
+    int at = 0;
+    for (int i = 0; i < 64; i++) {
+        if (s_wbl_hot[i].dst == dst) { at = i; break; }
+        if (s_wbl_hot[i].until < s_wbl_hot[at].until) at = i;
+    }
+    s_wbl_hot[at].dst = dst;
+    s_wbl_hot[at].until = s_d3d.frame_count + WBL_HOT;
+}
+
+/* Close (on) or open host pages [lo, hi). Under s_wbl_lock. A page is marked
+ * closed before it closes, so a fault there is never taken for another's. */
+static int wbl_protect(u32 lo, u32 hi, int on)
+{
+    extern uint8_t* vm_base;
+    u8* st = s_wbl_page + (lo - s_wbl_lo) / s_wbl_pg;
+    const u32 n = (hi - lo) / s_wbl_pg;
+    DWORD old;
+    if (on) memset(st, 1, n);
+    s_wbl_epoch++;
+    const BOOL ok = VirtualProtect(vm_base + lo, hi - lo, on ? PAGE_NOACCESS : PAGE_READWRITE, &old);
+    if (on ? !ok : ok) memset(st, 2, n);   /* (a close that failed: as opened) */
+    return ok != 0;
+}
+
+/* Entry e's bytes into its pages while they are still closed: Linux and
+ * Android write any page of the process through /proc/self/mem. The bytes
+ * between its rows stay as they are (read first the same way). 1 stored. */
+static int wbl_store_closed(WbLazy* e)
+{
+#if defined(__linux__)
+    extern uint8_t* vm_base;
+    const u32 len = e->c.len, bpp = rt_guest_bpp(e->c.gdxgi);
+    if (s_wbl_mem < 0 || len > s_wbl_tmp_n || !e->c.h || (u64)(e->c.h - 1) * e->c.gpitch + (u64)e->c.w * bpp > len)
+        return 0;
+    const off_t at = (off_t)(uintptr_t)(vm_base + e->c.dst);
+    if (pread(s_wbl_mem, s_wbl_tmp, len, at) != (ssize_t)len) return 0;
+    wb_conv_linear(&e->c, e->mp, s_wbl_tmp);
+    if (pwrite(s_wbl_mem, s_wbl_tmp, len, at) != (ssize_t)len) return 0;
+    e->sum = tex_csum(s_wbl_tmp, len);
+    return 1;
+#else
+    (void)e;
+    return 0;
+#endif
+}
+
+static void wbl_guarded(void)
+{
+    int any = 0;
+    for (int i = 0; i < WBL_MAX && !any; i++) any = s_wbl[i].state == 1;
+    vm_guarded_pages = any;
+}
+
+/* Store every kept entry whose pages meet [lo, hi), and every one meeting
+ * those, and so on, except one wholly inside [skip_lo, skip_hi) (about to be
+ * stored over), which is dropped; and open their pages. Under s_wbl_lock;
+ * nothing here allocates (the fault handler calls it). 0 if a page would not
+ * open. */
+static int wbl_release(u32 lo, u32 hi, u32 skip_lo, u32 skip_hi)
+{
+    extern uint8_t* vm_base;
+    int sel[WBL_MAX], ns = 0;
+    u8 in[WBL_MAX];
+    memset(in, 0, sizeof in);
+    for (int again = 1; again; ) {
+        again = 0;
+        for (int i = 0; i < WBL_MAX; i++) {
+            WbLazy* e = &s_wbl[i];
+            if (e->state != 1 || in[i] || e->phi <= lo || hi <= e->plo) continue;
+            in[i] = 1; sel[ns++] = i;
+            if (e->plo < lo) { lo = e->plo; again = 1; }
+            if (e->phi > hi) { hi = e->phi; again = 1; }
+        }
+    }
+    u8 done[WBL_MAX];
+    for (int k = 0; k < ns; k++) {
+        WbLazy* e = &s_wbl[sel[k]];
+        e->stored = !(e->c.dst >= skip_lo && (u64)e->c.dst + e->c.len <= skip_hi);
+        done[k] = !e->stored || wbl_store_closed(e);
+    }
+    int ok = 1;
+    u8 open[WBL_MAX];
+    for (int k = 0; k < ns; k++) ok &= open[k] = (u8)wbl_protect(s_wbl[sel[k]].plo, s_wbl[sel[k]].phi, 0);
+    for (int k = 0; k < ns; k++) {
+        WbLazy* e = &s_wbl[sel[k]];
+        if (!done[k] && !open[k]) e->stored = 0;   /* (still closed: lost, not faulted on here) */
+        else if (!done[k]) {   /* (open first, then stored: see RSX_WB_LAZY) */
+            wb_conv_linear(&e->c, e->mp, vm_base + e->c.dst);
+            e->sum = tex_csum(vm_base + e->c.dst, e->c.len);
+        }
+        e->state = 2;
+    }
+    if (ns) wbl_guarded();
+    return ok;
+}
+
+/* A touch of a kept entry's page, from any thread: store what is kept there
+ * and let the access run again. */
+static LONG WINAPI wbl_veh(EXCEPTION_POINTERS* ep)
+{
+    extern uint8_t* vm_base;
+    const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t a = (uintptr_t)er->ExceptionInformation[1], b = (uintptr_t)vm_base;
+    if (a < b + s_wbl_lo || a >= b + s_wbl_hi) return EXCEPTION_CONTINUE_SEARCH;
+    const u32 g = (u32)(a - b), lo = g & ~(s_wbl_pg - 1u);
+    const u32 pi = (lo - s_wbl_lo) / s_wbl_pg;
+    if (!s_wbl_page[pi]) return EXCEPTION_CONTINUE_SEARCH;   /* never ours: someone else's fault */
+    /* This thread's last access run again on a page we had opened, and the
+     * epoch then: the same fault again with nothing of ours changed since is
+     * not ours. */
+    static WBL_TLS uintptr_t last_a;
+    static WBL_TLS u32 last_ep;
+    int any = 0, run = 0;
+    EnterCriticalSection(&s_wbl_lock);
+    for (int i = 0; i < WBL_MAX; i++) {
+        const WbLazy* e = &s_wbl[i];
+        if (e->state == 1 && e->plo <= lo && lo < e->phi) { wbl_mark_hot(e->c.dst); any = 1; }
+    }
+    if (any) {
+        run = wbl_release(lo, lo + s_wbl_pg, 0, 0);
+        s_wbl_st.touched++;
+        if (GetCurrentThreadId() == s_wbl_tid) s_wbl_st.touched_rsx++;
+    } else if (s_wbl_page[pi] == 2 && !(last_a == a && last_ep == s_wbl_epoch)) {
+        /* Opened by another thread's touch while this one waited: run again. */
+        last_a = a;
+        last_ep = s_wbl_epoch;
+        run = 1;
+    }
+    LeaveCriticalSection(&s_wbl_lock);
+    return run ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static int wbl_ready(void)
+{
+    if (s_wbl_init) return s_wbl_init > 0;
+    s_wbl_init = -1;
+    static int on = -1;
+#if defined(__ANDROID__)
+    PS3_KNOB(on, ps3_env_int("RSX_WB_LAZY", 1));
+#else
+    PS3_KNOB(on, ps3_env_int("RSX_WB_LAZY", 0));
+#endif
+    if (!on || wbg_ready()) return 0;   /* (a GPU store into kept pages would not fault) */
+#ifdef _WIN32
+    { SYSTEM_INFO si; GetSystemInfo(&si); s_wbl_pg = si.dwPageSize; }
+#else
+    { const long v = sysconf(_SC_PAGESIZE); s_wbl_pg = v > 0 ? (u32)v : 4096u; }
+#endif
+    s_wbl_lo = vm_rsx_local_base();
+    s_wbl_hi = vm_rsx_local_base() + vm_rsx_local_size();
+    if (!s_wbl_pg || (s_wbl_pg & (s_wbl_pg - 1u)) || (s_wbl_lo & (s_wbl_pg - 1u)) || s_wbl_hi <= s_wbl_lo) return 0;
+    if (!(s_wbl_page = (u8*)calloc((s_wbl_hi - s_wbl_lo) / s_wbl_pg, 1))) return 0;
+#if defined(__linux__)
+    /* Can this process write a closed page of its own through /proc/self/mem?
+     * Tried on a page of its own. */
+    s_wbl_mem = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+    if (s_wbl_mem >= 0) {
+        int ok = 0;
+        u8* t = (u8*)mmap(NULL, s_wbl_pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (t != (u8*)MAP_FAILED) {
+            const u8 v = 0x5A;
+            t[0] = 0;
+            if (!mprotect(t, s_wbl_pg, PROT_NONE)) {
+                ok = pwrite(s_wbl_mem, &v, 1, (off_t)(uintptr_t)t) == 1;
+                ok &= !mprotect(t, s_wbl_pg, PROT_READ | PROT_WRITE) && t[0] == v;
+            }
+            munmap(t, s_wbl_pg);
+        }
+        if (!ok) { close(s_wbl_mem); s_wbl_mem = -1; }
+    }
+#endif
+    InitializeCriticalSection(&s_wbl_lock);
+    if (!AddVectoredExceptionHandler(1, wbl_veh)) return 0;
+    s_wbl_init = 1;
+    fprintf(stderr, "[rsx] write-back: stored when first touched (RSX_WB_LAZY), %s%c",
+            s_wbl_mem >= 0 ? "before its pages open" : "as its pages open", 10);
+    return 1;
+}
+
+/* Keep copy c of live target r instead of storing it: 1 kept. */
+static int wbl_keep(const WbCopy* c, OffRT* r)
+{
+    if (c->kind != WB_CPU || wb_swizzled(c->gfmt) || !c->len || !wbl_ready()) return 0;
+    { static int lg = -1; PS3_KNOB(lg, ps3_env_int("RSX_WRITE_COLOR_LOG", 0));
+      if (lg) return 0; }   /* (the log compares each store with the last) */
+    const u32 bpp = rt_guest_bpp(c->gdxgi);
+    if (c->gpitch < c->w * bpp || c->gpitch > 0x10000 || c->dst < s_wbl_lo || (u64)c->dst + c->len > s_wbl_hi)
+        return 0;
+    const int h = r->rb_buf[0].id == c->rb.id ? 0 : r->rb_buf[1].id == c->rb.id ? 1 : -1;
+    if (h < 0) return 0;
+    const u32 plo = c->dst & ~(s_wbl_pg - 1u);
+    const u32 phi = (u32)(((u64)c->dst + c->len + s_wbl_pg - 1u) & ~(u64)(s_wbl_pg - 1u));
+    EnterCriticalSection(&s_wbl_lock);
+    s_wbl_tid = GetCurrentThreadId();
+    WbLazy* same = NULL;   /* a kept copy of the same bytes, replaced by this one */
+    WbLazy* e = NULL;
+    int other = 0;         /* another kept copy on these pages */
+    for (int i = 0; i < WBL_MAX; i++) {
+        WbLazy* x = &s_wbl[i];
+        if (x->state == 0 && !e) e = x;
+        if (x->state != 1 || x->phi <= plo || phi <= x->plo) continue;
+        if (x->c.dst == c->dst && x->c.len == c->len) same = x; else other = 1;
+    }
+    if (same && !other) e = same;
+    if (s_wbl_mem >= 0 && s_wbl_tmp_n < c->len) {   /* (the handler cannot allocate) */
+        u8* t = (u8*)realloc(s_wbl_tmp, c->len);
+        if (t) { s_wbl_tmp = t; s_wbl_tmp_n = c->len; }
+        else e = NULL;
+    }
+    if (other || !e || wbl_hot(c->dst)) {   /* stored now, after whatever was kept on its pages */
+        wbl_release(plo, phi, c->dst, (u32)((u64)c->dst + c->len));
+        LeaveCriticalSection(&s_wbl_lock);
+        return 0;
+    }
+    const u32 pitch = (c->w * bpp + 255) & ~255u;
+    const u8* mp = (const u8*)gpu_buffer_map(s_rc_dev, c->rb, 0, (u64)pitch * c->h);
+    if (!mp) { LeaveCriticalSection(&s_wbl_lock); return 0; }
+    if (!same) {
+        vm_guarded_pages = 1;   /* (before the pages close: host I/O starts touching first) */
+        if (!wbl_protect(plo, phi, 1)) {
+            gpu_buffer_unmap(s_rc_dev, c->rb, 0, 0);
+            wbl_guarded();
+            LeaveCriticalSection(&s_wbl_lock);
+            return 0;
+        }
+    }
+    /* The kept buffer is the entry's now; the target takes the one it
+     * replaces (idle: its batch was done when it was kept), or makes a new
+     * one at its next copy. */
+    const u64 size = r->rb_size[h];
+    if (same) {
+        gpu_buffer_unmap(s_rc_dev, same->rb, 0, 0);
+        r->rb_buf[h] = same->rb;
+        r->rb_size[h] = same->rb_size;
+        s_wbl_st.replaced++;
+    } else {
+        r->rb_buf[h].id = 0;
+        r->rb_size[h] = 0;
+    }
+    e->c = *c;
+    e->rb = c->rb;
+    e->rb_size = size;
+    e->mp = mp;
+    e->plo = plo;
+    e->phi = phi;
+    e->stored = 0;
+    e->state = 1;
+    s_wbl_st.kept++;
+    s_wbl_st.kept_b += c->len;
+    LeaveCriticalSection(&s_wbl_lock);
+    return 1;
+}
+
+/* Entries a touch opened (or a store over them dropped): their checksum to
+ * the target still at those bytes, so off_rt_drop_rewritten sees what the
+ * title writes there after; their buffers to the graveyard. */
+static void wbl_reap(void)
+{
+    if (s_wbl_init <= 0) return;
+    EnterCriticalSection(&s_wbl_lock);
+    for (int i = 0; i < WBL_MAX; i++) {
+        WbLazy* e = &s_wbl[i];
+        if (e->state != 2) continue;
+        /* (Not while a newer copy of those bytes is kept: its touch, not this
+         * checksum, says when the title writes there.) */
+        int newer = 0;
+        for (int j = 0; j < WBL_MAX && !newer; j++)
+            newer = s_wbl[j].state == 1 && s_wbl[j].c.dst == e->c.dst && s_wbl[j].c.len == e->c.len;
+        if (e->stored && !newer)
+            for (int k = 0; k < MAX_OFF_RTS; k++) {
+                OffRT* r = &s_d3d.off_rt[k];
+                if (GPU_VALID(r->tex) && r->gaddr == e->c.dst && r->glen == e->c.len && !r->gsum_ok && !r->gsum_new) {
+                    r->gsum = e->sum;
+                    r->gsum_ok = 1;
+                }
+            }
+        gpu_buffer_unmap(s_rc_dev, e->rb, 0, 0);
+        const gpu_texture none = {0};
+        rc_grave_put(none, e->rb);
+        memset(e, 0, sizeof *e);
+    }
+    LeaveCriticalSection(&s_wbl_lock);
+}
+
+/* Everything kept, stored now (wb_store_all). */
+static void wbl_store_all(void)
+{
+    if (s_wbl_init <= 0) return;
+    EnterCriticalSection(&s_wbl_lock);
+    wbl_release(s_wbl_lo, s_wbl_hi, 0, 0);
+    LeaveCriticalSection(&s_wbl_lock);
+    wbl_reap();
+}
+
 /* Store half par's queued copies in guest memory, once the GPU has finished
  * their batch (it waits for that). A copy of a target dropped since is not
  * stored: the title may have put something else in that memory. The
@@ -684,8 +1061,16 @@ static void wb_store_half(u32 par)
         r->wb_queued--;
         if (!write_color_on() || !vm_base) continue;
         if (c->kind == WB_CHECK) { wbg_check(c, r); continue; }
+        if (wbl_keep(c, r)) {   /* stored at its first touch: no checksum until then */
+            r->gaddr = c->dst;
+            r->glen = c->len;
+            r->gsum_ok = 0;
+            r->gsum_new = 0;
+            continue;
+        }
         const u32 dst = c->kind == WB_GPU ? c->gpu_dst : wb_store_cpu(c);
         if (!dst) continue;
+        s_wbl_st.now_b += wb_guest_len(c);
         r->gaddr = dst;
         r->glen = wb_guest_len(c);
         r->gsum_new = 1;
@@ -717,8 +1102,21 @@ static void wb_store_queued(void)
  * is idle here and both are stored. */
 static void wb_store_done(void)
 {
+    wbl_reap();
     wb_store_half(s_rf_par);
     if (batch_done(s_rf_par ^ 1u)) wb_store_half(s_rf_par ^ 1u);
+    {   static int lg = -1; static u32 n;   /* RSX_WB_LAZY_LOG */
+        PS3_KNOB(lg, ps3_env_int("RSX_WB_LAZY_LOG", 0));
+        if (lg && s_wbl_init > 0 && ++n == 300) {
+            fprintf(stderr, "[wb-lazy] 300 frames: kept %llu (%.1f MB), replaced unread %llu, stored at once %.1f MB, "
+                            "touched %llu (renderer %llu)%c",
+                    (unsigned long long)s_wbl_st.kept, s_wbl_st.kept_b / 1048576.0,
+                    (unsigned long long)s_wbl_st.replaced, s_wbl_st.now_b / 1048576.0,
+                    (unsigned long long)s_wbl_st.touched, (unsigned long long)s_wbl_st.touched_rsx, 10);
+            n = 0;
+            memset(&s_wbl_st, 0, sizeof s_wbl_st);
+        }
+    }
 }
 
 /* Every queued copy stored, the GPU idle first: before what drops the
@@ -727,6 +1125,7 @@ static void wb_store_all(void)
 {
     wait_for_gpu();
     wb_store_queued();
+    wbl_store_all();
 }
 
 /* The last batch's copies, stored now (waiting for that batch first): the

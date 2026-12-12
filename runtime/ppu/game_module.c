@@ -35,6 +35,10 @@
  * thread-locals are Mach-O's thread-local variables, which dyld sets up at the
  * dlopen. macOS has the one TLS model: each access calls through the
  * variable's descriptor, as it does in a single exe there.
+ *
+ * On Android (an ELF shared object, x86-64 or arm64) the same as on Linux,
+ * except the thread-locals: bionic refuses initial-exec in a library loaded
+ * by dlopen, so the module is compiled global-dynamic (TLSDESC on arm64).
  */
 #ifndef PS3_GAME_MODULE
 #define PS3_GAME_MODULE 1
@@ -44,8 +48,9 @@
 #include "ps3emu/ps3_knob.h"     /* ps3_env_gen: this module's own copy */
 #include "ps3emu/game_module.h"
 
-#if !defined(_WIN64) && !(defined(__x86_64__) && defined(__ELF__)) && !(defined(__aarch64__) && defined(__APPLE__))
-#error "game_module.c: the split build is for Windows x64, x86-64 Linux and arm64 macOS"
+#if !defined(_WIN64) && !(defined(__x86_64__) && defined(__ELF__)) && \
+    !(defined(__aarch64__) && (defined(__APPLE__) || defined(__ANDROID__)))
+#error "game_module.c: the split build is for Windows x64, x86-64 Linux, arm64 macOS and Android"
 #endif
 
 /* --- Runtime functions: one slot and one thunk each ----------------------- */

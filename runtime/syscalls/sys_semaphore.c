@@ -4,6 +4,7 @@
 
 #include "sys_semaphore.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "../ps3_log.h"
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
 #include "../memory/vm.h"
@@ -442,18 +443,22 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
     /* value is the only count. The kernel semaphore is only a wake channel;
      * every wake re-checks value under the lock. */
     int64_t deadline = (timeout_us > 0) ? lv2_usec_deadline(timeout_us) : 0;
+    int64_t wp0 = 0;   /* WAIT_PROF: when this wait first had to block */
     for (;;) {
         /* Take a token if available (the ONLY count, under the lock). */
         EnterCriticalSection(&s->value_lock);
         if (s->value > 0) {
             s->value--;
             LeaveCriticalSection(&s->value_lock);
+            if (wp0) wait_prof_add(WP_MUTEX, wp0);
             return CELL_OK;
         }
         if (timeout_us > 0 && lv2_deadline_passed(deadline)) {
             LeaveCriticalSection(&s->value_lock);
+            if (wp0) wait_prof_add(WP_MUTEX, wp0);
             return (int64_t)(int32_t)CELL_ETIMEDOUT;
         }
+        if (!wp0 && wp_on()) wp0 = wait_prof_now();
         s->waiters++;
         LeaveCriticalSection(&s->value_lock);
 
@@ -483,6 +488,7 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
                       fprintf(stderr, "[sem] SEMA_RELEASE: releasing sem=%u after %us (bisect)\n",
                               sem_id, s_rsecs2);
                   s_t0 = 0;
+                  if (wp0) wait_prof_add(WP_MUTEX, wp0);
                   return CELL_OK;
               }
           } }
@@ -491,12 +497,14 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
 #else
     pthread_mutex_lock(&s->mtx);
 
+    int64_t wp0 = (s->value <= 0 && wp_on()) ? wait_prof_now() : 0;   /* WAIT_PROF */
     if (timeout_us == 0) {
         while (s->value <= 0) {
             s->waiters++;
             pthread_cond_wait(&s->cv, &s->mtx);
             s->waiters--;
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -512,9 +520,11 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
             s->waiters--;
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&s->mtx);
+                if (wp0) wait_prof_add(WP_MUTEX, wp0);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     }
 
     s->value--;

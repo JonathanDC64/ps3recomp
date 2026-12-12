@@ -31,6 +31,7 @@
 #include "gpu_vk_internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <time.h>
@@ -44,6 +45,8 @@ const char* const* gpu_vk_surface_extensions(void)
     static const char* const k[] = {"VK_KHR_win32_surface", NULL};
 #elif defined(__APPLE__)
     static const char* const k[] = {"VK_EXT_metal_surface", NULL};   /* (SDL's, on a Mac) */
+#elif defined(__ANDROID__)
+    static const char* const k[] = {"VK_KHR_android_surface", NULL};   /* (SDL's, on a phone) */
 #else
     static const char* const k[] = {"VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface", NULL};
 #endif
@@ -163,6 +166,123 @@ static void present_gate(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
     wait_until(shown + (int64_t)n * p - p / 4);
     s->gate_n++;
     s->gate_ticks += now_ticks() - t0;
+}
+
+/* RSX_HOLD_STATS=1 (a diagnostic, read once): where a present's time on the display can be read back
+ * (VK_GOOGLE_display_timing), every 300 presents print how long frames took from the present to the screen
+ * and how many refreshes each stayed up, held (DES_VSYNC=even) or not (V-sync on: then each present asks
+ * for no time, only for its time back). */
+static int hold_stats_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("RSX_HOLD_STATS");
+        on = e && *e == '1';
+    }
+    return on;
+}
+
+static void hold_stats_seen(gpu_vk_swap* s, uint64_t id, int64_t shown)
+{
+    if (!shown || id <= s->hs_last_id) return;
+    const int64_t call = s->hs_call[id & 63];
+    const int64_t lat = shown - call;
+    if (call && lat > 0 && lat < 1000000000ll) {
+        s->hs_lat_sum += (double)lat;
+        if (lat > s->hs_lat_max) s->hs_lat_max = lat;
+        s->hs_lat_n++;
+    }
+    if (s->hs_last_id && id == s->hs_last_id + 1 && s->dt_period > 0) {
+        int64_t k = (shown - s->hs_last_shown + s->dt_period / 2) / s->dt_period;
+        if (k > 4) k = 4;
+        if (k >= 0) s->hs_iv[k]++;
+    }
+    s->hs_last_id = id;
+    s->hs_last_shown = shown;
+}
+
+/* A present asked for (id, at now; ask: the time asked for, 0 none): noted, and the window printed. */
+static void hold_stats_present(gpu_vk_swap* s, uint32_t id, int64_t now, int64_t ask, uint32_t n)
+{
+    s->hs_call[id & 63] = now;
+    if (ask > 0) {
+        const int64_t a = ask + s->dt_period / 4 - now;
+        s->hs_ahead_sum += (double)a;
+        if (a > s->hs_ahead_max) s->hs_ahead_max = a;
+        s->hs_ahead_n++;
+    }
+    if (++s->hold_n % 300) return;
+    const double ms = 1e3 / (double)ticks_per_s();
+    printf("[VK] hold stats (interval %u): present to screen %.1f ms, at most %.1f (%u); aimed ahead %.1f ms, at "
+           "most %.1f; on screen 1/2/3/4+ refreshes %u/%u/%u/%u (0: %u); moves %u, back %u; of %u held times read back %u could have "
+           "gone up a refresh sooner, reads %.0f us each\n", n,
+           s->hs_lat_n ? s->hs_lat_sum * ms / s->hs_lat_n : 0.0, (double)s->hs_lat_max * ms, s->hs_lat_n,
+           s->hs_ahead_n ? s->hs_ahead_sum * ms / s->hs_ahead_n : 0.0, (double)s->hs_ahead_max * ms, s->hs_iv[1],
+           s->hs_iv[2], s->hs_iv[3], s->hs_iv[4], s->hs_iv[0], s->hold.moves, s->hold.backs, s->hold_seen,
+           s->hold_early, (double)s->hold_read_ticks * 1e6 / (double)ticks_per_s() / s->hold_n);
+    fflush(stdout);
+    s->hs_lat_sum = s->hs_ahead_sum = 0;
+    s->hs_lat_max = s->hs_ahead_max = 0;
+    s->hs_lat_n = s->hs_ahead_n = 0;
+    memset(s->hs_iv, 0, sizeof s->hs_iv);
+}
+
+/* V-sync on (interval 0-1) with RSX_HOLD_STATS: the past presents' times read back; returns 1 when this
+ * present asks for its time back (with no time asked for). */
+static int present_times_only(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
+{
+    if (!hold_stats_on() || !dd->has_display_timing || !s->dt_period || !s->sc) return 0;
+    VkPastPresentationTimingGOOGLE past[16];
+    uint32_t k = 16;
+    const VkResult r = dd->vk.vkGetPastPresentationTimingGOOGLE(dd->device, s->sc, &k, past);
+    for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < k; i++)
+        hold_stats_seen(s, past[i].presentID, (int64_t)past[i].actualPresentTime);
+    s->dt_id++;
+    hold_stats_present(s, s->dt_id, now_ticks(), 0, n);
+    return 1;
+}
+
+/* Step AH: interval n (2 to 4) where no present_wait can hold it but a present may ask for its time on the
+ * display (VK_GOOGLE_display_timing: Android). gpu_present_hold.h says how the times are chosen; here the
+ * past presents' times are read back and this present's asked for. It asks for three images: one shown, one
+ * waiting for its time, one drawn into (with two, each frame's acquire would wait for the one before to go
+ * up). Returns the time to ask for, in now_ticks; 0 for none. RSX_HOLD_STATS=1: hold_stats_on. */
+static int64_t present_hold(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
+{
+    if (!dd->has_display_timing || !s->dt_period || !s->sc) return 0;
+    if (s->hold.next) {
+        VkPastPresentationTimingGOOGLE past[16];
+        uint32_t k = 16;
+        const int64_t t0 = now_ticks();
+        const VkResult r = dd->vk.vkGetPastPresentationTimingGOOGLE(dd->device, s->sc, &k, past);
+        s->hold_read_ticks += now_ticks() - t0;
+        for (uint32_t i = 0; (r == VK_SUCCESS || r == VK_INCOMPLETE) && i < k; i++) {
+            if (past[i].presentID <= s->dt_id0) continue;
+            gpu_present_hold_seen(&s->hold, s->dt_period, past[i].presentID, (int64_t)past[i].desiredPresentTime,
+                                  (int64_t)past[i].actualPresentTime);
+            hold_stats_seen(s, past[i].presentID, (int64_t)past[i].actualPresentTime);
+            s->hold_seen++;
+            if (past[i].earliestPresentTime && past[i].actualPresentTime >=
+                                                   past[i].earliestPresentTime + (uint64_t)s->dt_period / 2)
+                s->hold_early++;
+        }
+    } else {
+        s->dt_id0 = s->dt_id;   /* (a hold begins: the times of presents before it are not its) */
+    }
+    const int64_t now = now_ticks();
+    const int64_t t = gpu_present_hold_ask(&s->hold, s->dt_period, n, now, (uint64_t)s->dt_id + 1);
+    if (t <= 0) return 0;
+    s->dt_id++;
+    if (hold_stats_on()) hold_stats_present(s, s->dt_id, now, t, n);
+    static int said = 0;
+    if (!said++)
+        printf("[VK] present hold: interval %u held by asking for present times (refresh %.3f ms, %u images%s)\n", n,
+               (double)s->dt_period / 1e6, s->nimages, s->nimages < 3 ? ", 3 asked" : "");
+    if (s->nimages < 3 && s->hold_images < 3) {
+        s->hold_images = 3;
+        s->recreate = 1;   /* (the new chain from the next acquire) */
+    }
+    return t;
 }
 
 static VkFormat vkfmt_of(gpu_format f)
@@ -392,6 +512,22 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
         if (ext.width > caps.maxImageExtent.width) ext.width = caps.maxImageExtent.width;
         if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
     }
+#if defined(__ANDROID__)
+    /* The swap chain is made unrotated (preTransform below), so its images are the window's way round. Drivers differ
+     * in which way round they report the size of a turned window (a phone whose panel is upright, held sideways), so
+     * the window says: landscape images for a landscape window (docs/200). */
+    {
+        int ww = 0, wh = 0;
+        if (s->window) SDL_GetWindowSizeInPixels((SDL_Window*)s->window, &ww, &wh);
+        const VkExtent2D seen = ext;
+        if (ww > 0 && wh > 0 && ((ww > wh) != (ext.width > ext.height)) && ext.width != ext.height) {
+            ext.width = seen.height;
+            ext.height = seen.width;
+        }
+        printf("[VK] swap chain %ux%u: the surface says %ux%u turned 0x%x, the window is %dx%d\n", ext.width,
+               ext.height, seen.width, seen.height, (unsigned)caps.currentTransform, ww, wh);
+    }
+#endif
     if (!ext.width || !ext.height) {   /* (minimized) */
         /* The old one goes too (its images went with chain_drop), so no
          * acquire is made on it. */
@@ -435,6 +571,7 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     s->modes_switch = (uint32_t)modes_compatible(dd, s);
     s->mode = s->want_immediate && s->has_immediate ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     uint32_t count = s->buffers > caps.minImageCount ? s->buffers : caps.minImageCount;
+    if (count < s->hold_images) count = s->hold_images;   /* (step AH: present_hold) */
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > GPU_VK_MAX_IMAGES) count = GPU_VK_MAX_IMAGES;
 
@@ -450,7 +587,13 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     ci.imageUsage = caps.supportedUsageFlags & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+#if defined(__ANDROID__)
+    /* Identity, so the compositor turns the picture: with the device's own transform it comes out turned 90 degrees
+     * (docs/200). */
+    ci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#else
     ci.preTransform = caps.currentTransform;
+#endif
     ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
                             ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                             : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha &
@@ -579,6 +722,17 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
     s->period = refresh_ticks(s->window);   /* (step VC2: present_gate; a new chain, maybe a new display) */
     s->vblank = 0;
     s->chain_id0 = s->present_id;
+    /* (step AH: present_hold starts again on a new chain, with its display's refresh; now_ticks are ns where
+     * presents ask for their time) */
+    memset(&s->hold, 0, sizeof s->hold);
+    s->dt_period = 0;
+    if (dd->has_display_timing) {
+        VkRefreshCycleDurationGOOGLE rc;
+        memset(&rc, 0, sizeof rc);
+        if (dd->vk.vkGetRefreshCycleDurationGOOGLE(dd->device, s->sc, &rc) == VK_SUCCESS)
+            s->dt_period = (int64_t)rc.refreshDuration;
+        if (s->dt_period < 1000000 || s->dt_period > 50000000) s->dt_period = s->period;   /* (1000 Hz to 20 Hz) */
+    }
     if (s->ll_mode) ll_mode_set(dd, s);   /* (Reflex's mode is the swap chain's: set again on the new one) */
 #ifdef _WIN32
     s->excl_held = s->excl_app && IsWindowVisible((HWND)s->window) && GetForegroundWindow() == (HWND)s->window
@@ -608,6 +762,15 @@ static void SDLCALL surface_make_there(void* p)
 {
     surface_on_window* c = (surface_on_window*)p;
     c->made = SDL_Vulkan_CreateSurface(c->window, c->instance, NULL, &c->surface);
+}
+#endif
+
+#if defined(__ANDROID__)
+/* The phone's window under SDL's: Android takes it away in the background and gives a new one on return. */
+static void* android_window_of(void* window)
+{
+    return SDL_GetPointerProperty(SDL_GetWindowProperties((SDL_Window*)window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
+                                  NULL);
 }
 #endif
 
@@ -650,13 +813,27 @@ static int surface_again(gpu_vk_device* dd, gpu_vk_swap* s)
     if (s->sc) dd->vk.vkDestroySwapchainKHR(dd->device, s->sc, NULL);   /* (before its surface) */
     s->sc = VK_NULL_HANDLE;
     if (s->surface) vkDestroySurfaceKHR(dd->instance, s->surface, NULL);
+#if defined(__ANDROID__)
+    s->android_window = android_window_of(s->window);
+#endif
     s->surface = surface_make(dd, s->window);
     s->surface_lost = 0;
     if (s->surface && chain_make(dd, s) == 0) {
         printf("[VK] the window's surface was lost; made again\n");
+#if defined(__ANDROID__)
+        s->android_away = 0;
+#endif
         return 0;
     }
     if (s->surface && !s->surface_lost) return -1;
+#if defined(__ANDROID__)
+    /* An app sent to the background (the Home button) has no window until it is back: nothing is shown meanwhile,
+     * and each acquire tries again, so the picture returns with the window Android gives back. */
+    if (!s->android_away) printf("[VK] the window's surface is gone (the app in the background): made again on its return\n");
+    s->android_away = 1;
+    s->surface_lost = 1;
+    return -1;
+#endif
     s->surface_dead = 1;
     printf("[VK] the window's surface was lost and cannot be made again: nothing more is shown in it\n");
     return -1;
@@ -681,6 +858,9 @@ gpu_swapchain gpu_vk_swap_create(gpu_device* d, const gpu_swapchain_desc* desc)
     memset(s, 0, sizeof *s);
     s->surface = surface;
     s->window = desc->window;
+#if defined(__ANDROID__)
+    s->android_window = android_window_of(desc->window);
+#endif
     s->buffers = desc->buffers ? (desc->buffers < GPU_VK_MAX_IMAGES ? desc->buffers : GPU_VK_MAX_IMAGES) : 2u;
     s->width = desc->width;
     s->height = desc->height;
@@ -730,6 +910,20 @@ int gpu_vk_swap_resize(gpu_device* d, gpu_swapchain sc, uint32_t width, uint32_t
     return chain_again(dd, s) < 0 ? -1 : 0;   /* (minimized: the images come at an acquire once it is shown) */
 }
 
+/* A VK_SUBOPTIMAL_KHR that only says the swap chain is not turned the panel's way. Android's says so at every acquire
+ * and present while the phone is held sideways, as the chain is made unrotated on purpose (chain_make's preTransform);
+ * making it again would not change that. A new window size still comes as VK_ERROR_OUT_OF_DATE_KHR (docs/200). */
+static int suboptimal_is_transform(const gpu_vk_device* dd, const gpu_vk_swap* s)
+{
+    (void)dd;
+    (void)s;
+#if defined(__ANDROID__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
@@ -742,6 +936,11 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
         return (uint32_t)s->current;
     }
     if (s->surface_dead) return 0;   /* (step VC2: surface_again) */
+#if defined(__ANDROID__)
+    /* The window was taken away or replaced (the background, the Home button): the surface is made again from the
+     * window there is now, whatever the driver says of the old one. */
+    if (!s->surface_lost && android_window_of(s->window) != s->android_window) s->surface_lost = 1;
+#endif
     if (!s->surface_lost && (s->recreate || !s->sc)) chain_again(dd, s);
     if (s->surface_lost) surface_again(dd, s);
     for (int tries = 0; s->sc && tries < 2; tries++) {
@@ -749,7 +948,7 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
         uint32_t idx = 0;
         const VkResult r = dd->vk.vkAcquireNextImageKHR(dd->device, s->sc, 2000000000ull, sem, VK_NULL_HANDLE, &idx);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-            if (r == VK_SUBOPTIMAL_KHR) s->recreate = 1;
+            if (r == VK_SUBOPTIMAL_KHR && !suboptimal_is_transform(dd, s)) s->recreate = 1;
             /* The image's last acquire semaphore is free again (its waits
              * are done: the image came back). */
             s->acquire_sem[--s->next_sem] = VK_NULL_HANDLE;
@@ -954,7 +1153,15 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
     const int imm = interval == 0 && s->has_immediate && (dd->base.caps.bits & GPU_CAP_TEARING);
     VkPresentModeKHR mode = imm ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
     s->want_immediate = (uint32_t)imm;
-    if (interval >= 2) present_gate(dd, s, interval > 4 ? 4u : interval);   /* (step VC2: RSX_VSYNC=2-4) */
+    int64_t held = 0;
+    int timed = 0;   /* (RSX_HOLD_STATS with V-sync on: the present's time read back, none asked for) */
+    if (interval >= 2) {
+        present_gate(dd, s, interval > 4 ? 4u : interval);   /* (step VC2: RSX_VSYNC=2-4) */
+        held = present_hold(dd, s, interval > 4 ? 4u : interval);   /* (step AH: where there is no gate) */
+    } else {
+        s->hold.next = 0;
+        if (!imm) timed = present_times_only(dd, s, interval);
+    }
     const uint32_t fk = s->fence_next;   /* (the ring's: the present 16 before, long let go as a rule) */
     if (s->fence_pending[fk]) {
         dd->vk.vkWaitForFences(dd->device, 1, &s->present_fence[fk], VK_TRUE, 2000000000ull);
@@ -1036,6 +1243,18 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
         *tail = &pf;
         tail = &pf.pNext;
     }
+    VkPresentTimesInfoGOOGLE pt;
+    VkPresentTimeGOOGLE ptm;
+    if (held > 0 || timed) {
+        memset(&pt, 0, sizeof pt);
+        ptm.presentID = s->dt_id;
+        ptm.desiredPresentTime = held > 0 ? (uint64_t)held : 0;
+        pt.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+        pt.swapchainCount = 1;
+        pt.pTimes = &ptm;
+        *tail = &pt;
+        tail = &pt.pNext;
+    }
     const VkResult r = dd->vk.vkQueuePresentKHR(queue, &pi);
     gpu_vk_unlock(ql);
     s->queued_at = now_ticks();
@@ -1047,7 +1266,7 @@ int gpu_vk_swap_present(gpu_device* d, gpu_swapchain sc, uint32_t interval, uint
             s->fence_next = (fk + 1) % GPU_VK_PRESENT_FENCES;
         }
         if (r == VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) s->excl_held = 0;
-        if (r != VK_SUCCESS) s->recreate = 1;
+        if (r != VK_SUCCESS && !(r == VK_SUBOPTIMAL_KHR && suboptimal_is_transform(dd, s))) s->recreate = 1;
         return GPU_PRESENTED;
     }
     gpu_vk_lost_note(dd, r);

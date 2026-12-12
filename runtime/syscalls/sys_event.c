@@ -4,8 +4,10 @@
 
 #include "sys_event.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
+#include "../platform/plat.h"      /* plat_clock_now, plat_relax: EQ_SPIN_US */
 #include "../memory/vm.h"
 #include "../spu/spu_workload.h"   /* spu_elf_image_size, spu_workload_dispatch_async */
 #include <string.h>
@@ -53,6 +55,42 @@ static void evt_table_unlock(void)
 #else
     pthread_mutex_unlock(&s_evt_table_lock);
 #endif
+}
+
+/* EQ_SPIN_US (live; 150 on Android, 0 elsewhere): an untimed receive on an
+ * empty queue first watches the queue for up to this many microseconds before
+ * it sleeps, so an event that comes soon after (a SPU job's completion) needs
+ * no kernel wake-up. Called with the queue's lock NOT held; the receiver is
+ * already counted in `waiters`, so senders still post. Returns as soon as the
+ * queue has an event, is closed or cancelled, or the time is up.
+ * After breaks in Demon's Souls 1-1, the Havok thread waits here 30-100 times
+ * a long physics step for its SPU jobs, 130-300 us each. On a Retroid Pocket
+ * 4 Pro (Mali-G77) 150 took frames over 45 ms from 131 / 126 to 105 / 96 a
+ * run and over 60 ms from 36 / 37 to 20 / 23, at the same CPU heat; 500 was
+ * no better (109 / 210). On the PC a 100 us spin moved nothing (docs/100). */
+#if defined(__ANDROID__)
+#define EQ_SPIN_US_DEF 150
+#else
+#define EQ_SPIN_US_DEF 0
+#endif
+static int eq_spin_us(void)
+{
+    static int s_us = -1;
+    PS3_KNOB(s_us, ps3_env_int("EQ_SPIN_US", EQ_SPIN_US_DEF));
+    return s_us;
+}
+
+static void eq_spin_wait(sys_event_queue_info* q, int us)
+{
+    const volatile int* count = (const volatile int*)&q->count;
+    const volatile int* active = (const volatile int*)&q->active;
+    const volatile int* cancelled = (const volatile int*)&q->cancelled;
+    const int64_t end = plat_clock_now() + (int64_t)us * plat_clock_freq() / 1000000;
+    for (unsigned i = 1;; i++) {
+        if (*count != 0 || !*active || *cancelled) return;
+        plat_relax();
+        if ((i & 31) == 0 && plat_clock_now() >= end) return;
+    }
 }
 
 /* A queue slot's lock and condition variable are made the first time the slot
@@ -502,14 +540,22 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         spu_dispatch_frame_by_queue(queue_id, 0);
     }
 
+    int64_t wp0 = 0;   /* WAIT_PROF: when this receive began to block */
 #ifdef _WIN32
     EnterCriticalSection(&q->lock);
 
     if (timeout_us == 0) {
         q->waiters++;
+        if (q->count == 0 && wp_on()) wp0 = wait_prof_now();
+        if (q->count == 0 && q->active && !q->cancelled && eq_spin_us() > 0) {
+            LeaveCriticalSection(&q->lock);
+            eq_spin_wait(q, eq_spin_us());
+            EnterCriticalSection(&q->lock);
+        }
         while (q->count == 0 && q->active && !q->cancelled) {
             SleepConditionVariableCS(&q->not_empty, &q->lock, INFINITE);
         }
+        if (wp0) wait_prof_add(WP_EQ, wp0);
         if (q->waiters > 0) q->waiters--;
         if (q->count == 0 && q->cancelled) {
             LeaveCriticalSection(&q->lock);
@@ -529,14 +575,17 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
         }
     } else {
         DWORD ms = (DWORD)(timeout_us / 1000);
+        if (q->count == 0 && wp_on()) wp0 = wait_prof_now();
         while (q->count == 0 && q->active && !q->cancelled) {
             if (!SleepConditionVariableCS(&q->not_empty, &q->lock, ms)) {
                 if (GetLastError() == ERROR_TIMEOUT) {
                     LeaveCriticalSection(&q->lock);
+                    if (wp0) wait_prof_add(WP_EQ, wp0);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
             }
         }
+        if (wp0) wait_prof_add(WP_EQ, wp0);
     }
 
     if (q->count == 0 && q->cancelled) {
@@ -551,15 +600,28 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     sys_event_t evt = q->buffer[q->head];
     q->head = (q->head + 1) % q->capacity;
     q->count--;
+    int64_t wp_sent = q->wp_sent;
 
     LeaveCriticalSection(&q->lock);
 #else
     pthread_mutex_lock(&q->lock);
 
     if (timeout_us == 0) {
+        /* Count the blocked receiver, as the Windows branch does: the SPURS
+         * task-completion post (spurs_notify_task_completion) only goes to a
+         * queue with a waiter, so without this it never fired here. */
+        q->waiters++;
+        if (q->count == 0 && wp_on()) wp0 = wait_prof_now();
+        if (q->count == 0 && q->active && !q->cancelled && eq_spin_us() > 0) {
+            pthread_mutex_unlock(&q->lock);
+            eq_spin_wait(q, eq_spin_us());
+            pthread_mutex_lock(&q->lock);
+        }
         while (q->count == 0 && q->active && !q->cancelled) {
             pthread_cond_wait(&q->not_empty, &q->lock);
         }
+        if (wp0) wait_prof_add(WP_EQ, wp0);
+        if (q->waiters > 0) q->waiters--;
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -569,13 +631,16 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000L;
         }
+        if (q->count == 0 && wp_on()) wp0 = wait_prof_now();
         while (q->count == 0 && q->active && !q->cancelled) {
             int rc = pthread_cond_timedwait(&q->not_empty, &q->lock, &ts);
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&q->lock);
+                if (wp0) wait_prof_add(WP_EQ, wp0);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
         }
+        if (wp0) wait_prof_add(WP_EQ, wp0);
     }
 
     if (q->count == 0 && q->cancelled) {
@@ -590,9 +655,11 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
     sys_event_t evt = q->buffer[q->head];
     q->head = (q->head + 1) % q->capacity;
     q->count--;
+    int64_t wp_sent = q->wp_sent;
 
     pthread_mutex_unlock(&q->lock);
 #endif
+    if (wp0 && wp_sent > wp0) wait_prof_add(WP_WAKE, wp_sent);
 
     /* lv2 sys_event_queue_receive returns the event in REGISTERS r4..r7
      * (r3=rc, r4=source, r5=data1, r6=data2, r7=data3) -- this is the ABI the
@@ -816,6 +883,7 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
     }
 
     q->buffer[q->tail] = *evt;
+    if (wp_on()) q->wp_sent = wait_prof_now();
     q->tail = (q->tail + 1) % q->capacity;
     q->count++;
 
@@ -1298,13 +1366,16 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
 #endif
       } }
 
+    int64_t wp0 = 0;   /* WAIT_PROF: when this wait began to block */
 #ifdef _WIN32
     EnterCriticalSection(&f->lock);
 
     if (timeout_us == 0) {
+        if (!flag_check(f->pattern, bitpat, mode) && f->active && wp_on()) wp0 = wait_prof_now();
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
             SleepConditionVariableCS(&f->cv, &f->lock, INFINITE);
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     } else if (timeout_us < 1000) {
         /* Sub-ms timed wait: poll the pattern to a QPC deadline instead of a
          * floored-to-1ms condvar wait. Safe to poll: f->pattern only changes
@@ -1312,6 +1383,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
          * dropped never misses a committed pattern change -- it just re-reads
          * the latest value on the next lock acquisition. */
         int64_t deadline = lv2_usec_deadline(timeout_us);
+        if (!flag_check(f->pattern, bitpat, mode) && f->active && wp_on()) wp0 = wait_prof_now();
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
             if (lv2_deadline_passed(deadline)) {
                 /* Write current pattern even on timeout */
@@ -1320,14 +1392,17 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     *out = bswap64(f->pattern);
                 }
                 LeaveCriticalSection(&f->lock);
+                if (wp0) wait_prof_add(WP_MUTEX, wp0);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
             LeaveCriticalSection(&f->lock);
             SwitchToThread();
             EnterCriticalSection(&f->lock);
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     } else {
         DWORD ms = (DWORD)(timeout_us / 1000);
+        if (!flag_check(f->pattern, bitpat, mode) && f->active && wp_on()) wp0 = wait_prof_now();
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
             if (!SleepConditionVariableCS(&f->cv, &f->lock, ms)) {
                 if (GetLastError() == ERROR_TIMEOUT) {
@@ -1337,10 +1412,12 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                         *out = bswap64(f->pattern);
                     }
                     LeaveCriticalSection(&f->lock);
+                    if (wp0) wait_prof_add(WP_MUTEX, wp0);
                     return (int64_t)(int32_t)CELL_ETIMEDOUT;
                 }
             }
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     }
 
     uint64_t result = f->pattern;
@@ -1362,9 +1439,11 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
     pthread_mutex_lock(&f->lock);
 
     if (timeout_us == 0) {
+        if (!flag_check(f->pattern, bitpat, mode) && f->active && wp_on()) wp0 = wait_prof_now();
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
             pthread_cond_wait(&f->cv, &f->lock);
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -1374,6 +1453,7 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
             ts.tv_sec++;
             ts.tv_nsec -= 1000000000L;
         }
+        if (!flag_check(f->pattern, bitpat, mode) && f->active && wp_on()) wp0 = wait_prof_now();
         while (!flag_check(f->pattern, bitpat, mode) && f->active) {
             int rc = pthread_cond_timedwait(&f->cv, &f->lock, &ts);
             if (rc == ETIMEDOUT) {
@@ -1382,9 +1462,11 @@ int64_t sys_event_flag_wait(ppu_context* ctx)
                     *out = bswap64(f->pattern);
                 }
                 pthread_mutex_unlock(&f->lock);
+                if (wp0) wait_prof_add(WP_MUTEX, wp0);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     }
 
     uint64_t result = f->pattern;

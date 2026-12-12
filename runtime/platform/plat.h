@@ -394,6 +394,34 @@ static inline int  plat_core_reserve(int mode) { (void)mode; return -1; }
 static inline void plat_core_keep(void) {}
 #endif
 
+/* plat_thread_fast_cpus keeps the calling thread off the system's slowest
+ * CPUs, where they are of more than one kind (a phone's big and little
+ * cores): the kernel's capacity figure, or the top clock, above the lowest.
+ * Gives how many CPUs it may use now, or 0 when it changed nothing (all CPUs
+ * alike, no figures, not Linux). A thread it starts later starts on the same
+ * CPUs: plat_fast_keep gives those every CPU again. Call it now and then from
+ * any thread; it reads the thread list only when the number of threads
+ * changed, and every 16th call. A thread it moved calls
+ * plat_thread_fast_release before it ends (64 threads can be there at once).
+ * plat_fast_cpu_count: how many CPUs that is (0: all alike).
+ * plat_thread_slow_cpus is the other way: the calling thread onto the
+ * slowest CPUs only, for work that must not take a fast one from the game
+ * (plat_fast_keep leaves it there). How many CPUs, or 0 when it changed
+ * nothing. */
+#if defined(__linux__)
+int  plat_thread_fast_cpus(void);
+void plat_thread_fast_release(void);
+int  plat_fast_cpu_count(void);
+void plat_fast_keep(void);
+int  plat_thread_slow_cpus(void);
+#else
+static inline int  plat_thread_fast_cpus(void) { return 0; }
+static inline void plat_thread_fast_release(void) {}
+static inline int  plat_fast_cpu_count(void) { return 0; }
+static inline void plat_fast_keep(void) {}
+static inline int  plat_thread_slow_cpus(void) { return 0; }
+#endif
+
 /* ---- The process's threads, as the kernel counts them (Linux, macOS) ------ */
 
 /* For the problem report's CPU table off Windows (ps3_diag_report).
@@ -455,8 +483,42 @@ static inline long plat_main_thread_id(void) { return 0; }
 int plat_main(int (*body)(int, char**), int argc, char** argv);
 int plat_on_first_thread(void (*fn)(void*), void* arg);
 #else
+#if defined(__ANDROID__)
+/* SDL_main runs on a Java thread with a small stack: plat_main (plat_android.c) runs the body on a thread with a big
+ * one and waits for it; nothing serves the first thread. */
+int plat_main(int (*body)(int, char**), int argc, char** argv);
+#else
 static inline int plat_main(int (*body)(int, char**), int argc, char** argv) { return body(argc, argv); }
+#endif
 static inline int plat_on_first_thread(void (*fn)(void*), void* arg) { (void)fn; (void)arg; return 0; }
+#endif
+
+/* ---- Android (plat_android.c, docs/200) ---------------------------------- */
+
+/* An app has no exe folder, and no stdout. The Java side names its folders in the environment before SDL_main
+ * (SDL's nativeSetenv): DES_ANDROID_FILES, the app's private folder (the game's module, the shader and pipeline
+ * caches), and DES_ANDROID_HOME, the folder the player sees (logs, saves, the knob file). Each returns NULL when the
+ * variable is not set. plat_android_start is what SDL_main does first: the two folders from SDL when the variables
+ * are not set (an arm64 build under ARM translation does not see the Java side's environment), the log (fds 1 and 2
+ * to logcat and <home>/logs/des.log), the knobs in <home>/knobs.txt, then defaults for PS3_SAVEDATA_ROOT,
+ * PS3_HDD0_ROOT, PS3_HDD1_ROOT, PS3_SHADER_CACHE, PS3_GAME_MODULE and PS3_EDAT_PLAIN, each only when it is not set. */
+#if defined(__ANDROID__)
+const char* plat_android_files(void);
+const char* plat_android_home(void);
+void plat_android_log_start(void);
+void plat_android_start(void);
+/* Android's performance hint, once a present, from the render thread: frame_ns the time since the last present,
+ * gpu_ns the GPU's time in the recordings read since then (RSX_GPU_TIMES; 0 when none). A phone's clocks follow its
+ * guess of the load, and a game that waits on its GPU each frame looks half idle to it: 1-1 ran with the GPU at 342
+ * of 1200 MHz and missed every other frame. With the frames' times against their target, the phone raises the clocks
+ * when frames run late. The first call makes the session for the calling thread, with a target of 1/PS3_HINT_FPS s
+ * (30 when not set). PS3_PERF_HINT=0 turns it off. */
+void plat_android_frame_hint(uint64_t frame_ns, uint64_t gpu_ns);
+/* The start's hold (the renderer's pso_hold): its first present waits while the start builds the graphics pipelines,
+ * and the app's progress screen reads how far it is. state: 0 not reached yet, 1 building (done of total), 2 over (or
+ * no hold). Set from the render thread, read from any. */
+void plat_android_hold_set(int state, unsigned done, unsigned total);
+int plat_android_hold_get(unsigned* done, unsigned* total);
 #endif
 
 #ifdef __cplusplus

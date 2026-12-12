@@ -77,6 +77,9 @@ int rsx_shader_precompile_index(const char* rows, size_t len, int index_only);
 /* 1 when the backend has built every row of this index into the cache's
  * pipeline library (pso_index.built in the cache holds its hash). */
 int rsx_shader_precompile_index_built(const char* rows, size_t len);
+/* 1 while a list this process's renderer takes is still being handed over: the renderer's start hold waits
+ * for it (with nothing else to build, its first present came before the list, which then built during play). */
+int rsx_shader_precompile_rows_pending(void);
 
 /* Decompile the queued programs on one thread and compile their shaders on
  * `threads` more (<= 0: one per logical processor, at most 64). Returns 0 if
@@ -176,6 +179,11 @@ int rsx_shader_precompile_use(const rsx_shader_precompile_sink* sink);
  * kinds, counts), and readies the next: _kinds, _add, _index and _start
  * again. The sink stays. */
 void rsx_shader_precompile_reset(void);
+/* The spv target's options as the Vulkan renderer will set them for this
+ * device (rsxc_vk_spv_probe: the fetch clamp names other files), before a
+ * pass's stamp and compiles. 0 for another sink, in a build without the
+ * Vulkan renderer, or with no device; 1 when they are set. */
+int rsx_shader_precompile_spv_probe(void);
 #endif
 
 #ifdef __cplusplus

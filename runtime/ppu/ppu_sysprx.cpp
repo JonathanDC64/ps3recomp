@@ -13,6 +13,7 @@
 #include "ps3emu/ppu_lift.h"   /* ppu_context */
 #include "ps3emu/nid.h"     /* ps3_compute_nid */
 #include "ps3emu/ps3_net.h" /* ps3_net_online */
+#include "ps3emu/wait_prof.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,7 +267,10 @@ static void sys_lwmutex_lock(ppu_context* ctx)
             long long _blk_start = lwm_trace() ? lwm_now_us() : 0;
             DWORD ms = INFINITE;
             if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
-            if (!lwm_wait(s, ms, lwm_fifo(lwm))) {             /* honor the timeout: ETIMEDOUT, no acquire */
+            const int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+            const int got = lwm_wait(s, ms, lwm_fifo(lwm));
+            if (wp0) wait_prof_add(WP_MUTEX, wp0);
+            if (!got) {             /* honor the timeout: ETIMEDOUT, no acquire */
                 if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
                     (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;
@@ -385,8 +389,10 @@ static void sys_lwcond_wait(ppu_context* ctx)
         vm_write32(lwmutex + LWM_RECUR, 0);
         vm_write32(lwmutex + LWM_OWNER, 0);
         lwm_release(s, lwm_fifo(lwmutex));
+        const int64_t wp0 = wp_on() ? wait_prof_now() : 0;
         Sleep(1);
         lwm_wait(s, INFINITE, lwm_fifo(lwmutex));
+        if (wp0) wait_prof_add(WP_COND, wp0);
         vm_write32(lwmutex + LWM_OWNER, own);
         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
     }

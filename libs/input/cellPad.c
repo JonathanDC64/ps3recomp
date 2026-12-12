@@ -58,6 +58,9 @@
 #if PAD_BACKEND_SDL3
   #include <SDL3/SDL.h>
   #include "pad_sdl3_slots.h"
+  #ifdef __ANDROID__
+  #include <jni.h>   /* (pad_android_flip_setting) */
+  #endif
   #ifdef _WIN32
   #include "pad_bg_start.h"   /* (SDL's gamepads start on a thread of their own) */
   #endif
@@ -1166,6 +1169,94 @@ static void pad_sdl3_tell_others(void)
     SDL_UnlockJoysticks();
 }
 
+#ifdef __ANDROID__
+/* The Retroid handhelds' own setting for their face buttons (Settings.System "flip_button_layout"), or -1 when
+ * there is none. Off (0), their pads report by the printed letter, Nintendo's way (A on the right). */
+static int pad_android_flip_setting(void)
+{
+    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+    jobject act = env ? (jobject)SDL_GetAndroidActivity() : NULL;
+    if (!act) return -1;
+    int v = -1;
+    jclass ac = (*env)->GetObjectClass(env, act);
+    jmethodID gcr = ac ? (*env)->GetMethodID(env, ac, "getContentResolver", "()Landroid/content/ContentResolver;") : NULL;
+    jobject cr = gcr ? (*env)->CallObjectMethod(env, act, gcr) : NULL;
+    jclass sys = cr ? (*env)->FindClass(env, "android/provider/Settings$System") : NULL;
+    jmethodID gi = sys ? (*env)->GetStaticMethodID(env, sys, "getInt", "(Landroid/content/ContentResolver;Ljava/lang/String;I)I")
+                       : NULL;
+    jstring name = gi ? (*env)->NewStringUTF(env, "flip_button_layout") : NULL;
+    if (name) v = (int)(*env)->CallStaticIntMethod(env, sys, gi, cr, name, (jint)-1);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); v = -1; }
+    if (name) (*env)->DeleteLocalRef(env, name);
+    if (sys) (*env)->DeleteLocalRef(env, sys);
+    if (cr) (*env)->DeleteLocalRef(env, cr);
+    if (ac) (*env)->DeleteLocalRef(env, ac);
+    (*env)->DeleteLocalRef(env, act);
+    return v;
+}
+#endif
+
+/* SDL's mapping with a/b and x/y swapped: the pad reports its buttons by letter, Nintendo's way, where SDL takes
+ * them by place (a = the bottom one). The first two fields (GUID, name) stay as they are. */
+static char* pad_sdl3_swap_faces(const char* map)
+{
+    const size_t n = strlen(map);
+    char* out = (char*)malloc(n + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    int field = 0;
+    for (const char* p = map; *p;) {
+        const char* e = strchr(p, ',');
+        const size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (field >= 2 && len > 2 && p[1] == ':' && strchr("abxy", p[0])) {
+            const char c = p[0];
+            out[o] = c == 'a' ? 'b' : c == 'b' ? 'a' : c == 'x' ? 'y' : 'x';
+            memcpy(out + o + 1, p + 1, len - 1);
+        } else {
+            memcpy(out + o, p, len);
+        }
+        o += len;
+        if (e) out[o++] = ',';
+        field++;
+        p = e ? e + 1 : p + len;
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* PAD_FACE_SWAP (diagnostic): unset, the Retroid handhelds' pads (USB ID 2022:3001) get their face buttons by place
+ * when their own setting says they report by letter; 0 never; 1 every SDL pad. Once per pad, as it comes. */
+static void pad_sdl3_face_fix(void)
+{
+    static SDL_JoystickID s_seen[PAD_MAX_HOST_PORTS];
+    SDL_LockJoysticks();
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        SDL_Gamepad* gp = s_sdl3_pads[i];
+        const SDL_JoystickID id = gp ? SDL_GetGamepadID(gp) : 0;
+        if (!id || s_seen[i] == id) { if (!gp) s_seen[i] = 0; continue; }
+        s_seen[i] = id;
+        const char* knob = getenv("PAD_FACE_SWAP");
+        int swap = 0;
+        const char* why = "";
+        if (knob && knob[0] == '1') { swap = 1; why = "PAD_FACE_SWAP=1"; }
+        else if (!(knob && knob[0] == '0') && SDL_GetGamepadVendor(gp) == 0x2022 && SDL_GetGamepadProduct(gp) == 0x3001) {
+#ifdef __ANDROID__
+            const int flip = pad_android_flip_setting();
+            swap = flip != 1;
+            why = flip < 0 ? "a Retroid pad (no layout setting found)" : "a Retroid pad, its layout setting off";
+#endif
+        }
+        if (!swap) continue;
+        char* map = SDL_GetGamepadMapping(gp);
+        char* fixed = map ? pad_sdl3_swap_faces(map) : NULL;
+        if (fixed && SDL_SetGamepadMapping(id, fixed))
+            printf("[cellPad] controller%d: face buttons taken by place, not by letter (%s)\n", i + 1, why);
+        free(fixed);
+        if (map) SDL_free(map);
+    }
+    SDL_UnlockJoysticks();
+}
+
 /* SDL's pads as they are now, in their slots. SDL works a pad's state out from its joystick events, which its
  * gamepad layer sees as each is pushed; nothing here reads SDL's queue, so they are dropped after, or the queue
  * would fill to SDL's cap (65,535 events, about 8 MB) and stay full. The poll and the menus (cellPad_host_pads) both
@@ -1175,6 +1266,7 @@ static void pad_sdl3_update(void)
     SDL_UpdateGamepads();
     SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
     pad_sdl3_sync_slots(s_sdl3_pads, PAD_MAX_HOST_PORTS);
+    pad_sdl3_face_fix();
 }
 
 static void pad_poll_sdl3(void)
@@ -1285,7 +1377,7 @@ static int pad_sdl3_ready(void)
 static void pad_init_backend(void)
 {
     pad_sdl3_start();
-    if (pad_sdl3_ready()) pad_sdl3_sync_slots(s_sdl3_pads, PAD_MAX_HOST_PORTS);
+    if (pad_sdl3_ready()) { pad_sdl3_sync_slots(s_sdl3_pads, PAD_MAX_HOST_PORTS); pad_sdl3_face_fix(); }
 }
 
 static void pad_shutdown_backend(void)

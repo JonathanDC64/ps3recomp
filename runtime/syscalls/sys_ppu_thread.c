@@ -4,6 +4,7 @@
 
 #include <setjmp.h>
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 
 /* sys_ppu_thread_exit never returns on hardware. Returning CELL_OK to the
  * guest lets it run on past the call: Twisted Metal has a thread that exits
@@ -24,6 +25,7 @@ void (*g_ds_register_shadow_hook)(unsigned long long guest_tid) = 0;
 #include <stddef.h>
 #include "sys_ppu_thread.h"
 #include "../platform/win32_compat.h"   /* GetCurrentThreadId on POSIX */
+#include "../platform/plat.h"           /* plat_thread_fast_cpus */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>   /* getenv (else return value truncated to int on x64) */
@@ -92,6 +94,34 @@ static int ppu_host_raise_level(int32_t prio, const char* name)
     return ppu_host_raised(prio) ? 1 : 0;
 }
 
+/* PPU_FAST_CPUS: on a CPU with cores of more than one kind (a phone's big and
+ * little ones), the guest's threads kept off the slowest kind
+ * (plat_thread_fast_cpus), for the calling thread: 0 none, 1 the main thread,
+ * 2 every guest thread. The system's own placement put Demon's Souls' main
+ * thread on a Retroid Pocket 4 Pro's little cores more than half the time
+ * while its big cores were 40% idle, and the frame came late. Every guest
+ * thread (2) by default on Android: there its Havok thread ran on the little
+ * cores half the time, and after barrels and crates broke, frames over 60 ms
+ * went from 57-60 to 30-46 a run (1-1, 10 rolls), with the walk unchanged.
+ * Elsewhere the system decides. */
+#define PPU_FAST_CPUS_ANDROID 2
+static void ppu_host_fast_cpus(int main_thread)
+{
+    static int mode = -1;
+#if defined(__ANDROID__)
+    PS3_KNOB(mode, ps3_env_int("PPU_FAST_CPUS", PPU_FAST_CPUS_ANDROID));
+#else
+    PS3_KNOB(mode, ps3_env_int("PPU_FAST_CPUS", 0));
+#endif
+    if (mode <= 0 || (mode == 1 && !main_thread)) return;
+    const int n = plat_thread_fast_cpus();
+    static int told;
+    if (n && !told) {
+        told = 1;
+        fprintf(stderr, "[SYS] guest threads kept on the %d fastest CPUs (PPU_FAST_CPUS=%d)\n", n, mode);
+    }
+}
+
 #ifndef _WIN32
 /* The calling thread to a raised level. Linux: nice -5 (level 2: -10) by
  * setpriority, or, without the right to lower its own nice, through
@@ -101,7 +131,7 @@ static int ppu_host_raise_level(int32_t prio, const char* name)
  * the first one is logged. 1 if the thread went up. */
 static int ppu_host_raise_self(int level)
 {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)   /* (Android: the shim's setpriority, below) */
     if (!SDL_SetLinuxThreadPriority((Sint64)syscall(SYS_gettid), level > 1 ? -10 : -5)) {
         static int told;
         if (!told) {
@@ -237,6 +267,7 @@ static void* ppu_host_thread_proc(void* param)
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
 #else
     { const int lv = ppu_host_raise_level(info->priority, info->name); if (lv) ppu_host_raise_self(lv); }
+    ppu_host_fast_cpus(0);
 #endif
 #if defined(__linux__)
     /* The host thread takes the guest thread's name (the kernel keeps its
@@ -251,6 +282,7 @@ static void* ppu_host_thread_proc(void* param)
     if (info->name[0])
         pthread_setname_np(info->name);
 #endif
+    if (wp_on()) wait_prof_set_class_by_name(info->name);
 
     /* Register this thread's context for lwarx/stwcx cross-thread reservation
      * invalidation (ppu_loader.cpp) -- so a concurrent stwcx breaks this thread's
@@ -309,6 +341,8 @@ static void* ppu_host_thread_proc(void* param)
         fprintf(stderr, "[THREAD %llu] g_ppu_thread_entry_trampoline is NULL — thread is a no-op!\n",
                 (unsigned long long)info->ctx.thread_id);
     }
+
+    plat_thread_fast_release();   /* (PPU_FAST_CPUS, SPU_JOB_FAST_CPUS=2: its place in the list) */
 
     /* Mark as finished, and signal anyone waiting for join, both under the
      * table lock: once the slot reads FINISHED or FREE a joiner or a detach can
@@ -394,6 +428,8 @@ uint64_t ppu_thread_register_main(void)
 #endif
     }
     table_unlock();
+    ppu_host_fast_cpus(1);   /* (the boot thread, which runs main) */
+    if (wp_on()) wait_prof_set_class(WP_CLS_MAIN);   /* (the boot thread runs main) */
     return 1;
 }
 
@@ -877,7 +913,15 @@ static unsigned long g_cdl_hits;
 static uint32_t g_yield_ctr;
 static uint32_t g_cdl_v0, g_cdl_s0, g_cdl_s1, g_cdl_s6;
 
+static int64_t sys_ppu_thread_yield_impl(ppu_context* ctx);
 int64_t sys_ppu_thread_yield(ppu_context* ctx)
+{
+    int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+    int64_t r = sys_ppu_thread_yield_impl(ctx);
+    if (wp0) wait_prof_add(WP_SLEEP, wp0);
+    return r;
+}
+static int64_t sys_ppu_thread_yield_impl(ppu_context* ctx)
 {
     /* PS1_SPINWAIT=1: who is yielding, and what is it waiting for?
      *
