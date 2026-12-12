@@ -1732,6 +1732,7 @@ static void dbg_report_head(void)
 struct dbg_fifo_snap {
     rsx_waits rw, rf;   /* the FIFO thread's and the replay thread's */
     long long kick;     /* s_kick_wait_qpc */
+    long long t;        /* QueryPerformanceCounter at the snapshot */
 };
 
 static dbg_fifo_snap dbg_fifo_snapshot(void)
@@ -1740,7 +1741,23 @@ static dbg_fifo_snap dbg_fifo_snapshot(void)
     s.rw = g_rsx_waits;
     s.rf = g_rsx_waits_rf;
     s.kick = s_kick_wait_qpc;
+    LARGE_INTEGER q; QueryPerformanceCounter(&q);
+    s.t = q.QuadPart;
     return s;
+}
+
+/* Before the first snapshot: ask the renderer for the GPU's own time (its
+ * timestamps are on only while g_rsx_gpu_times_want is set), and wait, up to
+ * 300 ms, until it has timed a few recordings. A renderer that does not count,
+ * or a device with no timestamps, just times out. */
+static void dbg_gpu_times_start(void)
+{
+    const unsigned long long n0 = g_rsx_waits.gpu_busy_n + g_rsx_waits_rf.gpu_busy_n;
+    g_rsx_gpu_times_want = 1;
+    for (int i = 0; i < 60; i++) {
+        if (g_rsx_waits.gpu_busy_n + g_rsx_waits_rf.gpu_busy_n >= n0 + 4) break;
+        Sleep(5);
+    }
 }
 
 /* Where the FIFO thread's time went in the window: the waits the
@@ -1748,14 +1765,17 @@ static dbg_fifo_snap dbg_fifo_snapshot(void)
  * for commands. The rest is its work: the FIFO's commands, recording
  * the draws. Most of the window in the GPU waits says the GPU's side
  * holds the frame (its work, the bus to it, or a present held back);
- * most of it waiting for commands says the game's side does. */
+ * most of it waiting for commands says the game's side does. The GPU's
+ * own time comes from timestamps the report turns on for its window
+ * (dbg_gpu_times_start): near 100% busy says the GPU's work holds the frame. */
 static void dbg_fifo_report(const dbg_fifo_snap& a, const dbg_fifo_snap& b)
 {
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
     dbg_printf("%c--- the FIFO thread in that time (it reads the game's commands, draws and presents) ---%c", 10, 10);
     dbg_printf("  waiting for the game's commands: %.1f ms%c",
                (double)(b.kick - a.kick) * 1000.0 / (double)f.QuadPart, 10);
-    auto rsx_waits_say = [](const rsx_waits& x, const rsx_waits& y) {
+    const double win_ns = (double)(b.t - a.t) * 1e9 / (double)f.QuadPart;
+    auto rsx_waits_say = [win_ns](const rsx_waits& x, const rsx_waits& y) {
         dbg_printf("  waiting for the GPU to finish work: %.1f ms in %llu waits%c",
                    (double)(y.gpu_us - x.gpu_us) / 1000.0, (unsigned long long)(y.gpu_n - x.gpu_n), 10);
         dbg_printf("  presenting: %.1f ms in %llu presents%c",
@@ -1765,6 +1785,15 @@ static void dbg_fifo_report(const dbg_fifo_snap& a, const dbg_fifo_snap& b)
                    (double)(y.acquire_us - x.acquire_us) / 1000.0,
                    (unsigned long long)(y.acquire_n - x.acquire_n), 10);
         dbg_printf("  batches drawn: %llu%c", (unsigned long long)(y.batches - x.batches), 10);
+        if (y.gpu_busy_n > x.gpu_busy_n) {
+            const double ns = (double)(y.gpu_busy_ns - x.gpu_busy_ns);
+            const double nb = (double)(y.batches - x.batches);
+            dbg_printf("  the GPU's own work: %.1f ms a batch drawn, busy %.0f%% of the time (%llu recordings timed)%c",
+                       ns / 1e6 / (nb > 1.0 ? nb : 1.0), win_ns > 0.0 ? ns / win_ns * 100.0 : 0.0,
+                       (unsigned long long)(y.gpu_busy_n - x.gpu_busy_n), 10);
+        } else {
+            dbg_printf("  the GPU's own work: not timed in this window (no GPU timestamps, or another thread drew)%c", 10);
+        }
     };
     if (b.rw.measured || b.rf.measured) {
         rsx_waits_say(a.rw, b.rw);
@@ -2334,6 +2363,7 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     memset(g_waits, 0, sizeof(ppu_waits_ent) * PPU_WAITS_N);
     g_waits_dropped = 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    dbg_gpu_times_start();
     const dbg_fifo_snap fifo0 = dbg_fifo_snapshot();
     const uint64_t w0 = ppu_waits_now();
     g_waits_armed = 1;
@@ -2341,6 +2371,7 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     g_waits_armed = 0;
     const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
     const dbg_fifo_snap fifo1 = dbg_fifo_snapshot();
+    g_rsx_gpu_times_want = 0;
     Sleep(100);   /* calls in flight at the close land */
     dbg_printf("%c--- calls each guest thread finished in that time (a call still blocked is not here) ---%c", 10, 10);
     dbg_waits_report(win_ms, 30);
@@ -2513,6 +2544,7 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     memset(g_waits, 0, sizeof(ppu_waits_ent) * PPU_WAITS_N);
     g_waits_dropped = 0;
     LARGE_INTEGER f; QueryPerformanceFrequency(&f);
+    dbg_gpu_times_start();
     const dbg_fifo_snap fifo0 = dbg_fifo_snapshot();
     const uint64_t w0 = ppu_waits_now();
     g_waits_armed = 1;
@@ -2520,6 +2552,7 @@ extern "C" void ps3_diag_report(FILE* out, unsigned sample_sec)
     g_waits_armed = 0;
     const double win_ms = (double)(ppu_waits_now() - w0) * 1000.0 / (double)f.QuadPart;
     const dbg_fifo_snap fifo1 = dbg_fifo_snapshot();
+    g_rsx_gpu_times_want = 0;
     Sleep(100);   /* calls in flight at the close land */
     dbg_printf("%c--- calls each guest thread finished in that time (a call still blocked is not here) ---%c", 10, 10);
     dbg_waits_report(win_ms, 30);
