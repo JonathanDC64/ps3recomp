@@ -131,6 +131,8 @@ static int usleep_short_in_place(void)
     return s_on;
 }
 
+extern int spu_lockline_poll_park(void);   /* runtime/spu/spu_coherency.c */
+
 /* Short-usleep idle detection (see the sub-millisecond branch below). */
 static PLAT_THREAD_LOCAL int64_t t_last_end;
 static PLAT_THREAD_LOCAL unsigned t_streak;
@@ -314,6 +316,11 @@ int64_t sys_timer_usleep(ppu_context* ctx)
          * then waited behind it for a whole quantum: about 1 in 40 of its
          * usleep(1) calls took 0.05-1.7 ms, and the SPU tasks it feeds jobs
          * to waited with it. */
+        /* A poll of a guest lock that stays held (Havok's job queue: a
+         * failed cellSyncMutexTryLock, then usleep(1)) sleeps until the
+         * lock's line is written instead: SYNC_POLL_PARK, in
+         * spu_coherency.c. */
+        if (spu_lockline_poll_park()) { t_last_end = plat_clock_now(); return CELL_OK; }
         const int64_t start = plat_clock_now();
         { static int s_spin = -1;
           PS3_KNOB(s_spin, getenv("USLEEP_SPIN") ? 1 : 0);
