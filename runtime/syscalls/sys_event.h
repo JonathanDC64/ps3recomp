@@ -70,6 +70,9 @@ typedef struct sys_event_queue_info {
      * queues with a blocked receiver, rather than spraying every attached queue. */
     int          waiters;
 
+    /* WAIT_PROF: when the last event went in (wait_prof_now ticks), 0 if off. */
+    int64_t      wp_sent;
+
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE not_empty;

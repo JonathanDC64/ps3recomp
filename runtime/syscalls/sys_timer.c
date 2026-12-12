@@ -4,6 +4,7 @@
 
 #include "sys_timer.h"
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "sys_event.h"
 #include "../memory/vm.h"
 #include "../platform/plat.h"
@@ -136,7 +137,15 @@ static PLAT_THREAD_LOCAL int64_t t_last_end;
 static PLAT_THREAD_LOCAL unsigned t_streak;
 static PLAT_THREAD_LOCAL plat_timer t_timer;   /* opened on first use */
 
+static int64_t sys_timer_usleep_impl(ppu_context* ctx);
 int64_t sys_timer_usleep(ppu_context* ctx)
+{
+    int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+    int64_t r = sys_timer_usleep_impl(ctx);
+    if (wp0) wait_prof_add(WP_SLEEP, wp0);
+    return r;
+}
+static int64_t sys_timer_usleep_impl(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
     /* USLEEP_SHADOW=<guest tid>[:<n>]: after that thread's n-th usleep (default
@@ -357,12 +366,14 @@ int64_t sys_timer_usleep(ppu_context* ctx)
 int64_t sys_timer_sleep(ppu_context* ctx)
 {
     uint32_t sec = LV2_ARG_U32(ctx, 0);
+    int64_t wp0 = wp_on() ? wait_prof_now() : 0;
 
 #ifdef _WIN32
     Sleep(sec * 1000);
 #else
     sleep(sec);
 #endif
+    if (wp0) wait_prof_add(WP_SLEEP, wp0);
 
     return CELL_OK;
 }

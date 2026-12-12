@@ -95,7 +95,7 @@ jobs:
                runtime/spu/spu_workload.c runtime/spu/spurs_policy.c runtime/spu/spurs_job.c
                runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c runtime/spu/spurs_policy_blob_weak.c
                runtime/spu/spu_interp.c runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c
-               runtime/platform/win32_compat.c"
+               runtime/platform/win32_compat.c runtime/diag/wait_prof.c"
           build() {   # build <name> <extra sources...>
             local name=$1; shift
             # shellcheck disable=SC2086
@@ -103,7 +103,7 @@ jobs:
               "runtime/spu/tests/$name.c" "$@" -lpthread -lm
           }
           clang -std=gnu17 $CFLAGS_TEST -I include -I runtime/spu -o /tmp/test_spu_coherency \
-            runtime/spu/tests/test_spu_coherency.c
+            runtime/spu/tests/test_spu_coherency.c runtime/diag/wait_prof.c
           # shellcheck disable=SC2086
           build test_spu_lockline_peer $spu
           # shellcheck disable=SC2086
