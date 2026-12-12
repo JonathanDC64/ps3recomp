@@ -677,6 +677,7 @@ typedef struct gpu_vk_device {
      * with the knob on (gt_tried; gt_ok when there), the queue's bits a stamp
      * keeps, and the sums. */
     int                        gt_tried, gt_ok;
+    int                        gt_want;   /* times_on: a problem report wants them too (render thread) */
     uint64_t                   gt_mask;
     double                     gt_ns_tick;
     gpu_times                  gt;
