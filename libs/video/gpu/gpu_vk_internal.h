@@ -445,6 +445,12 @@ typedef struct gpu_vk_swap {
     gpu_present_hold hold;
     int64_t          dt_period, hold_read_ticks;
     uint32_t         dt_id, dt_id0, hold_images, hold_n, hold_seen, hold_early;
+    /* RSX_HOLD_STATS (a diagnostic; V-sync on timed too): each present's call time by id, the last time
+     * read back, and this window's present-to-screen and aim-ahead times and refreshes each frame stayed. */
+    int64_t          hs_call[64], hs_last_shown, hs_lat_max, hs_ahead_max;
+    uint64_t         hs_last_id;
+    double           hs_lat_sum, hs_ahead_sum;
+    uint32_t         hs_lat_n, hs_ahead_n, hs_iv[5];
     uint32_t         fence_next;       /* present_fence's next */
     /* Step L1: a window with no RGBA8 images (X11's and Wayland's on Mesa
      * and NVIDIA): the swap chain is BGRA8, image[] are RGBA8 textures of
