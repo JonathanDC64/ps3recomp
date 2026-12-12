@@ -216,7 +216,15 @@ static int init_d3d12(u32 width, u32 height)
         sd.width = width;
         sd.height = height;
         sd.format = GPU_FORMAT_R8G8B8A8_UNORM;
-        sd.buffers = FRAME_COUNT;
+        /* RSX_SWAP_IMAGES (2 or 3; the instance file's RC_SWAP_IMAGES by
+         * default): a third image lets the GPU draw the next frame while the
+         * last waits for the display's refresh, with V-sync on. With two, a
+         * frame begins only once the one before is on screen, and one that
+         * ends just after a refresh waits for the next: 60 fps became 40 on
+         * a 120 Hz display, and on 144 Hz Even frames held 40% of frames
+         * three refreshes (60 fps, not 72) where three images held 72. The
+         * frame slots stay FRAME_COUNT (rc_be_frame_slot). */
+        sd.buffers = ps3_env_int("RSX_SWAP_IMAGES", RC_SWAP_IMAGES) >= 3 ? 3u : FRAME_COUNT;
         sd.colour_space = GPU_COLOR_SRGB;
         sd.flags = s_d3d.tearing ? GPU_SWAP_TEARING : 0;
         s_rc_swap = gpu_swap_create(s_rc_dev, &sd);
@@ -491,7 +499,7 @@ static int init_d3d12(u32 width, u32 height)
         return -1;
 
     printf("[D3D12] Initialization complete (%ux%u, %u buffers, pipeline=%s)\n",
-           width, height, FRAME_COUNT,
+           width, height, s_rc_swap_n ? s_rc_swap_n : FRAME_COUNT,
            s_d3d.pipeline_ready ? "ready" : "NOT ready");
     return 0;
 }

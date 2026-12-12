@@ -146,13 +146,18 @@ static int rc_be_sc_load(gpu_sc_stage stage, u64 key, gpu_sc_blob* out)
 }
 static int rc_be_cache_put(gpu_sc_stage stage, const char* hlsl) { return gpu_sc_put(GPU_SC_DXBC, stage, hlsl); }
 
-/* After each present (swap_present): nothing more on D3D12. */
-static void rc_be_presented(gpu_device* d) { (void)d; }
+/* After each present (swap_present): counted, for rc_be_frame_slot. */
+static u32 s_rc_d3d_presents, s_rc_d3d_slot_presents;
+static void rc_be_presented(gpu_device* d) { (void)d; s_rc_d3d_presents++; }
 
-/* The frame slot after an acquire that gave image `image` (rc_acquire): the
- * image's index itself, as today's (the swap chain has FRAME_COUNT buffers,
- * one per slot, and its index stays when nothing is presented). */
-static u32 rc_be_frame_slot(u32 prev, u32 image) { (void)prev; return image; }
+/* The frame slot after an acquire that gave image `image` (rc_acquire),
+ * defined after the core (it reads s_rc_swap_n). */
+static u32 rc_be_frame_slot(u32 prev, u32 image);
+
+/* Three swap chain images by default (RSX_SWAP_IMAGES, rsxc_init.inc): with
+ * two and V-sync on, a frame that ended just after a refresh waited for the
+ * next one, and 60 fps fell to 40 on a 120 Hz display. */
+#define RC_SWAP_IMAGES 3
 
 /* A layout's serialized bytes' hash, part of every pipeline's name in
  * pso_manifest.bin (s_vp_root_hash). */
@@ -290,6 +295,18 @@ static int rc_be_pso_unrecord(const rc_be_pso_desc* rec, u32 nel, gpu_pipeline_d
 static int rc_be_frames_in_flight(void) { return 1; }
 
 #include "rsxc_core.inc"
+
+/* With FRAME_COUNT images (the default), the image's index itself, as before:
+ * one image per slot, and the index stays when nothing is presented. With
+ * more (RSX_SWAP_IMAGES=3, rsxc_init.inc), the next slot after each present,
+ * as on Vulkan: the images and the slots no longer pair up. */
+static u32 rc_be_frame_slot(u32 prev, u32 image)
+{
+    if (s_rc_swap_n <= FRAME_COUNT) return image;
+    if (s_rc_d3d_presents == s_rc_d3d_slot_presents) return prev;
+    s_rc_d3d_slot_presents = s_rc_d3d_presents;
+    return (prev + 1u) % FRAME_COUNT;
+}
 
 #include "rsx_out.h"
 
