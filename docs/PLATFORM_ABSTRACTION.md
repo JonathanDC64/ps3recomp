@@ -224,6 +224,7 @@ The guest's `sys_timer_usleep` is one policy on every platform, on `plat.h`:
 
 | Request | What it does |
 |---------|--------------|
+| Under 1 ms, right after a failed `cellSyncMutexTryLock` | Sleeps until the lock's line is written, or 1 ms (`SYNC_POLL_PARK`: WaitOnAddress on Windows, a futex on Linux; 0 by default on Android, and not on the Mac) |
 | 1 ms or more | `plat_sleep_us`: a plain waitable timer made for the sleep on Windows (it wakes on the system tick), `nanosleep` elsewhere |
 | Up to `USLEEP_YIELD_US` (10 us) | Spins in place to the deadline (`plat_relax`, the CPU's pause) |
 | Under 1 ms, one-off | `plat_sleep_precise`: sleeps on the thread's timer (`plat_timer`: Windows' high-resolution waitable timer, `nanosleep` elsewhere) for all but the last `USLEEP_SPIN_TAIL_US` (500 us), then spins to the deadline with `plat_yield` |
