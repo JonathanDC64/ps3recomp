@@ -336,6 +336,18 @@ int spu_lockline_read_same(uint32_t ea, long seq)
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return __atomic_load_n(&g_ll[(ea >> 7) & spu_ll_mask()].v, __ATOMIC_RELAXED) == seq;
 }
+/* Spin on plain reads, as spu_ll_acquire_wait does, but take nothing: the
+ * readers of one line no longer queue for the stripe behind one another, and
+ * none of them writes the lock's cache line. */
+void spu_lockline_read_wait(uint32_t ea)
+{
+    volatile long* l = &g_ll[(ea >> 7) & spu_ll_mask()].v;
+    unsigned spins = 0;
+    while (spu_ll_held(l)) {
+        spu_ll_pause();
+        if (++spins >= 4096) { spins = 0; spu_ll_yield(); }
+    }
+}
 void spu_lockline_lock(void)
 {
     const unsigned m = spu_ll_mask();

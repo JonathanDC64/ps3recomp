@@ -710,11 +710,32 @@ static inline int spu_getllar_read(spu_context* ctx, uint32_t ea, uint8_t* ls, c
      * marked line takes it): the copy and the reservation are then from
      * one instant, as below, and the poller no longer writes the lock's
      * cache line. A writer in between -- or a stripe already held --
-     * redoes it under the lock. SPU_GETLLAR_SEQ=0 (live): always lock. */
+     * redoes it under the lock. SPU_GETLLAR_SEQ=0 (live): always lock.
+     *
+     * SPU_GETLLAR_SEQ=2 (live) reads every line this way, and a reader that
+     * finds the stripe held or moved waits for the writer, reading only, and
+     * tries again, up to four times, before it takes the lock. A line not yet
+     * marked is no different: spu_coh_reserve marks it before the copy, so a
+     * store that sees the mark takes the stripe and fails the check, and one
+     * that does not races the copy just as it does the locked read, which
+     * holds a stripe such a store never takes. In Demon's Souls the Havok
+     * jobs' first reads of their lines, under the lock, were most of the time
+     * the job threads spent waiting for a stripe: readers of one line queued
+     * behind one another as well as behind the writer. */
     int ll_fast = 0;
     { static int s_sq = -1; long seq;
       PS3_KNOB(s_sq, ps3_env_int("SPU_GETLLAR_SEQ", 1));
-      if (s_sq && spu_coh_is_reserved(ea) && spu_lockline_read_begin(ea & ~127u, &seq)) {
+      if (s_sq >= 2) {
+          for (int t = 0; t < 4 && !ll_fast; t++) {
+              if (t) spu_lockline_read_wait(ea & ~127u);
+              if (!spu_lockline_read_begin(ea & ~127u, &seq)) continue;
+              spu_coh_reserve(ctx, ea);   /* lock-free; marks the line, registers ctx */
+              memcpy(ls, mem, MFC_ATOMIC_LINE);
+              memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);
+              ctx->resv_ea = ea; ctx->resv_valid = 1; ctx->atomic_stat = 4;
+              ll_fast = spu_lockline_read_ok(ea & ~127u, seq);
+          }
+      } else if (s_sq && spu_coh_is_reserved(ea) && spu_lockline_read_begin(ea & ~127u, &seq)) {
           spu_coh_reserve(ctx, ea);   /* lock-free; registers ctx for the notify */
           memcpy(ls, mem, MFC_ATOMIC_LINE);
           memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);
