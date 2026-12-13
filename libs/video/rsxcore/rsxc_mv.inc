@@ -32,9 +32,10 @@
 #define MV_JUMP       RSXC_MV_JUMP   /* a match further (m) than this from where the draw stood then is another object
                                       * (5 m, at 60 fps; RSX_MV_REACH, on, scales it by the time between scenes: mv_reach) */
 
-typedef struct { u32 key, first, kept; float t[3]; } MvDraw;
+typedef struct { u32 key, first, kept, shape; float t[3]; } MvDraw;
 typedef struct {
     MvDraw* d; u32 n, cap;   /* the candidate draws, sorted by (key, first) once it is the last scene */
+    u32* s; u32 sn, scap;    /* ... and their indices by shape then (mv_find_shape), sn of them */
     u32 nq;                  /* of them the unblended ones (a scene needs MV_SCENE_MIN of those) */
     float* k; u32 kn, kcap;  /* their banks' constants, MV_KEEP_F4 float4s each */
 } MvTable;
@@ -73,15 +74,17 @@ static inline u32 mv_mix(u32 h, u32 v) { h ^= v; return h * 16777619u; }
 
 /* A candidate: depth-tested, unblended, writing colour. Its key is never 0.
  * blended: the key of a blended one (the same test otherwise; RSX_MV_BLEND_LOG). */
-static u32 mv_mesh_key2(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed, int blended)
+static u32 mv_mesh_key3(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed, int blended, int progs)
 {
     if (!(dr->depth & 1u) || (dr->blend != 0) != (blended != 0) || !(dr->cmask & 7u)) return 0;
     u32 h = 2166136261u;
     if (blended) h = mv_mix(h, 0xB1E0D000u);
     h = mv_mix(h, prim);
     h = mv_mix(h, (u32)indexed);
-    h = mv_mix(h, (u32)dr->vs_idx);
-    h = mv_mix(h, dr->fp_addr);
+    if (progs) {   /* (0: the draw's shape, mv_find_shape) */
+        h = mv_mix(h, (u32)dr->vs_idx);
+        h = mv_mix(h, dr->fp_addr);
+    }
     h = mv_mix(h, dr->tex[0].set ? dr->tex[0].raw : 0);
     h = mv_mix(h, dr->tex[1].set ? dr->tex[1].raw : 0);
     h = mv_mix(h, dr->rt_off);
@@ -96,6 +99,11 @@ static u32 mv_mesh_key2(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim
         h = mv_mix(h, va->format);
     }
     return h ? h : 1u;
+}
+
+static u32 mv_mesh_key2(const D3D12DrawRecord* dr, const rsx_state* st, u32 prim, int indexed, int blended)
+{
+    return mv_mesh_key3(dr, st, prim, indexed, blended, 1);
 }
 
 /* The fragment programs the batch has drawn as a solid surface so far (blend off, depth test and
@@ -286,6 +294,98 @@ static u32 mv_find(u32 key, u32 first, const float t[3], float* res, u32* copies
     return p->d[best].kept;
 }
 
+/* RSX_MV_SHAPE (live; 1, the default; 0 off, as before): a draw with no match
+ * by its key takes one of the same mesh drawn by other programs in the last
+ * scene. Demon's Souls switches the player's every draw (the same buffers,
+ * textures and place) to other vertex and fragment programs as the camera
+ * comes near a wall and goes back: once each way a turn of the camera around
+ * the player in the Nexus. With no match, each draw was drawn as standing
+ * still (MV_SELF), its own constants with the place moved by the camera's
+ * step; a skinned mesh's bones hold its place less the camera's as well,
+ * so the player moved with the camera for that scene: the whole character
+ * blurred as the background, one frame, each switch. The two programs read
+ * the same constants (a kept bank differs from the draw's in as many
+ * registers as an ordinary match's: 15 against 12 on average). */
+#define MV_SHAPE_REACH 0.25f   /* m: a match further from where the draw stood then is another object */
+static int mv_shape_on(void)
+{
+    static int v = -1;
+    PS3_KNOB(v, ps3_env_int("RSX_MV_SHAPE", 1));
+    return v;
+}
+
+/* The registers of a kept bank of the last scene and the draw's constants
+ * that differ by more than 1 cm and 5%. */
+static u32 mv_bank_diff(u32 kept, const rsx_state* st)
+{
+    const float* k = s_mv_tab[s_mv_cur ^ 1u].k + (size_t)kept * MV_KEEP_F4 * 4u;
+    u32 n = 0;
+    for (int r = 0; r < RSX_MAX_VERTEX_CONSTANTS; r++)
+        for (int l = 0; l < 4; l++) {
+            const float a = k[r * 4 + l], b = st->vertex_constants[r][l];
+            const float m = fabsf(a) > fabsf(b) ? fabsf(a) : fabsf(b);
+            if (!(fabsf(a - b) <= 0.01f + 0.05f * m)) { n++; break; }
+        }
+    return n;
+}
+
+/* The match by shape (mv_shape): of the last scene's draws of the same mesh by
+ * other programs, MV_SHAPE_REACH or nearer where this one would have stood
+ * then (as mv_find), the nearest with the same first; else, as the other
+ * programs may draw the mesh in other ranges, the one whose bank is nearest
+ * the draw's constants. Its kept bank, or MV_NONE. */
+static u32 mv_find_shape(u32 shape, u32 key, u32 first, const float t[3], const rsx_state* st, float* res)
+{
+    const MvTable* p = &s_mv_tab[s_mv_cur ^ 1u];
+    u32 lo = 0, hi = p->sn;   /* the first index of the shape */
+    while (lo < hi) {
+        const u32 m = (lo + hi) / 2;
+        if (p->d[p->s[m]].shape < shape) lo = m + 1; else hi = m;
+    }
+    const float* sp = mv_last_step();
+    const float w[3] = { t[0] + sp[0], t[1] + sp[1], t[2] + sp[2] };
+    u32 best = MV_NONE, bdiff = ~0u, same = 0;
+    float bd = MV_SHAPE_REACH * MV_SHAPE_REACH;
+    for (u32 i = lo; i < p->sn && p->d[p->s[i]].shape == shape; i++) {
+        const MvDraw* m = &p->d[p->s[i]];
+        if (m->key == key) continue;
+        const float dx = m->t[0] - w[0], dy = m->t[1] - w[1], dz = m->t[2] - w[2];
+        const float d = dx * dx + dy * dy + dz * dz;
+        if (d >= MV_SHAPE_REACH * MV_SHAPE_REACH) continue;
+        if (m->first == first) {
+            if (!same || d < bd) { same = 1; bd = d; best = m->kept; }
+        } else if (!same && m->kept != best) {
+            const u32 df = mv_bank_diff(m->kept, st);
+            if (df < bdiff) { bdiff = df; bd = d; best = m->kept; }
+        }
+    }
+    *res = sqrtf(bd);
+    return best;
+}
+
+static const MvDraw* s_mv_sort;   /* (mv_scmp's table) */
+static int mv_scmp(const void* a, const void* b)
+{
+    const u32 x = s_mv_sort[*(const u32*)a].shape, y = s_mv_sort[*(const u32*)b].shape;
+    return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/* mv_batch_end, a scene: its draws' indices by shape (none when there is no room). */
+static void mv_shape_index(MvTable* b)
+{
+    b->sn = 0;
+    if (!mv_shape_on() || !b->n) return;
+    if (b->n > b->scap) {
+        u32* ns = (u32*)realloc(b->s, (size_t)b->n * sizeof *ns);
+        if (!ns) return;
+        b->s = ns; b->scap = b->n;
+    }
+    for (u32 i = 0; i < b->n; i++) b->s[i] = i;
+    s_mv_sort = b->d;
+    qsort(b->s, b->n, sizeof *b->s, mv_scmp);
+    b->sn = b->n;
+}
+
 /* RSX_MV_GUARD (live; 1, the default; 0 off, tests): matches that cannot be
  * the same object are none. Of copies of a mesh, the game draws some only
  * every few scenes (far enemies: every third), and one back in view has its
@@ -307,18 +407,23 @@ static int mv_guard(void)
 /* Before the draw's bank: its key and its match (dr->mv_prev). */
 static void mv_note(D3D12DrawRecord* dr, const rsx_state* st, u32 prim, u32 first, int indexed)
 {
-    dr->mv = 0; dr->mv_prev = MV_NONE; dr->mv_key = 0; dr->mv_first = first; dr->mv_res = 0.0f;
+    dr->mv = 0; dr->mv_prev = MV_NONE; dr->mv_key = 0; dr->mv_first = first; dr->mv_res = 0.0f; dr->mv_shape = 0;
     if (!st || !mv_on()) return;
     const double t0 = perf_now();
     mvbl_note(dr, st, prim, first, indexed);
     dr->mv_key = mv_mesh_key(dr, st, prim, indexed);
     if (dr->mv_key) {
         s_mv_st.cand++;
+        if (mv_shape_on()) dr->mv_shape = mv_mesh_key3(dr, st, prim, indexed, dr->blend != 0, 0);
         if (s_mv_have) {
             const float t[3] = { st->vertex_constants[8][3], st->vertex_constants[9][3],
                                  st->vertex_constants[10][3] };
             float res = 0.0f; u32 cp = 0;
             dr->mv_prev = mv_find(dr->mv_key, first, t, &res, &cp);
+            if (dr->mv_prev == MV_NONE && dr->mv_shape) {   /* the same mesh by other programs (RSX_MV_SHAPE) */
+                dr->mv_prev = mv_find_shape(dr->mv_shape, dr->mv_key, first, t, st, &res);
+                cp = 1u;
+            }
             if (dr->mv_prev != MV_NONE) {
                 s_mv_st.hit++;
                 const int b = res < 0.01f ? 0 : res < 0.1f ? 1 : res < 0.5f ? 2 : res < 1.0f ? 3 : res < 3.0f ? 4 : 5;
@@ -595,7 +700,7 @@ static void mv_add(const D3D12DrawRecord* dr, const rsx_state* st)
         }
         if (b->n < b->cap) {
             MvDraw* m = &b->d[b->n++];
-            m->key = dr->mv_key; m->first = dr->mv_first; m->kept = s_vcb_kept;
+            m->key = dr->mv_key; m->first = dr->mv_first; m->kept = s_vcb_kept; m->shape = dr->mv_shape;
             if (!dr->blend) b->nq++;
             m->t[0] = st->vertex_constants[8][3];
             m->t[1] = st->vertex_constants[9][3];
@@ -713,6 +818,7 @@ static void mv_batch_end(void)
         mv_cm_scene();
         mvbl_scene();
         qsort(b->d, b->n, sizeof *b->d, mv_cmp);
+        mv_shape_index(b);
         s_mv_cur ^= 1u;
         s_mv_cm.have[s_mv_cur] = 0;
         s_mv_cm.gap = 0;
