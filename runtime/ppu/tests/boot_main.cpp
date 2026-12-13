@@ -779,6 +779,11 @@ static DWORD WINAPI vblank_ticker(LPVOID)
         rsx_ok = (rsx_backend_init(rsx_w, rsx_h, _title) == 0);
     }
     fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
+#if defined(__ANDROID__)
+    /* The app's progress screen waits for the renderer's hold, which a renderer that did not start never sets: it
+     * says the game could not start, and why, instead (plat.h). */
+    if (!rsx_ok) plat_android_hold_set(3, 0, 0);
+#endif
     /* RSX_CORE: this thread, which runs the FIFO and draws, alone on one CPU
      * of a core, and the rest of the process off that core, its second
      * hardware thread included (plat_core_reserve). 1: on; auto: only with
