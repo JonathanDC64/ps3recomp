@@ -167,6 +167,7 @@ typedef struct {
      * draw (mv_claims). */
     u32   mv, mv_key, mv_first, mv_prev;
     float mv_res;
+    u32   mv_shape;   /* mv_key without the programs (rsxc_mv.inc, mv_find_shape) */
     /* rsxc_scene.inc: this draw's perspective camera, its index + 1 in its
      * batch's list (s_sc_rec), or 0. */
     u32   cam;
