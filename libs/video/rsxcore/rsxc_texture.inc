@@ -358,6 +358,7 @@ static u64             s_ts_one_bytes;
 static u32             s_tp_heap_n, s_tp_heap_pre;
 static double          s_tp_heap_s;
 static void tex_heaps_ahead_frame(int quiet, int loading);   /* (RSX_TEX_HEAPS_AHEAD, with the pool below) */
+static void tex_pool_stats_frame(void);   /* (RSX_TEX_POOL_STATS, with the pool below) */
 static void tex_stage_take_ahead(u32 h);   /* (RSX_LOAD_AHEAD, with the heaps' worker) */
 static void tex_stage_ask_ahead(void);
 static gpu_buffer tex_stage_create(u64 bytes, u8** map)
@@ -462,6 +463,7 @@ static void tex_stage_frame(void)
     tdj_join();   /* (done at the last submit; here too, so no decode job ever outlives its frame) */
     const int loading = tex_load_frame();
     tex_heaps_ahead_frame(s_tp_heap_n == 0, loading);
+    tex_pool_stats_frame();
     s_tp_heap_s = 0.0; s_tp_heap_n = s_tp_heap_pre = 0; s_ts_one_n = 0; s_ts_one_bytes = 0;
     for (int i = 0; i < s_ts_grave_n; i++) gpu_buffer_destroy(s_rc_dev, s_ts_grave[i], s_last_batch_fence);
     s_ts_grave_n = 0;
@@ -542,6 +544,7 @@ static TexBlock*   s_tp_free[TEX_POOL_CLASSES];
 static int         s_tp_free_n[TEX_POOL_CLASSES], s_tp_free_cap[TEX_POOL_CLASSES];
 static gpu_heap    s_tp_chunk;
 static u64         s_tp_chunk_off;
+static int         s_tp_heaps;   /* heaps taken (tex_pool_get) */
 
 static gpu_heap tex_heap_make(void)
 {
@@ -766,8 +769,9 @@ static int tex_pool_get(int k, gpu_heap* heap, u64* off, int* reused)
         s_tp_heap_n++;
         if (!GPU_VALID(nh))
             return 0;
-        static int heaps = 0;   /* (the log's, every 256 MB: heaps are never released) */
-        if (++heaps % 4 == 0) printf("[RAM] texture memory: %d heaps of 64 MB (%d MB)\n", heaps, heaps * 64);
+        /* (the log's, every 256 MB: heaps are never released) */
+        if (++s_tp_heaps % 4 == 0)
+            printf("[RAM] texture memory: %d heaps of 64 MB (%d MB)\n", s_tp_heaps, s_tp_heaps * 64);
         /* The old heap's tail goes to the free lists. Blocks are carved in
          * any order, so align each piece to its own size. */
         if (GPU_VALID(s_tp_chunk)) {
@@ -795,6 +799,54 @@ static int tex_pool_get(int k, gpu_heap* heap, u64* off, int* reused)
     *heap = s_tp_chunk; *off = s_tp_chunk_off; *reused = 0;
     s_tp_chunk_off += sz;
     return 1;
+}
+/* RSX_TEX_POOL_STATS=1 (diagnostic, live): about every 300 frames, the
+ * texture heaps' memory: taken, in textures, free in the lists (count per
+ * block size, 64 KB up to 64 MB) and at the current heap's end, and the
+ * heaps with nothing in them. Blocks are never merged and heaps never given
+ * back: this says what doing either would win. */
+static void tex_pool_stats_frame(void)
+{
+    static int on = -1;
+    static u32 frames;
+    PS3_KNOB(on, ps3_env_int("RSX_TEX_POOL_STATS", 0));
+    if (on <= 0 || ++frames % 300u) return;
+    enum { MAXH = 64 };
+    uint32_t ids[MAXH];
+    u64 freed[MAXH];
+    int nh = 0, lost = 0;
+    u64 free_b = 0;
+    char cls[128];
+    int w = 0;
+    for (int k = 0; k < TEX_POOL_CLASSES; k++) {
+        const u64 sz = TEX_POOL_MIN << k;
+        free_b += (u64)s_tp_free_n[k] * sz;
+        if (w < (int)sizeof cls) w += snprintf(cls + w, sizeof cls - (size_t)w, "%s%d", k ? " " : "", s_tp_free_n[k]);
+        for (int i = 0; i < s_tp_free_n[k]; i++) {
+            const uint32_t id = s_tp_free[k][i].heap.id;
+            int j = 0;
+            while (j < nh && ids[j] != id) j++;
+            if (j == nh) {
+                if (nh == MAXH) { lost = 1; continue; }
+                ids[nh] = id; freed[nh++] = 0;
+            }
+            freed[j] += sz;
+        }
+    }
+    const u64 tail = GPU_VALID(s_tp_chunk) ? TEX_POOL_CHUNK - s_tp_chunk_off : 0;
+    int empty = 0;
+    for (int j = 0; j < nh; j++)
+        empty += freed[j] + (GPU_VALID(s_tp_chunk) && ids[j] == s_tp_chunk.id ? tail : 0) >= TEX_POOL_CHUNK;
+    const u64 taken = (u64)s_tp_heaps * TEX_POOL_CHUNK;
+    const u64 used = taken > free_b + tail ? taken - free_b - tail : 0;
+    static u64 said[3];   /* (only when it changed) */
+    if (said[0] == taken && said[1] == used && said[2] == free_b) return;
+    said[0] = taken; said[1] = used; said[2] = free_b;
+    printf("[RAM] texture pool: %d heaps (%llu MB): in textures %llu MB, free %llu MB in blocks [%s] and %llu MB "
+           "at the end; %d heap%s with nothing in %s%s\n", s_tp_heaps, (unsigned long long)(taken >> 20),
+           (unsigned long long)(used >> 20), (unsigned long long)(free_b >> 20), cls,
+           (unsigned long long)(tail >> 20), empty, empty == 1 ? "" : "s", empty == 1 ? "it" : "them",
+           lost ? " (more heaps than counted)" : "");
 }
 /* The slot's texture, in COPY_DEST: the GPU layer's (step C4). 0 if it could
  * not be made. */
