@@ -594,6 +594,10 @@ static unsigned win_vk(SDL_Keycode c)
     }
 }
 
+/* 1 once the overlay took a finger (WM_RSX_FINGER): it handles the touch screen itself, so SDL's mouse made from
+ * touches is left out from then on. (The window thread only.) */
+static int s_fingers_own;
+
 /* Hands the overlay one message; 1 when it took it. */
 static int win_overlay(unsigned msg, unsigned long long wp, long long lp)
 {
@@ -648,8 +652,22 @@ static int win_overlay_event(const SDL_Event* e)
         }
         return 0;
     }
-    case SDL_EVENT_MOUSE_MOTION: {
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED: {   /* (x and y: 0-1 across the window) */
         if (!input) return 0;
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(s_sdl_window, &w, &h);
+        const unsigned what = e->type == SDL_EVENT_FINGER_DOWN ? 0 : e->type == SDL_EVENT_FINGER_MOTION ? 1
+                            : e->type == SDL_EVENT_FINGER_UP ? 2 : 3;
+        const unsigned long long wp = (unsigned long long)(u16)e->tfinger.fingerID | (unsigned long long)what << 16;
+        if (win_overlay(WM_RSX_FINGER, wp, win_xy((int)(e->tfinger.x * (float)w), (int)(e->tfinger.y * (float)h))))
+            s_fingers_own = 1;
+        return 0;
+    }
+    case SDL_EVENT_MOUSE_MOTION: {
+        if (!input || (s_fingers_own && e->motion.which == SDL_TOUCH_MOUSEID)) return 0;
         win_overlay(WM_MOUSEMOVE, 0, win_pt((int)e->motion.x, (int)e->motion.y));
         const int dx = (int)e->motion.xrel, dy = (int)e->motion.yrel;   /* (SDL3: floats) */
         if (dx || dy) win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)dx, (long long)dy);
@@ -657,7 +675,7 @@ static int win_overlay_event(const SDL_Event* e)
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        if (!input) return 0;
+        if (!input || (s_fingers_own && e->button.which == SDL_TOUCH_MOUSEID)) return 0;
         const int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         unsigned msg;
         unsigned long long wp = 0;

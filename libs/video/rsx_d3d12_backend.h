@@ -97,6 +97,10 @@ void rsx_d3d12_backend_present(void);
  * of WM_INPUT: wp and lp are the motion in x and y as signed counts (SDL's
  * relative motion, with no acceleration in relative mouse mode). */
 #define WM_RSX_MOUSE_MOTION (0x8000u + 0x53u)   /* WM_APP + 0x53 */
+/* A finger on a touch screen (SDL's window thread; Android): wp is the finger (the low 16 bits) and what it did (bits
+ * 16-17: 0 down, 1 moved, 2 up, 3 cancelled), lp its place in the drawable's pixels as WM_MOUSEMOVE packs one. A
+ * wndproc that returns 1 for one takes the fingers: SDL's mouse made from touches no longer reaches it after that. */
+#define WM_RSX_FINGER (0x8000u + 0x54u)   /* WM_APP + 0x54 */
 typedef struct rsx_d3d12_overlay {
     void* user;
     int  (*wndproc)(void* user, void* hwnd, unsigned msg, unsigned long long wp,

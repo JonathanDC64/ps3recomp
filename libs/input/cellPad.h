@@ -263,6 +263,12 @@ typedef struct {
  * look at PAD_FOCUS_ONLY or PS3_NO_USER_INPUT (cellPad_host_pads_on). */
 int cellPad_host_pads(CellPadHostPad* out, int max);
 
+/* The touch screen's controls, from a title's own UI (Android): while on, port 0 gets these buttons (CELL_PAD_CTRL_*
+ * in the low 16 bits, PAD_EXTRA_* in the next 8) on top of its pad's, and each of axes (lx, ly, rx, ry: 0-255, centre
+ * 128, up 0; l2, r2: 0-255) that is pushed further than the pad's. With no pad, they are port 0's pad. Any thread; the
+ * next poll takes it. on = 0: nothing of theirs. PS3_NO_USER_INPUT keeps them out, as it does every pad. */
+void cellPad_host_touch(int on, uint32_t buttons, const uint8_t axes[6]);
+
 /* What reads the pads in this build, for a title's settings: 1 SDL (SDL3: on Windows by default, always elsewhere), 0
  * XInput (Windows with PS3RECOMP_PAD_SDL3=OFF). Sony's pads on Windows are read over HID either way. */
 int cellPad_host_reader_sdl(void);

@@ -1599,6 +1599,104 @@ static void pad_host_held(void)
     pad_press_from_buttons(&s_host_state[0]);
 }
 
+/* The touch screen's controls (cellPad_host_touch, from the title's UI): port 0 gets their buttons on top of its
+ * pad's, and each stick axis or trigger of theirs that is pushed further than the pad's. Off (bit 31 clear): nothing. */
+static volatile uint32_t s_touch_buttons;   /* CELL_PAD_CTRL_* the low 16 bits, PAD_EXTRA_* the next 8, bit 31 on */
+static volatile uint64_t s_touch_axes;      /* lx, ly, rx, ry, l2, r2: a byte each from the lowest */
+/* A tap can lift before the title's next read (it reads once a frame; adb's taps last a few ms, a quick finger about
+ * one frame), so each press stays on port 0 until a packet the title read had it (cellPadGetData). */
+static volatile uint32_t s_touch_latch;     /* the presses no packet has had yet, as s_touch_buttons' low 24 bits */
+static volatile uint32_t s_touch_latch_in;  /* the latched presses the last sweep put on port 0 */
+
+void cellPad_host_touch(int on, uint32_t buttons, const uint8_t axes[6])
+{
+    uint64_t a = 0;
+    for (int i = 5; i >= 0; i--) a = a << 8 | (on && axes ? axes[i] : (i < 4 ? 128 : 0));
+    if (on) __atomic_or_fetch(&s_touch_latch, buttons & 0xFFFFFFu, __ATOMIC_RELAXED);
+    else    __atomic_store_n(&s_touch_latch, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_touch_axes, a, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_touch_buttons, on ? (buttons & 0xFFFFFFu) | 0x80000000u : 0u, __ATOMIC_RELEASE);
+}
+
+/* A packet went to the title on port 0: the latched presses it had are done. (Another thread's sweep in between
+ * costs a press one more packet, never a lost one.) */
+static void pad_touch_read(void)
+{
+    const uint32_t in = __atomic_exchange_n(&s_touch_latch_in, 0u, __ATOMIC_RELAXED);
+    if (in) __atomic_and_fetch(&s_touch_latch, ~in, __ATOMIC_RELAXED);
+}
+
+static u8 pad_touch_far(u8 pad, u8 touch)   /* the stick axis pushed further from the centre */
+{
+    const int p = pad > 128 ? pad - 128 : 128 - pad, t = touch > 128 ? touch - 128 : 128 - touch;
+    return t > p ? touch : pad;
+}
+
+/* PAD_TOUCH_LOG=1 (diagnostic, live): a line when the touch controls turn on or off, their buttons change, or one of
+ * their sticks or triggers moves by an eighth of its travel or more. */
+static void pad_touch_log(uint32_t w, uint64_t a)
+{
+    static int on = 0;
+    static uint32_t said_w;
+    static uint64_t said_a;
+    PS3_KNOB(on, ps3_env_int("PAD_TOUCH_LOG", 0));
+    if (!on) return;
+    int moved = 0;
+    for (int i = 0; i < 6; i++) {
+        const int d = (int)(u8)(a >> (8 * i)) - (int)(u8)(said_a >> (8 * i));
+        if (d >= 32 || d <= -32) moved = 1;
+    }
+    if (w == said_w && !moved) return;
+    said_w = w;
+    said_a = a;
+    if (!(w & 0x80000000u))
+        printf("[cellPad] touch: off\n");
+    else
+        printf("[cellPad] touch: buttons %06x, sticks %d %d %d %d, triggers %d %d\n", (unsigned)(w & 0xFFFFFFu),
+               (int)(u8)a, (int)(u8)(a >> 8), (int)(u8)(a >> 16), (int)(u8)(a >> 24), (int)(u8)(a >> 32),
+               (int)(u8)(a >> 40));
+    fflush(stdout);
+}
+
+static void pad_poll_touch(void)
+{
+    uint32_t w = __atomic_load_n(&s_touch_buttons, __ATOMIC_ACQUIRE);
+    const uint64_t a = __atomic_load_n(&s_touch_axes, __ATOMIC_RELAXED);
+    if (w & 0x80000000u) {
+        const uint32_t latch = __atomic_load_n(&s_touch_latch, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_touch_latch_in, latch, __ATOMIC_RELAXED);
+        w |= latch;
+    }
+    pad_touch_log(w, a);
+    static int was_on;
+    PadHostState* hs = &s_host_state[0];
+    if (!(w & 0x80000000u)) {
+        /* Port 0 is read with no pad too (cellPadGetData), and the poll leaves an empty one as it was: what the
+         * controls held when they went off would stay held. */
+        if (was_on && !hs->connected) {
+            memset(hs, 0, sizeof *hs);
+            hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
+        }
+        was_on = 0;
+        return;
+    }
+    was_on = 1;
+    if (!hs->connected) {   /* (no pad: the touch controls are port 0's) */
+        memset(hs, 0, sizeof *hs);
+        hs->connected = 1;
+        hs->analog_lx = hs->analog_ly = hs->analog_rx = hs->analog_ry = 128;
+    }
+    hs->buttons |= (u16)(w & 0xFFFFu);
+    hs->extra |= (u8)(w >> 16);
+    hs->analog_lx = pad_touch_far(hs->analog_lx, (u8)a);
+    hs->analog_ly = pad_touch_far(hs->analog_ly, (u8)(a >> 8));
+    hs->analog_rx = pad_touch_far(hs->analog_rx, (u8)(a >> 16));
+    hs->analog_ry = pad_touch_far(hs->analog_ry, (u8)(a >> 24));
+    if ((u8)(a >> 32) > hs->trigger_l2) hs->trigger_l2 = (u8)(a >> 32);
+    if ((u8)(a >> 40) > hs->trigger_r2) hs->trigger_r2 = (u8)(a >> 40);
+    pad_press_from_buttons(hs);
+}
+
 /* PAD_CONTROLLER: the controller on port 0, for a game that reads only port 0 when more than one is connected.
  * "" or "auto": the ports as the poll found them (XInput users on their own ports, PlayStation pads over HID in the
  * ports left empty). "controller1".."controller4": that XInput user (with SDL, that SDL controller).
@@ -2124,6 +2222,7 @@ static void pad_poll_backend(void)
     pad_poll_keyboard();
 #endif
     pad_glyph_update(&glyph);
+    pad_poll_touch();
     if (s_host_hold || pad_background_hold())
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
             PadHostState* hs = &s_host_state[i];
@@ -2685,6 +2784,7 @@ emit:
         g_pad0_reads++;
         if (!data->len) g_pad0_empty_reads++;
         else {
+            pad_touch_read();
             g_pad0_buttons = (unsigned)(data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF) << 8 |
                              (data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF);
             g_pad0_lstick  = (unsigned)(data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] & 0xFF) << 8 |
