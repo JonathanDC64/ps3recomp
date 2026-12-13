@@ -54,6 +54,15 @@ int main(void)
     assert(gpu_present_hold_ask(&h, P, 1, 1000, 1) == 0 && h.next == 0);
     assert(gpu_present_hold_ask(&h, 0, 2, 1000, 1) == 0);   /* (no refresh known) */
 
+    /* n refreshes of the mode's, at the refresh the display runs now: 4 of 120 Hz are 1 of 30 Hz, 2 of 60 Hz,
+     * 4 of 120 Hz (a mode read in whole hertz, 59 for 59.94, still gives 2); nothing known keeps n */
+    assert(gpu_present_hold_refreshes(4, 8333333, 33291000) == 1);
+    assert(gpu_present_hold_refreshes(4, 8333333, 16645000) == 2);
+    assert(gpu_present_hold_refreshes(4, 8333333, 8322000) == 4);
+    assert(gpu_present_hold_refreshes(2, 1000000000 / 59, 16683000) == 2);
+    assert(gpu_present_hold_refreshes(3, 0, 16683000) == 3 && gpu_present_hold_refreshes(3, 16683000, 0) == 3);
+    assert(gpu_present_hold_refreshes(4, 33333333, 4166666) == 8);   /* (at most 8) */
+
     /* the first: two refreshes ahead, a quarter early; then n refreshes apart */
     memset(&h, 0, sizeof h);
     int64_t a1 = gpu_present_hold_ask(&h, P, 2, 1000000000ll, 1);

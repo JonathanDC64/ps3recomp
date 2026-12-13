@@ -52,6 +52,17 @@ static inline void gpu_present_hold_seen(gpu_present_hold* h, int64_t period, ui
     }
 }
 
+/* The refreshes at the display's refresh now (period) that last as long as n refreshes at the refresh its mode
+ * says (mode; 0: not known, n as it is), to 8 at most: the time the hold was asked for, kept. A phone told the frame
+ * rate runs its screen slower than the mode (120 Hz at 30 Hz for 30 frames a second) and faster again while it is
+ * touched: n of those refreshes would hold each frame n times as long. Below 2, nothing to hold. */
+static inline uint32_t gpu_present_hold_refreshes(uint32_t n, int64_t mode, int64_t period)
+{
+    if (mode <= 0 || period <= 0) return n;
+    const int64_t r = ((int64_t)n * mode + period / 2) / period;
+    return r < 1 ? 1u : r > 8 ? 8u : (uint32_t)r;
+}
+
 /* The time the present with this id asks for, at now: the vsync it aims at less a quarter refresh. */
 static inline int64_t gpu_present_hold_ask(gpu_present_hold* h, int64_t period, uint32_t n, int64_t now,
                                            uint64_t id)

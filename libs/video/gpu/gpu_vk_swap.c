@@ -254,6 +254,14 @@ static int present_times_only(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
 static int64_t present_hold(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
 {
     if (!dd->has_display_timing || !s->dt_period || !s->sc) return 0;
+    /* n counts refreshes of the display's mode (s->period, the one the port paced for): the same time at the
+     * refresh it runs now (android_refresh) */
+    const uint32_t asked = n;
+    n = gpu_present_hold_refreshes(n, s->period * 1000000000ll / ticks_per_s(), s->dt_period);
+    if (n < 2) {   /* (one refresh is a frame's time: V-sync does it) */
+        s->hold.next = 0;
+        return 0;
+    }
     if (s->hold.next) {
         VkPastPresentationTimingGOOGLE past[16];
         uint32_t k = 16;
@@ -280,8 +288,8 @@ static int64_t present_hold(gpu_vk_device* dd, gpu_vk_swap* s, uint32_t n)
     if (hold_stats_on()) hold_stats_present(s, s->dt_id, now, t, n);
     static int said = 0;
     if (!said++)
-        printf("[VK] present hold: interval %u held by asking for present times (refresh %.3f ms, %u images%s)\n", n,
-               (double)s->dt_period / 1e6, s->nimages, s->nimages < 3 ? ", 3 asked" : "");
+        printf("[VK] present hold: interval %u held by asking for present times (%u refreshes of %.3f ms, %u "
+               "images%s)\n", asked, n, (double)s->dt_period / 1e6, s->nimages, s->nimages < 3 ? ", 3 asked" : "");
     if (s->nimages < 3 && s->hold_images < 3) {
         s->hold_images = 3;
         s->recreate = 1;   /* (the new chain from the next acquire) */
@@ -790,9 +798,8 @@ static float android_rate_wanted(void)
 /* A phone whose screen runs at 90 or 120 Hz shows 30 frames a second unevenly unless it is told the rate: told, it
  * picks a refresh the rate divides (Android 11's ANativeWindow_setFrameRate), when it can switch without a flash.
  * Told again for a new window and when DES_FPS changes. RSX_FRAME_RATE_HINT=0 (diagnostic) tells nothing.
- * After a switch the display's refresh is not the one the swap chain started with: it is looked at again about
- * every two seconds, for the present hold (step AH). */
-static void android_rate(gpu_vk_device* dd, gpu_vk_swap* s)
+ * After a switch the display's refresh is not the one the swap chain started with: android_refresh. */
+static void android_rate(gpu_vk_swap* s)
 {
     static int on = -1;
     if (on < 0) {
@@ -822,20 +829,27 @@ static void android_rate(gpu_vk_device* dd, gpu_vk_swap* s)
         s->android_rate = want;
         s->android_rate_n = 1;
     }
-    if (dd->has_display_timing && s->sc && s->dt_period) {
-        VkRefreshCycleDurationGOOGLE rc;
-        memset(&rc, 0, sizeof rc);
-        if (dd->vk.vkGetRefreshCycleDurationGOOGLE(dd->device, s->sc, &rc) == VK_SUCCESS) {
-            const int64_t p = (int64_t)rc.refreshDuration;
-            const int64_t d = p > s->dt_period ? p - s->dt_period : s->dt_period - p;
-            if (p >= 1000000 && p <= 50000000 && d * 50 > s->dt_period) {
-                printf("[VK] the display's refresh is now %.3f ms (was %.3f)\n", (double)p / 1e6,
-                       (double)s->dt_period / 1e6);
-                s->dt_period = p;
-                memset(&s->hold, 0, sizeof s->hold);
-            }
-        }
+}
+
+/* The display's refresh, looked at again every 10 acquires (a third of a second at 30 frames a second), for the
+ * present hold (step AH): a phone picks its refresh after the rate is told, and some raise it while the screen is
+ * touched and lower it after (a Samsung S25 between 30 and 120 Hz every few seconds). The first 8 changes are logged. */
+static void android_refresh(gpu_vk_device* dd, gpu_vk_swap* s)
+{
+    if (!dd->has_display_timing || !s->sc || !s->dt_period || s->android_refresh_n++ % 10u) return;
+    VkRefreshCycleDurationGOOGLE rc;
+    memset(&rc, 0, sizeof rc);
+    if (dd->vk.vkGetRefreshCycleDurationGOOGLE(dd->device, s->sc, &rc) != VK_SUCCESS) return;
+    const int64_t p = (int64_t)rc.refreshDuration;
+    const int64_t d = p > s->dt_period ? p - s->dt_period : s->dt_period - p;
+    if (p < 1000000 || p > 50000000 || d * 50 <= s->dt_period) return;
+    if (s->android_refresh_said < 8) {
+        s->android_refresh_said++;
+        printf("[VK] the display's refresh is now %.3f ms (was %.3f)%s\n", (double)p / 1e6, (double)s->dt_period / 1e6,
+               s->android_refresh_said == 8 ? " (later changes not logged)" : "");
     }
+    s->dt_period = p;
+    memset(&s->hold, 0, sizeof s->hold);
 }
 #endif
 
@@ -1009,7 +1023,10 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
     if (!s->surface_lost && (s->recreate || !s->sc)) chain_again(dd, s);
     if (s->surface_lost) surface_again(dd, s);
 #if defined(__ANDROID__)
-    if (!s->surface_lost) android_rate(dd, s);
+    if (!s->surface_lost) {
+        android_rate(s);
+        android_refresh(dd, s);
+    }
 #endif
     for (int tries = 0; s->sc && tries < 2; tries++) {
         const VkSemaphore sem = s->acquire_sem[s->next_sem - 1];
