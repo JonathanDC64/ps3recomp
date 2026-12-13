@@ -424,6 +424,11 @@ typedef struct gpu_vk_swap {
 #if defined(__ANDROID__)
     void*            android_window;   /* the ANativeWindow the surface was made from (a new one after the background) */
     uint32_t         android_away;     /* in the background: no window to make a surface from */
+    /* The frame rate told to that window (android_rate): the window it was told to, the rate, and the acquires since
+     * the last look at DES_FPS and the display's refresh. */
+    void*            android_rate_win;
+    float            android_rate;
+    uint32_t         android_rate_n;
 #endif
     /* Step VC2: intervals 2-4 held by present_wait (present_gate). The
      * display's refresh period and a vblank it was seen at, in now_ticks

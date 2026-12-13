@@ -38,6 +38,10 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #endif
+#if defined(__ANDROID__)
+#include <android/native_window.h>   /* ANativeWindow_setFrameRate (android_rate) */
+#include <dlfcn.h>
+#endif
 
 const char* const* gpu_vk_surface_extensions(void)
 {
@@ -772,6 +776,67 @@ static void* android_window_of(void* window)
     return SDL_GetPointerProperty(SDL_GetWindowProperties((SDL_Window*)window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER,
                                   NULL);
 }
+
+/* The rate the game makes frames at, for the display: DES_FPS as the port sets it (also read by frame generation,
+ * rsxc_fg.inc). Unset or 0 is the game's own 30, "unlocked" no rate at all (0: the display picks). */
+static float android_rate_wanted(void)
+{
+    const char* v = getenv("DES_FPS");
+    if (v && strcmp(v, "unlocked") == 0) return 0.0f;
+    const int n = v && *v ? atoi(v) : 0;
+    return n >= 1 && n <= 1000 ? (float)n : 30.0f;
+}
+
+/* A phone whose screen runs at 90 or 120 Hz shows 30 frames a second unevenly unless it is told the rate: told, it
+ * picks a refresh the rate divides (Android 11's ANativeWindow_setFrameRate), when it can switch without a flash.
+ * Told again for a new window and when DES_FPS changes. RSX_FRAME_RATE_HINT=0 (diagnostic) tells nothing.
+ * After a switch the display's refresh is not the one the swap chain started with: it is looked at again about
+ * every two seconds, for the present hold (step AH). */
+static void android_rate(gpu_vk_device* dd, gpu_vk_swap* s)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("RSX_FRAME_RATE_HINT");
+        on = !(v && strcmp(v, "0") == 0);
+    }
+    /* (libnativewindow's, loaded with Vulkan: looked up, so nothing more is linked) */
+    typedef int32_t (*set_rate_fn)(ANativeWindow*, float, int8_t);
+    static set_rate_fn set_rate;
+    if (on > 0 && !set_rate) {
+        void* lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_NOLOAD);
+        set_rate = (set_rate_fn)dlsym(lib ? lib : RTLD_DEFAULT, "ANativeWindow_setFrameRate");
+        if (!set_rate) {
+            printf("[VK] no ANativeWindow_setFrameRate: the display is not told the frame rate\n");
+            on = 0;
+        }
+    }
+    if (!on || !s->android_window || s->android_away) return;
+    if (s->android_rate_win == s->android_window && s->android_rate_n++ % 120u) return;
+    const float want = android_rate_wanted();
+    if (s->android_rate_win != s->android_window || want != s->android_rate) {
+        const int r = set_rate((ANativeWindow*)s->android_window, want,
+                               (int8_t)ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
+        if (want != s->android_rate || !s->android_rate_win)
+            printf("[VK] frame rate told to the display: %.0f%s (%d)\n", want, want > 0.0f ? "" : " (none)", r);
+        s->android_rate_win = s->android_window;
+        s->android_rate = want;
+        s->android_rate_n = 1;
+    }
+    if (dd->has_display_timing && s->sc && s->dt_period) {
+        VkRefreshCycleDurationGOOGLE rc;
+        memset(&rc, 0, sizeof rc);
+        if (dd->vk.vkGetRefreshCycleDurationGOOGLE(dd->device, s->sc, &rc) == VK_SUCCESS) {
+            const int64_t p = (int64_t)rc.refreshDuration;
+            const int64_t d = p > s->dt_period ? p - s->dt_period : s->dt_period - p;
+            if (p >= 1000000 && p <= 50000000 && d * 50 > s->dt_period) {
+                printf("[VK] the display's refresh is now %.3f ms (was %.3f)\n", (double)p / 1e6,
+                       (double)s->dt_period / 1e6);
+                s->dt_period = p;
+                memset(&s->hold, 0, sizeof s->hold);
+            }
+        }
+    }
+}
 #endif
 
 /* The window's surface, one the queue can present to; none on failure. */
@@ -943,6 +1008,9 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
 #endif
     if (!s->surface_lost && (s->recreate || !s->sc)) chain_again(dd, s);
     if (s->surface_lost) surface_again(dd, s);
+#if defined(__ANDROID__)
+    if (!s->surface_lost) android_rate(dd, s);
+#endif
     for (int tries = 0; s->sc && tries < 2; tries++) {
         const VkSemaphore sem = s->acquire_sem[s->next_sem - 1];
         uint32_t idx = 0;
