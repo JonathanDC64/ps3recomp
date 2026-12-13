@@ -15,9 +15,12 @@
  * HDR10 instead of scRGB (RSX_HDR_PQ; D3D12): DLSS frame generation takes no
  * FP16 scRGB swap chain, only a 10-bit one in HDR10 (ST 2084 "PQ", BT.2020).
  * So while RSX_FG runs DLSS (fg_hdr_pq_wanted), the swap chain is
- * R10G10B10A2 in that colour space instead, with HDR10 metadata (the peak as
- * the mastering peak and MaxCLL, paper white as MaxFALL, BT.709 primaries: the
- * game has no colour outside them), and the blit ends with the encode (hw_out):
+ * R10G10B10A2 in that colour space instead, with no HDR10 metadata, as scRGB
+ * has none: a display that tone maps to the metadata's peak showed the whole
+ * picture dimmer and flatter than scRGB (the blit's output is the same in
+ * both, RSX_HDR_SNAP). RSX_HDR_PQ_META=1 gives it (the peak as the mastering
+ * peak and MaxCLL, paper white as MaxFALL, BT.709 primaries: the game has no
+ * colour outside them). The blit ends with the encode (hw_out):
  * the same scRGB value as before, as nits, BT.709 to BT.2020 (BT.2087), the
  * PQ curve, and a dither of half a 10-bit step against banding. The port's
  * menus see the format (rc_back_buffer_format) and encode the same way. If the
@@ -70,6 +73,7 @@ static int knob_hdr_white(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RS
 static int knob_hdr_peak(void)  { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_PEAK", 0)); return v; }
 static int knob_hdr_gamma(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_GAMMA", 0)); return v; }
 static int knob_hdr_pq(void)    { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_PQ", 0)); return v; }
+static int knob_hdr_pq_meta(void) { static int v = -1; PS3_KNOB(v, ps3_env_int("RSX_HDR_PQ_META", 0)); return v; }
 
 /* Paper white and the peak, in nits, as the blit uses them. */
 static float hdr_white_nits(void)
@@ -173,15 +177,15 @@ static void hdr10_metadata(gpu_hdr_metadata* m)
     m->max_fall = hdr_white_nits();
 }
 
-/* The swap chain's colour space: scRGB for FP16 buffers (hdr), HDR10 with its
- * metadata for R10G10B10A2 ones (hdr and pq), sRGB for RGBA8 ones. 0 if it was
- * refused. */
+/* The swap chain's colour space: scRGB for FP16 buffers (hdr), HDR10 for
+ * R10G10B10A2 ones (hdr and pq; its metadata with RSX_HDR_PQ_META=1 only),
+ * sRGB for RGBA8 ones. 0 if it was refused. */
 static int swap_color_space(int hdr, int pq)
 {
     if (hdr && pq) {
         gpu_hdr_metadata m;
         hdr10_metadata(&m);
-        return gpu_swap_hdr(s_rc_dev, s_rc_swap, GPU_COLOR_HDR10, &m);
+        return gpu_swap_hdr(s_rc_dev, s_rc_swap, GPU_COLOR_HDR10, knob_hdr_pq_meta() == 1 ? &m : NULL);
     }
     return gpu_swap_hdr(s_rc_dev, s_rc_swap, hdr ? GPU_COLOR_SCRGB : GPU_COLOR_SRGB, NULL);
 }

@@ -245,6 +245,7 @@ typedef struct gpu_d3d12_device {
     const uint64_t*      gt_map;
     double               gt_ns_tick;
     int                  gt_tried;
+    int                  gt_want;   /* times_on: a problem report wants them too (render thread) */
     gpu_times            gt;
 
     /* Test hooks: descriptors written by the table writes (the memo skips

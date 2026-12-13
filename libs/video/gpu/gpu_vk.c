@@ -1447,8 +1447,8 @@ static int gt_make(gpu_vk_device* dd)
     dd->gt_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
     dd->gt_ns_tick = (double)dd->props.limits.timestampPeriod;
     dd->gt_ok = 1;
-    fprintf(stderr, "[VK] RSX_GPU_TIMES=%d: GPU timestamps, %.3f ns a tick, %u bits\n", gpu_times_mode(),
-            dd->gt_ns_tick, bits);
+    fprintf(stderr, "[VK] GPU timestamps, %.3f ns a tick, %u bits (RSX_GPU_TIMES=%d, or a problem report's window)\n",
+            dd->gt_ns_tick, bits, gpu_times_mode());
     return 1;
 }
 
@@ -1523,7 +1523,7 @@ static gpu_cmd* vkb_cmd_begin(gpu_device* d, uint32_t slot)
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (dd->vk.vkBeginCommandBuffer(c->cb, &bi) != VK_SUCCESS) return NULL;
-    if (gpu_times_mode() && gt_make(dd)) {
+    if ((gpu_times_mode() || dd->gt_want) && gt_make(dd)) {
         gt_read(dd, c);
         dd->vk.vkCmdResetQueryPool(c->cb, c->gt_pool, 0, GPU_TIMES_MAX);
         dd->vk.vkCmdWriteTimestamp2(c->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, c->gt_pool, 0);
@@ -2420,6 +2420,12 @@ static uint64_t vkb_gpu_ns(gpu_device* d, uint64_t* n)
     gpu_vk_device* const dd = GPU_VK_DEV(d);
     if (n) *n = dd->gt.n;
     return dd->gt.ns;
+}
+
+/* The timestamps on for a problem report's window (times_on), beside RSX_GPU_TIMES. */
+static void vkb_times_on(gpu_device* d, int on)
+{
+    GPU_VK_DEV(d)->gt_want = on != 0;
 }
 
 VkCommandBuffer gpu_vk_oneshot_begin(gpu_vk_device* dd)

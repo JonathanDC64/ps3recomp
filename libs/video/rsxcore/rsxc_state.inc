@@ -175,6 +175,7 @@ typedef struct {
      * draw (mv_claims). */
     u32   mv, mv_key, mv_first, mv_prev;
     float mv_res;
+    u32   mv_shape;   /* mv_key without the programs (rsxc_mv.inc, mv_find_shape) */
     /* rsxc_scene.inc: this draw's perspective camera, its index + 1 in its
      * batch's list (s_sc_rec), or 0. */
     u32   cam;
@@ -1275,6 +1276,9 @@ static int  fg_wait_gpu(gpu_fence f, uint32_t ms);   /* gpu_fence_wait for batch
 static void fg_unshown(void);               /* a frame that is not presented (RSX_FG_UNSHOWN, RC_FG_VK) */
 #ifndef RC_FG_SLOTS
 #define RC_FG_SLOTS 0                       /* command recorders of RSX_FG's own (RC_FG_VK's pacer) */
+#endif
+#ifndef RC_SWAP_IMAGES
+#define RC_SWAP_IMAGES FRAME_COUNT          /* the swap chain's images asked for by default (RSX_SWAP_IMAGES) */
 #endif
 static void rc_acquire(void)
 {
