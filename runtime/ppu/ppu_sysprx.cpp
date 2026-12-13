@@ -199,7 +199,7 @@ static struct LwmSlot* lwm_find(uint32_t addr){
     if(!addr) return nullptr;
     uint32_t h=(addr*2654435761u)&(LWM_HASH-1);
     for(uint32_t i=0;i<LWM_HASH;i++){ uint32_t idx=(h+i)&(LWM_HASH-1);
-        long cur=g_lwm[idx].addr;
+        long cur=__atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);   /* pairs with lwm_slot's publish */
         if((uint32_t)cur==addr) return &g_lwm[idx];
         if(cur==0) return nullptr; }
     return nullptr;
@@ -210,14 +210,19 @@ static LwmSlot* lwm_slot(uint32_t addr)
     uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
     for (uint32_t i = 0; i < LWM_HASH; i++) {
         uint32_t idx = (h + i) & (LWM_HASH - 1);
-        long cur = g_lwm[idx].addr;
+        /* Acquire: a slot seen with its address is seen with its count set (on arm64 a plain load lets the
+         * later read of cnt see the zeroed word). */
+        long cur = __atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);
         if ((uint32_t)cur == addr) return &g_lwm[idx];
         if (cur == 0) {
             while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
             LwmSlot* r = nullptr;
             if (g_lwm[idx].addr == 0) {
                 g_lwm[idx].cnt = 1;             /* free */
-                g_lwm[idx].addr = (long)addr;   /* publish AFTER init (x86 TSO: readers see init) */
+                /* Published after the count with a release store: lock-free readers load it with acquire. A plain
+                 * store was enough on x86 only; on arm64 a locker could see the address before cnt = 1 and sleep
+                 * in lwm_wait with nothing to wake it until a later unlock. */
+                __atomic_store_n(&g_lwm[idx].addr, (long)addr, __ATOMIC_RELEASE);
                 r = &g_lwm[idx];
             } else if ((uint32_t)g_lwm[idx].addr == addr) {
                 r = &g_lwm[idx];
