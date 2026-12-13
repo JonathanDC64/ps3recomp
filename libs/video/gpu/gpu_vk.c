@@ -514,6 +514,32 @@ static int phys_pick(gpu_vk_device* dd, const gpu_device_desc* desc)
  * The device, its features and feature bits
  * -------------------------------------------------------------------------*/
 
+/* The BC formats the textures use (gpu_vk_mem.c), on a device without textureCompressionBC: Vulkan's feature means
+ * every BC format, and without it each format is asked on its own, so a GPU may still sample these (some phones').
+ * All of them or none: otherwise BC1-3 are decoded on the CPU as they upload. RSX_BC_EACH=0: the feature alone. */
+static int bc_formats_each(VkPhysicalDevice p)
+{
+    const char* e = getenv("RSX_BC_EACH");
+    if (e && *e == '0') return 0;
+    static const VkFormat f[8] = {
+        VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK,
+        VK_FORMAT_BC2_SRGB_BLOCK,       VK_FORMAT_BC3_UNORM_BLOCK,     VK_FORMAT_BC3_SRGB_BLOCK,
+        VK_FORMAT_BC4_UNORM_BLOCK,      VK_FORMAT_BC5_UNORM_BLOCK,
+    };
+    const VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                      VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    int n = 0;
+    for (int i = 0; i < 8; i++) {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(p, f[i], &fp);
+        if ((fp.optimalTilingFeatures & want) == want) n++;
+    }
+    printf("[VK] no BC feature; the BC formats one by one: %d of 8 can be sampled (%s)\n", n,
+           n == 8 ? "used as they are" : "BC1-3 decoded on the CPU");
+    return n == 8;
+}
+
 static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t mask)
 {
     uint32_t n = 0;
@@ -899,7 +925,7 @@ static int device_make(gpu_vk_device* dd, const gpu_device_desc* desc, uint32_t 
     dd->has_depth_clamp = ff->depthClamp;
     dd->has_aniso = ff->samplerAnisotropy;
     dd->has_precise = ff->occlusionQueryPrecise;
-    dd->has_bc = ff->textureCompressionBC;
+    dd->has_bc = ff->textureCompressionBC || (!(mask & GPU_CAP_BC) && bc_formats_each(dd->phys));
     dd->has_independent_blend = ff->independentBlend;
     dd->has_dual_src = ff->dualSrcBlend;
     dd->has_mirror = f12.samplerMirrorClampToEdge;
