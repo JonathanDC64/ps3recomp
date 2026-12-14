@@ -1358,6 +1358,7 @@ static unsigned win_vk(SDL_Keycode c)
     case SDLK_BACKSLASH:    return 0xDC;   /* VK_OEM_5 */
     case SDLK_RIGHTBRACKET: return 0xDD;   /* VK_OEM_6 */
     case SDLK_APOSTROPHE:   return 0xDE;   /* VK_OEM_7 */
+    case SDLK_AC_BACK:      return 0xA6;   /* VK_BROWSER_BACK: Android's Back (the button or the gesture) */
     default:                return 0;
     }
 }
