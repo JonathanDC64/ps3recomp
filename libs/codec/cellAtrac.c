@@ -52,6 +52,11 @@
 #define AT3P_SAMPLES   2048
 #define AT3P_DELAY     0x170
 #define ATRAC_MAX_SLOTS 16
+/* Zero bytes kept after a track: the decoder's bit reader reads a few bytes past the frame it decodes (it expects
+ * FFmpeg's input padding, AV_INPUT_BUFFER_PADDING_SIZE in at3_standalone/compat.h), and the last frame ends the
+ * track. Without them a track whose block ends at a no-access page (Android puts a large block right before one)
+ * crashes when it reaches its end. */
+#define ATRAC_READ_PAD 32
 
 typedef struct {
     u32 channels, block_align;
@@ -262,10 +267,11 @@ s32 cellAtracSetDataAndGetMemSize(u32 pHandle, u32 pucBufferAddr, u32 uiReadByte
         return rc;
     }
     const u32 total = t.data_off + t.data_bytes;
-    u8* img = (u8*)malloc(total);
+    u8* img = (u8*)malloc((size_t)total + ATRAC_READ_PAD);
     if (!img) return (s32)CELL_ATRAC_ERROR_API_FAIL;
     const u32 have = uiReadByte < total ? uiReadByte : total;
     memcpy(img, file, have);
+    memset(img + total, 0, ATRAC_READ_PAD);
     slot_free(s);
     s->handle_ea = pHandle;
     s->img = img;
