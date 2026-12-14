@@ -35,7 +35,9 @@
  * the highest if there are several: RSX_FFX_VERSION=<name prefix> takes
  * another (4. tries FSR 4, which needs an RDNA 4 GPU). With RSX_FG
  * (rsxc_fg.inc) amd_fidelityfx_framegeneration_dx12.dll is loaded from the same
- * folder too, before the loader, and ffxConfigure is taken from it.
+ * folder too, before the loader, and ffxConfigure is taken from it. On Linux and
+ * the Mac the frame generation library's own calls serve its contexts
+ * (ffx_fg_calls): there is no loader there to hand them over.
  *
  * Where FSR cannot run (no DLLs, a version that is not there, the null
  * renderer, the context or a dispatch failing) RSX_AA=4 runs TAA instead (mode 3), with
@@ -137,10 +139,12 @@ typedef void* ffx_lib;
 #define FFX_DLL_UPSCALER "libamd_fidelityfx_upscaler_vk.dylib"
 #define FFX_DLL_LOADER   FFX_DLL_UPSCALER
 #define FFX_DLL_FRAMEGEN "libamd_fidelityfx_framegeneration_vk.dylib"
+#define FFX_OWN_CALLS    1   /* (each library has only its own providers: ffx_fg_calls) */
 #else
 #define FFX_DLL_UPSCALER "libamd_fidelityfx_upscaler_vk.so"
 #define FFX_DLL_LOADER   FFX_DLL_UPSCALER
 #define FFX_DLL_FRAMEGEN "libamd_fidelityfx_framegeneration_vk.so"
+#define FFX_OWN_CALLS    1
 #endif
 #define FFX_PATH_MAX     1024
 
@@ -156,6 +160,10 @@ static struct {
     PfnFfxConfigure      configure;           /* (RSX_FG's) */
     int                  fg_want;             /* RSX_FG: load the frame generation DLL too (rsxc_fg.inc) */
     ffx_lib              fg_dll;              /* it, or NULL when it was not there */
+    PfnFfxCreateContext  fg_create;           /* the calls a frame generation context takes (ffx_fg_calls) */
+    PfnFfxDestroyContext fg_destroy;
+    PfnFfxConfigure      fg_configure;
+    PfnFfxDispatch       fg_dispatch;
     char                 dir_u8[FFX_PATH_MAX * 3];   /* the DLLs' folder, as the lines say it */
     int                  last_reset;          /* the last run's reset and jitter offset, as FSR got them */
     float                last_jit[2];         /* (RSX_FG's prepare gets the same) */
@@ -371,6 +379,30 @@ static void ffx_fg_load(void)
     path[FFX_PATH_MAX - 1] = 0;
     s_ffx.fg_dll = ffx_lib_open(path);
 }
+
+/* The calls for a frame generation context, after ffx_load and ffx_fg_load: 1 when they are all there. AMD's
+ * loader (Windows) finds the frame generation DLL loaded and hands such a context to it, so its calls serve both.
+ * Ours (Linux, the Mac) have no loader: each library knows only its own providers, and the upscaler's answers a
+ * frame generation context with FFX_API_RETURN_NO_PROVIDER, so the frame generation library's own calls are
+ * taken. (The Vulkan renderer's: D3D12's is Windows only.) */
+#if defined(RC_FFX_VK)
+static int ffx_fg_calls(void)
+{
+#if defined(FFX_OWN_CALLS)
+    const ffx_lib l = s_ffx.fg_dll;
+    s_ffx.fg_create    = l ? (PfnFfxCreateContext)ffx_lib_sym(l, "ffxCreateContext") : NULL;
+    s_ffx.fg_destroy   = l ? (PfnFfxDestroyContext)ffx_lib_sym(l, "ffxDestroyContext") : NULL;
+    s_ffx.fg_configure = l ? (PfnFfxConfigure)ffx_lib_sym(l, "ffxConfigure") : NULL;
+    s_ffx.fg_dispatch  = l ? (PfnFfxDispatch)ffx_lib_sym(l, "ffxDispatch") : NULL;
+#else
+    s_ffx.fg_create    = s_ffx.create;
+    s_ffx.fg_destroy   = s_ffx.destroy;
+    s_ffx.fg_configure = s_ffx.configure;
+    s_ffx.fg_dispatch  = s_ffx.dispatch;
+#endif
+    return s_ffx.fg_create && s_ffx.fg_destroy && s_ffx.fg_configure && s_ffx.fg_dispatch;
+}
+#endif
 
 /* The DLLs, once: 1 when the four calls are there. */
 static int ffx_load(void)
