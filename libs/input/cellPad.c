@@ -2156,6 +2156,15 @@ static void pad_glyph_sample(PadGlyphSample* s)
     s->ry = hs->analog_ry;
     s->l2 = hs->trigger_l2;
     s->r2 = hs->trigger_r2;
+    /* The touch controls (merged into port 0 after this): a press too quick for the poll is in the latch. */
+    const uint32_t w = __atomic_load_n(&s_touch_buttons, __ATOMIC_ACQUIRE);
+    if (w & 0x80000000u) {
+        const uint64_t a = __atomic_load_n(&s_touch_axes, __ATOMIC_RELAXED);
+        s->touch_on = 1;
+        s->touch_buttons = (w | __atomic_load_n(&s_touch_latch, __ATOMIC_RELAXED)) & 0xFFFFu;
+        s->touch_far = pad_glyph_far_of((u8)a, (u8)(a >> 8), (u8)(a >> 16), (u8)(a >> 24), (u8)(a >> 32),
+                                        (u8)(a >> 40));
+    }
 }
 
 static void pad_glyph_update(PadGlyphSample* s)
