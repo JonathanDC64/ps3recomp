@@ -298,11 +298,13 @@ static void chain_drop(gpu_vk_device* dd, gpu_vk_swap* s)
 /* ---- step L1 ---- */
 /* Can an RGBA8 swap chain be a BGRA8 one with the frame blitted in: the
  * surface has BGRA8 images that take a copy, and the device blits between
- * the two. */
+ * the two. An RGBA8 swap chain is sRGB whatever colour space it had: when HDR
+ * goes off, the resize to RGBA8 comes before the colour space's change back
+ * (issue #952: the scRGB one still set, and no swap chain on a Mac). */
 static int shadow_ok(gpu_vk_device* dd, const gpu_vk_swap* s, const VkSurfaceCapabilitiesKHR* caps)
 {
     VkFormatProperties src, dst;
-    if (s->vkfmt != VK_FORMAT_R8G8B8A8_UNORM || s->cs != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+    if (s->vkfmt != VK_FORMAT_R8G8B8A8_UNORM ||
         !(caps->supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
         !surface_has(dd, s, VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR))
         return 0;
@@ -419,7 +421,12 @@ static int chain_make(gpu_vk_device* dd, gpu_vk_swap* s)
             s->colour_space = GPU_COLOR_SRGB;
             s->shadow = 1;
         } else {
-            printf("[VK] the window takes no swap chain of format %u\n", (unsigned)s->format);
+            static int said;
+            if (!said++) printf("[VK] the window takes no swap chain of format %u\n", (unsigned)s->format);
+            /* The old one goes too: its images went with chain_drop, so no
+             * acquire may be made on it (issue #952). */
+            if (s->sc) dd->vk.vkDestroySwapchainKHR(dd->device, s->sc, NULL);
+            s->sc = VK_NULL_HANDLE;
             return -1;
         }
     }
@@ -742,9 +749,10 @@ uint32_t gpu_vk_swap_acquire(gpu_device* d, gpu_swapchain sc, gpu_texture* image
         return (uint32_t)s->current;
     }
     if (s->surface_dead) return 0;   /* (step VC2: surface_again) */
-    if (!s->surface_lost && (s->recreate || !s->sc)) chain_again(dd, s);
+    /* (no images: a swap chain whose making failed part way, made again) */
+    if (!s->surface_lost && (s->recreate || !s->sc || !s->nimages)) chain_again(dd, s);
     if (s->surface_lost) surface_again(dd, s);
-    for (int tries = 0; s->sc && tries < 2; tries++) {
+    for (int tries = 0; s->sc && s->nimages && tries < 2; tries++) {
         const VkSemaphore sem = s->acquire_sem[s->next_sem - 1];
         uint32_t idx = 0;
         const VkResult r = dd->vk.vkAcquireNextImageKHR(dd->device, s->sc, 2000000000ull, sem, VK_NULL_HANDLE, &idx);

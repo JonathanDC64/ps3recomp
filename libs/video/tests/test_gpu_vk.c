@@ -1977,6 +1977,21 @@ static void test_swapchain(void)
             CHECK(t->width == (uint32_t)(cr.right - cr.left) && t->height == (uint32_t)(cr.bottom - cr.top));
         }
         CHECK(swap_frame(sc, grey, 1, 0) == 0);   /* acquire's image again, until the present */
+        /* HDR on and off as rsxcore does it (issue #952): off is the resize to
+         * RGBA8 first, the scRGB colour space still set, then sRGB. */
+        if (gpu_swap_hdr_offered(g_d, sc, GPU_COLOR_SCRGB)) {
+            gpu_wait_idle(g_d);
+            CHECK(gpu_swap_resize(g_d, sc, 96, 64, GPU_FORMAT_R16G16B16A16_FLOAT) == 0);
+            CHECK(gpu_swap_hdr(g_d, sc, GPU_COLOR_SCRGB, NULL) == 1);
+            CHECK(swap_frame(sc, grey, 1, 0) == 0);
+            gpu_wait_idle(g_d);
+            CHECK(gpu_swap_resize(g_d, sc, 96, 64, GPU_FORMAT_R8G8B8A8_UNORM) == 0);
+            gpu_texture img3;
+            gpu_swap_acquire(g_d, sc, &img3);
+            CHECK(GPU_VALID(img3));
+            CHECK(gpu_swap_hdr(g_d, sc, GPU_COLOR_SRGB, NULL) == 1);
+            CHECK(swap_frame(sc, grey, 1, 0) == 0);
+        }
         gpu_wait_idle(g_d);
         gpu_swap_destroy(g_d, sc);
         CHECK(!gpu_vk_slot_valid(&g_vk->tex_slots, img2.id));
