@@ -595,8 +595,8 @@ static unsigned win_vk(SDL_Keycode c)
     }
 }
 
-/* 1 once the overlay took a finger (WM_RSX_FINGER): it handles the touch screen itself, so SDL's mouse made from
- * touches is left out from then on. (The window thread only.) */
+/* 1 once the overlay took a finger (WM_RSX_FINGER), or said it would (RSX_FINGER_ASK): it handles the touch screen
+ * itself, so SDL's mouse made from touches is left out from then on. (The window thread only.) */
 static int s_fingers_own;
 
 /* Hands the overlay one message; 1 when it took it. */
@@ -605,6 +605,15 @@ static int win_overlay(unsigned msg, unsigned long long wp, long long lp)
     if (!s_overlay_on || !s_overlay.wndproc) return 0;
     long long r = 0;
     return s_overlay.wndproc(s_overlay.user, s_sdl_window, msg, wp, lp, &r);
+}
+
+/* 1 when SDL's mouse made from a touch is left out: the overlay takes the fingers. Until it has taken one it is asked
+ * (RSX_FINGER_ASK) before each such mouse event, as SDL queues a touch's mouse ahead of its finger: the first touch
+ * would otherwise reach it twice, a click and a finger. */
+static int win_touch_mouse_out(void)
+{
+    if (!s_fingers_own && win_overlay(WM_RSX_FINGER, 0xFFFFull | 3ull << 16 | RSX_FINGER_ASK, 0)) s_fingers_own = 1;
+    return s_fingers_own;
 }
 
 /* A position as Win32 packs it in a message's lParam (signed 16-bit x low, y high). */
@@ -668,7 +677,7 @@ static int win_overlay_event(const SDL_Event* e)
         return 0;
     }
     case SDL_EVENT_MOUSE_MOTION: {
-        if (!input || (s_fingers_own && e->motion.which == SDL_TOUCH_MOUSEID)) return 0;
+        if (!input || (e->motion.which == SDL_TOUCH_MOUSEID && win_touch_mouse_out())) return 0;
         win_overlay(WM_MOUSEMOVE, 0, win_pt((int)e->motion.x, (int)e->motion.y));
         const int dx = (int)e->motion.xrel, dy = (int)e->motion.yrel;   /* (SDL3: floats) */
         if (dx || dy) win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)dx, (long long)dy);
@@ -676,7 +685,7 @@ static int win_overlay_event(const SDL_Event* e)
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        if (!input || (s_fingers_own && e->button.which == SDL_TOUCH_MOUSEID)) return 0;
+        if (!input || (e->button.which == SDL_TOUCH_MOUSEID && win_touch_mouse_out())) return 0;
         const int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         unsigned msg;
         unsigned long long wp = 0;
