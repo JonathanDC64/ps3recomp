@@ -428,7 +428,7 @@ static int fgv_fsr_ready(void)
         return 0;
     }
     ffx_fg_load();
-    if (!s_ffx.fg_dll || !s_ffx.configure) {
+    if (!s_ffx.fg_dll || !ffx_fg_calls()) {
         s_fgv.dead = 1;
         printf("[FG] no FidelityFX frame generation library in %s: no frames made\n", s_ffx.dir_u8);
         return 0;
@@ -452,7 +452,7 @@ static void fgv_fsr_drop(void)
 {
     if (!s_fgv.fctx) return;
     wait_for_gpu();
-    s_ffx.destroy(&s_fgv.fctx, NULL);
+    s_ffx.fg_destroy(&s_fgv.fctx, NULL);
     s_fgv.fctx = NULL;
 }
 
@@ -500,7 +500,7 @@ static int fgv_fsr_context(void)
     bd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
     bd.deviceContext = *(const VkDeviceContext*)vdc;
     ffxContext ctx = NULL;
-    const ffxReturnCode_t rc = s_ffx.create(&ctx, &cd.header, NULL);
+    const ffxReturnCode_t rc = s_ffx.fg_create(&ctx, &cd.header, NULL);
     if (rc != FFX_API_RETURN_OK || !ctx) {
         printf("[FG] the frame generation context could not be made (code %u) for %ux%u, render size up to %ux%u\n",
                (unsigned)rc, dw, dh, mw, mh);
@@ -556,7 +556,7 @@ static int fgv_fsr_run(gpu_cmd* c, int k, const gpu_viewport* vp)
     cf.onlyPresentGenerated = false;
     cf.generationRect = rect;
     cf.frameID = s_fgv.fid;
-    ffxReturnCode_t rc = s_ffx.configure(&s_fgv.fctx, &cf.header);
+    ffxReturnCode_t rc = s_ffx.fg_configure(&s_fgv.fctx, &cf.header);
     if (rc != FFX_API_RETURN_OK) {
         if (s_fgv.said_cfg++ < 4) printf("[FG] configuring frame generation failed (code %u)\n", (unsigned)rc);
         return 0;
@@ -594,7 +594,7 @@ static int fgv_fsr_run(gpu_cmd* c, int k, const gpu_viewport* vp)
     memcpy(pd.cameraForward, s_fgv.fin.fwd, sizeof pd.cameraForward);
     memcpy(pd.cameraRight, s_fgv.fin.right, sizeof pd.cameraRight);
     memcpy(pd.cameraUp, s_fgv.fin.up, sizeof pd.cameraUp);
-    rc = s_ffx.dispatch(&s_fgv.fctx, &pd.header);
+    rc = s_ffx.fg_dispatch(&s_fgv.fctx, &pd.header);
     if (rc != FFX_API_RETURN_OK) {
         if (s_fgv.said_prep++ < 4) printf("[FG] the prepare dispatch failed (code %u): no frame made\n", (unsigned)rc);
         return 0;
@@ -618,7 +618,7 @@ static int fgv_fsr_run(gpu_cmd* c, int k, const gpu_viewport* vp)
     gd.minMaxLuminance[1] = !s_hdr.active ? 1000.0f : s_hdr.pq ? hdr_peak_nits() : hdr_peak_nits() * 80.0f / hdr_unit_nits();
     gd.generationRect = rect;
     gd.frameID = s_fgv.fid;
-    rc = s_ffx.dispatch(&s_fgv.fctx, &gd.header);
+    rc = s_ffx.fg_dispatch(&s_fgv.fctx, &gd.header);
     if (rc != FFX_API_RETURN_OK) {
         if (s_fgv.fails++ < 4) printf("[FG] the frame generation dispatch failed (code %u)\n", (unsigned)rc);
         return 0;
@@ -1844,7 +1844,7 @@ static void fg_stop(void)
     fgv_rf_off();
     if (s_fgv.feat && s_fgv.release) s_fgv.release();
     s_fgv.feat = 0;
-    if (s_fgv.fctx && s_ffx.destroy) s_ffx.destroy(&s_fgv.fctx, NULL);   /* (before AMD's files go) */
+    if (s_fgv.fctx && s_ffx.fg_destroy) s_ffx.fg_destroy(&s_fgv.fctx, NULL);   /* (before AMD's files go) */
     s_fgv.fctx = NULL;
     s_fgv.fsr_ok = 0;
     s_fgv.cxfail = 0;
