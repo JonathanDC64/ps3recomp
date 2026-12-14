@@ -51,12 +51,9 @@ void spu_lockline_unlock_ea(uint32_t ea, uint32_t len);
 /* Read one line without the lock: begin returns 0 when the stripe is held
  * (take the lock instead), and _ok after the copy says whether no writer took
  * the stripe since begin -- if not, the copy may be torn: redo it locked. Only
- * for a line marked reserved before the copy (every store to one takes the
- * stripe). _wait waits, reading only, until no writer holds the stripe: a
- * reader that found it held or moved can try again without the lock. */
+ * for a line already marked reserved (every store to one takes the stripe). */
 int spu_lockline_read_begin(uint32_t ea, long* seq);
 int spu_lockline_read_ok(uint32_t ea, long seq);
-void spu_lockline_read_wait(uint32_t ea);
 /* _ok for a reader that set no reservation between begin and the copy: the
  * same check without the StoreLoad fence _ok needs to publish one. */
 int spu_lockline_read_same(uint32_t ea, long seq);
