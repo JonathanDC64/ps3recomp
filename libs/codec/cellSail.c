@@ -570,6 +570,14 @@ s32 cellSailPlayerStop(CellSailPlayerHandle handle, u64 userParam)
     return CELL_OK;
 }
 
+/* cellSail.h. */
+int cellSail_host_playing(void)
+{
+    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++)
+        if (s_sail_players[i].in_use && s_sail_players[i].playing) return 1;
+    return 0;
+}
+
 s32 cellSailPlayerSetPaused(CellSailPlayerHandle handle, s32 paused)
 {
     const int _sp = sail_player_slot((u32)handle);

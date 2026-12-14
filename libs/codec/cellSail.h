@@ -190,6 +190,10 @@ s32 cellSailSoundAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg);
 s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
                                      CellSailMemAllocatorFuncs* pFuncs);
 
+/* 1 while a movie plays: a player started and its stream has not ended, stopped or closed. Any thread; for the
+ * host's own overlays (touch controls that step aside for a movie). */
+int cellSail_host_playing(void);
+
 #ifdef __cplusplus
 }
 #endif
