@@ -21,3 +21,4 @@ b4c501b2538a81a91e9165c00635757fa21b0c13 ported PS3_LOCAL_MB: the GPU write-back
 b85e0eec65febc84d05e5a27be6951fdb847e39b n/a mouse positions in pixels on a scaled SDL window: the core window (rsxc_window.inc, win_pt) already scaled them, in the same pull request
 9816ff6a50899aede54b007f8c2e46acc48a8e0d ported the vertex jobs' claim reads `next` with acquire, in rsxc_vertex.inc too, in the same pull request
 8fbc824f7aee0abf361a0e5fadd7a1f5471ed454 ported the per-frame wait columns (WAIT_PROF) in the frame log, in rsxc_diag.inc too, in the same pull request
+6bbd5a55ce8638b6f7d7c2fb17bb991160cec77f ported Android's Back key (SDLK_AC_BACK to VK_BROWSER_BACK) in win_vk, in rsxc_window.inc too, in the same commit
