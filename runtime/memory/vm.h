@@ -187,6 +187,31 @@ static inline uint32_t vm_host_page_size(void)
 #endif
 }
 
+/* Nonzero while a renderer keeps guest pages protected until their first touch
+ * (rsxcore's RSX_WB_LAZY: a render target's write-back, stored by its fault
+ * handler). Code faults there and the handler fills the page, but a kernel
+ * copy (fread/fwrite into or out of guest memory) does not fault -- it fails --
+ * so host I/O touches its buffer first while this is set (vm_touch_host). */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern volatile int32_t vm_guarded_pages;   /* vm_local.c */
+#ifdef __cplusplus
+}
+#endif
+
+/* Read a byte of every host page of [p, p+n), so a guarded page faults here,
+ * in user mode, where its handler can fill it. Nothing while none is guarded. */
+static inline void vm_touch_host(const void* p, uint64_t n)
+{
+    if (!vm_guarded_pages || !p || !n) return;
+    const volatile uint8_t* b = (const volatile uint8_t*)p;
+    const uint64_t pg = vm_host_page_size();
+    (void)b[0];
+    for (uint64_t o = pg - ((uintptr_t)b & (pg - 1u)); o < n; o += pg) (void)b[o];
+    (void)b[n - 1];
+}
+
 /* Align a value up to `align` (must be power of 2) */
 #define VM_ALIGN_UP(val, align) (((val) + (align) - 1) & ~((align) - 1))
 
@@ -197,6 +222,19 @@ static inline uint32_t vm_host_page_size(void)
  *   host_ptr = vm_base + guest_addr
  * -----------------------------------------------------------------------*/
 extern uint8_t* vm_base;
+
+/* vm_touch_host for guest range [addr, addr+n): its part in RSX local memory
+ * (the only memory guarded) is touched. Before anything sets those pages'
+ * protection, which would open a guarded page unfilled. */
+static inline void vm_touch_guarded(uint32_t addr, uint64_t n)
+{
+    if (!vm_guarded_pages || !n) return;
+    const uint64_t lo = vm_rsx_local_base(), hi = lo + vm_rsx_local_size();
+    uint64_t a = addr, e = (uint64_t)addr + n;
+    if (a < lo) a = lo;
+    if (e > hi) e = hi;
+    if (a < e) vm_touch_host(vm_base + a, e - a);
+}
 
 #ifndef _WIN32
 /* mprotect over the host pages covering [addr, addr+size). */
@@ -360,6 +398,7 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
     if (!VM_READY) return CELL_EFAULT;
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    vm_touch_guarded(addr, size);
 
 #ifdef _WIN32
     if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
@@ -376,6 +415,7 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
 {
     if (!VM_READY) return CELL_EFAULT;
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    vm_touch_guarded(addr, size);
 
 #ifdef _WIN32
     DWORD prot = PAGE_NOACCESS;

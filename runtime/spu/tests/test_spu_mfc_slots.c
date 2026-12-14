@@ -283,6 +283,7 @@ int  sys_event_queue_receive_host(uint32_t q, sys_event_t* ev, unsigned ms)
 }
 void ppu_guard_page_rearm(uint32_t ea, int noaccess)   { (void)ea; (void)noaccess; }
 uint32_t spu_thread_bound_queue(uint32_t tid, uint32_t n) { (void)tid; (void)n; return 0; }
+int ps3_host_raise_current(int level)              { (void)level; return 0; }   /* (spu_async_pool.c) */
 void spurs_pm_build_context(spu_context* c, uint32_t a, uint32_t b, uint32_t d)
 {
     (void)c; (void)a; (void)b; (void)d;

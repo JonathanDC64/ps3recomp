@@ -22,6 +22,7 @@ static int test_statvfs(const char* path, struct statvfs* out)
 #define statvfs(path, out) test_statvfs(path, out)
 #include "../cellGame.c"
 uint8_t* vm_base;
+const char* ppu_vfs_root;   /* (content_root's fallback; unused once the content path is set) */
 uint32_t ppu_vm_size;
 int g_resv_store_active;
 uint32_t g_ww_lo, g_ww_hi;

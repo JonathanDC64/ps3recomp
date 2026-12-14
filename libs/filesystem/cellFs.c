@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+#include "../../runtime/memory/vm.h"        /* vm_touch_guarded */
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros that expand
  * to st_atim.tv_sec etc.  They collide with the identically named members of the
@@ -503,6 +504,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * which made this look handled -- but the file contents were being read
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
+        vm_touch_guarded((uint32_t)(uintptr_t)buf, nbytes);   /* a guarded page fills before the kernel writes it */
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
     }
 
@@ -540,6 +542,7 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
     u64 bytes_written = 0;
 
     if (s_files[fd].host_fp) {
+        vm_touch_guarded((uint32_t)(uintptr_t)buf, nbytes);
         bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, s_files[fd].host_fp);
         fflush(s_files[fd].host_fp);
     }

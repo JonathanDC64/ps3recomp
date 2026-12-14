@@ -365,7 +365,7 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
  * frame clock instead of no clock at all. A Mac built with the portable
  * renderer goes through its route switch too (rsx_out.c has it there with the
  * Vulkan backend alone). */
-#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || (defined(__APPLE__) && defined(PS3RECOMP_RSX_HAL))
+#if defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || ((defined(__APPLE__) || defined(__ANDROID__)) && defined(PS3RECOMP_RSX_HAL))
 #if defined(PS3RECOMP_RSX_HAL)
 /* Built with the portable renderer: the route switch picks the new path (its
  * D3D12 the default on Windows) or the legacy renderer at run time
@@ -572,6 +572,25 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
     }
 }
 
+/* PPU_TRACE_AT=<s>[,<len>]: the debug console's `trace` where there is no console (a phone): <s> seconds after
+ * the boot, every guest syscall and HLE call, with the RSX and SPU marks, for <len> seconds (default 4), written
+ * to PPU_TRACE_FILE (default trace.txt in the working directory). Diagnostic only. */
+static DWORD WINAPI trace_at_thread(LPVOID)
+{
+    unsigned at = 0, len = 4;
+    sscanf(getenv("PPU_TRACE_AT"), "%u,%u", &at, &len);
+    const char* path = getenv("PPU_TRACE_FILE");
+    if (!path || !*path) path = "trace.txt";
+    Sleep(at * 1000u);
+    g_rsx_trace_mark = ppu_trace_mark;
+    g_spu_trace_mark = ppu_trace_mark;
+    const int n = ppu_trace_run(len ? len : 4, path);
+    g_rsx_trace_mark = nullptr;
+    g_spu_trace_mark = nullptr;
+    fprintf(stderr, "[trace] PPU_TRACE_AT: %d records -> %s\n", n, path);
+    return 0;
+}
+
 extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
 
 /* GCM_VBLANK_THREAD (default 1): vblanks come from a thread of their own,
@@ -721,6 +740,14 @@ static DWORD WINAPI vblank_ticker(LPVOID)
 #elif defined(__APPLE__)
     pthread_setname_np("RSX");
 #endif
+    /* RSX_FAST_CPUS: on a CPU with big and little cores (a phone), this thread, which walks the FIFO and
+     * renders, kept off the little ones (plat_thread_fast_cpus). Threads it starts go back to every CPU
+     * (plat_fast_keep). 0 = the system places it. */
+    {
+        const int fast = ps3_env_int("RSX_FAST_CPUS", 0);
+        const int n = fast > 0 ? plat_thread_fast_cpus() : 0;
+        if (n) fprintf(stderr, "[RSX] the RSX thread kept on the %d fastest CPUs (RSX_FAST_CPUS=%d)\n", n, fast);
+    }
     /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
      * gave cellGame, else a neutral name. It used to fall back to a specific
      * other title, so every port announced itself as that game. */
@@ -752,6 +779,11 @@ static DWORD WINAPI vblank_ticker(LPVOID)
         rsx_ok = (rsx_backend_init(rsx_w, rsx_h, _title) == 0);
     }
     fprintf(stderr, "[rsx] backend init %s\n", rsx_ok ? "OK -- window open" : "FAILED");
+#if defined(__ANDROID__)
+    /* The app's progress screen waits for the renderer's hold, which a renderer that did not start never sets: it
+     * says the game could not start, and why, instead (plat.h). */
+    if (!rsx_ok) plat_android_hold_set(3, 0, 0);
+#endif
     /* RSX_CORE: this thread, which runs the FIFO and draws, alone on one CPU
      * of a core, and the rest of the process off that core, its second
      * hardware thread included (plat_core_reserve). 1: on; auto: only with
@@ -911,6 +943,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
              * 30 fps game, or through a hitch). */
             if (!s_rsx_live) rsx_backend_idle();
         }
+        /* (PPU_FAST_CPUS: the threads the main thread starts get every CPU
+         * again; a quick check unless the thread count changed) */
+        static unsigned fast_pass;
+        if (!(++fast_pass & 15u)) plat_fast_keep();
         if (core_on) {
             if (!(++core_pass & 255u)) plat_core_keep();
         } else if (core_mode && cellGcm_flip_request_count()) {
@@ -2162,7 +2198,7 @@ extern "C" volatile long g_rsx_prof_toggle;
 extern "C" void rsx_prof_begin(const char* prefix);
 extern "C" int  rsx_prof_end(char* digest, size_t cap);
 extern "C" void rsx_prof_title(const char* note);
-#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || defined(__APPLE__))
+#if defined(PS3RECOMP_RSX_HAL) && (defined(_WIN32) || defined(PS3RECOMP_RSX_D3D12_VKD3D) || defined(__APPLE__) || defined(__ANDROID__))
 /* Built with the portable renderer: the session is the picked renderer's. */
 #  define rsx_prof_begin rsx_out_prof_begin
 #  define rsx_prof_end   rsx_out_prof_end
@@ -2735,6 +2771,26 @@ static void start_test_stops(void)
 static int boot_main(int argc, char** argv);
 int main(int argc, char** argv) { return plat_main(boot_main, argc, argv); }
 static int boot_main(int argc, char** argv)
+#elif defined(__ANDROID__)
+/* The host is libmain.so: SDL's Java glue calls SDL_main on a Java thread (docs/200). The log and the folders'
+ * defaults come first; the game's ELF is DES_ANDROID_ELF when no argument names one; then the body goes to a thread
+ * with a big stack (plat.h, plat_main). */
+static int boot_main(int argc, char** argv);
+extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char** argv)
+{
+    plat_android_start();
+    static char* args[3];
+    const char* elf = getenv("DES_ANDROID_ELF");
+    if (argc <= 1 && elf && *elf) {
+        args[0] = argc > 0 ? argv[0] : (char*)"libmain.so";
+        args[1] = (char*)elf;
+        args[2] = NULL;
+        argc = 2;
+        argv = args;
+    }
+    return plat_main(boot_main, argc, argv);
+}
+static int boot_main(int argc, char** argv)
 #else
 int main(int argc, char** argv)
 #endif
@@ -2936,6 +2992,7 @@ int main(int argc, char** argv)
     if (vblank_thread_on()) CreateThread(NULL, 1u * 1024 * 1024, vblank_clock, NULL, 0, NULL);
     if (getenv("PS3_GUEST_PROF"))
         CreateThread(NULL, 0, guest_prof_thread, NULL, 0, NULL);
+    if (getenv("PPU_TRACE_AT")) CreateThread(NULL, 0, trace_at_thread, NULL, 0, NULL);
 #ifdef _WIN32
     CreateThread(NULL, 0, hang_watchdog, NULL, 0, NULL);
     CreateThread(NULL, 0, profile_thread, NULL, 0, NULL);   /* F11 profile sessions */

@@ -12,6 +12,7 @@
 
 #include <stdlib.h>
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/wait_prof.h"
 #include "spu_coherency.h"
 #include "../platform/plat.h"   /* PLAT_THREAD_LOCAL */
 
@@ -108,16 +109,24 @@ static SPU_LL_INLINE long spu_ll_held(volatile long* l)
 #define SPU_LL_NSTRIPE 64
 static SPU_COH_LINE(volatile long) g_ll[SPU_LL_NSTRIPE];
 
-/* Threads asleep until a stripe's word moves (spu_lockline_poll_park), counted
- * per stripe: a give that sees a count wakes them. The sleep is the OS's wait
- * on an address (Windows; the futex on Linux and Android), and it also ends
- * after 1 ms. Elsewhere nothing sleeps. */
+/* SPU_LL_SLEEP=<n> (read at the first wait for a held stripe; 0, the default,
+ * keeps the spin): a waiter that has spun n pauses sleeps until the holder
+ * gives the stripe back, instead of spinning on with a yield every 4096.
+ * Where more threads want to run than there are cores (phones, 4-thread
+ * CPUs), a holder the system has taken off its core waits for one while the
+ * waiters spin on the cores it needs. Each stripe counts its sleepers, and a
+ * give that sees any wakes them; the wait also ends after 1 ms. The sleep is
+ * the OS's wait on an address (Windows, and the futex on Linux and Android);
+ * elsewhere the knob changes nothing. */
 static SPU_COH_LINE(volatile long) g_ll_w[SPU_LL_NSTRIPE];
+static int s_ll_sleep = -1;   /* pauses before a sleep; 0 off */
 #if defined(_MSC_VER)
 #pragma comment(lib, "synchronization.lib")   /* WaitOnAddress */
 #define SPU_LL_CAN_SLEEP 1
 static void spu_ll_os_wait(volatile long* l, long v) { WaitOnAddress(l, &v, sizeof v, 1); }
 static void spu_ll_os_wake(volatile long* l) { WakeByAddressAll((PVOID)l); }
+static long spu_ll_w_add(volatile long* w, long d) { return _InterlockedExchangeAdd(w, d); }
+static long spu_ll_load_sc(volatile long* l) { return *l; }   /* (x64: after a locked add, in order) */
 #elif defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -135,12 +144,23 @@ static void spu_ll_os_wake(volatile long* l)
 {
     syscall(SYS_futex, (int*)l, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
+static long spu_ll_w_add(volatile long* w, long d) { return __atomic_fetch_add(w, d, __ATOMIC_SEQ_CST); }
+static long spu_ll_load_sc(volatile long* l) { return __atomic_load_n(l, __ATOMIC_SEQ_CST); }
 #else
 #define SPU_LL_CAN_SLEEP 0
 #endif
-/* Give stripe i back, and wake its sleepers. The count is read after the give
- * (both sequentially consistent): a sleeper counted before the give is woken,
- * and one counted after it finds the word moved and does not sleep. */
+#if SPU_LL_CAN_SLEEP
+/* Counted, then the stripe read again: a give after the count sees it and
+ * wakes; one before it changed the word, and the wait returns at once. */
+static SPU_LL_NOINLINE void spu_ll_sleep(unsigned i, volatile long* l)
+{
+    spu_ll_w_add(&g_ll_w[i].v, 1);
+    const long v = spu_ll_load_sc(l);
+    if (v & 1) spu_ll_os_wait(l, v);
+    spu_ll_w_add(&g_ll_w[i].v, -1);
+}
+#endif
+/* Give stripe i back, and wake its sleepers. */
 static SPU_LL_INLINE void spu_ll_release(unsigned i)
 {
     spu_ll_give(&g_ll[i].v);
@@ -228,6 +248,7 @@ static SPU_LL_NOINLINE void spu_ll_acquire_wait(unsigned i, int s_st)
     volatile long* l = &g_ll[i].v;
     unsigned spins = 0;
     int contended = 0;
+    int64_t wp0 = 0;   /* WAIT_PROF: when the first take failed */
 #if SPU_LL_STATS
     unsigned long holder = 0;
     LARGE_INTEGER w0 = {0};
@@ -241,12 +262,25 @@ static SPU_LL_NOINLINE void spu_ll_acquire_wait(unsigned i, int s_st)
 #if SPU_LL_STATS
         if (!contended && s_st) { holder = g_lockline_holder_line.v; QueryPerformanceCounter(&w0); }
 #endif
+        if (!contended && wp_on()) wp0 = wait_prof_now();
+        if (!contended && s_ll_sleep < 0) s_ll_sleep = ps3_env_int("SPU_LL_SLEEP", 0);
         contended = 1;
+#if SPU_LL_CAN_SLEEP
+        unsigned before_sleep = 0;
+#endif
         do {
             spu_ll_pause();
+#if SPU_LL_CAN_SLEEP
+            if (s_ll_sleep > 0 && ++before_sleep >= (unsigned)s_ll_sleep) {
+                before_sleep = 0;
+                spu_ll_sleep(i, l);
+                continue;
+            }
+#endif
             if (++spins >= 4096) { spins = 0; spu_ll_yield(); }
         } while (spu_ll_held(l));
     }
+    if (wp0) wait_prof_add(WP_LL, wp0);
 #if SPU_LL_STATS
     if (s_st) {
         unsigned long long wait = 0;

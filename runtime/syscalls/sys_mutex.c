@@ -5,6 +5,7 @@
 #include "sys_mutex.h"
 #include "../platform/darwin_compat.h"
 #include "sys_timer.h"   /* lv2_usec_deadline: sub-ms timed waits */
+#include "ps3emu/wait_prof.h"
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdio.h>
@@ -270,10 +271,17 @@ int64_t sys_mutex_lock(ppu_context* ctx)
     }
 
     { extern void thrdiag_wait(const char*, uint32_t); thrdiag_wait("mutex", mutex_id); }
+    int64_t wp0 = 0;   /* WAIT_PROF: when this lock began to wait */
 #ifdef _WIN32
     if (timeout_us == 0) {
         /* Infinite wait */
-        EnterCriticalSection(&m->cs);
+        if (wp_on() && !TryEnterCriticalSection(&m->cs)) {
+            wp0 = wait_prof_now();
+            EnterCriticalSection(&m->cs);
+            wait_prof_add(WP_MUTEX, wp0);
+        } else if (!wp_on()) {
+            EnterCriticalSection(&m->cs);
+        }
         { extern void thrdiag_wake(void); thrdiag_wake(); }
     } else {
         /* Timed lock via TryEnterCriticalSection to a QPC deadline. The old
@@ -285,16 +293,26 @@ int64_t sys_mutex_lock(ppu_context* ctx)
          * acquire, so there's no separate signal to miss between polls. */
         int64_t deadline = lv2_usec_deadline(timeout_us);
         while (!TryEnterCriticalSection(&m->cs)) {
+            if (!wp0 && wp_on()) wp0 = wait_prof_now();
             if (lv2_deadline_passed(deadline)) {
+                if (wp0) wait_prof_add(WP_MUTEX, wp0);
                 return (int64_t)(int32_t)CELL_ETIMEDOUT;
             }
             if (timeout_us < 1000) SwitchToThread();
             else                   Sleep(1);
         }
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     }
 #else
-    if (timeout_us == 0) {
+    int wp_got = 0;
+    if (wp_on()) {
+        wp_got = pthread_mutex_trylock(&m->mtx) == 0;
+        if (!wp_got) wp0 = wait_prof_now();
+    }
+    if (wp_got) {
+    } else if (timeout_us == 0) {
         pthread_mutex_lock(&m->mtx);
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
@@ -305,6 +323,7 @@ int64_t sys_mutex_lock(ppu_context* ctx)
             ts.tv_nsec -= 1000000000L;
         }
         int rc = pthread_mutex_timedlock(&m->mtx, &ts);
+        if (wp0) wait_prof_add(WP_MUTEX, wp0);
         if (rc == ETIMEDOUT) {
             return (int64_t)(int32_t)CELL_ETIMEDOUT;
         }

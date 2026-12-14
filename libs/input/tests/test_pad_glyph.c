@@ -103,5 +103,35 @@ int main(void) {
     s.keys_fresh = 1;
     assert(pad_glyph_step(&st, &s) == PAD_GLYPH_KEYBOARD);
     puts("PASS: no pad: the keyboard once a key is pressed");
+
+    /* The touch controls (Android): PlayStation with no pad, before anything is used and once they are pressed. */
+    memset(&st, 0, sizeof st);
+    s = rest(PAD_GLYPH_NONE);
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_KEYBOARD);   /* the first poll, before the controls show */
+    s.touch_on = 1;
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_PLAYSTATION);
+    s = rest(PAD_GLYPH_XBOX);   /* a pad plugged in, not used yet: still a guess, so its kind */
+    s.touch_on = 1;
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_XBOX);
+    s.touch_buttons = CROSS;
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_PLAYSTATION);
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_PLAYSTATION);   /* held: nothing new */
+    s.pad_buttons = CIRCLE;
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_XBOX);
+    s.touch_far = 1u << 0;   /* the touch stick pushed past half way */
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_PLAYSTATION);
+    s.touch_buttons = 0;
+    s.touch_far = 0;
+    s.keys_fresh = 1;
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_KEYBOARD);
+    puts("PASS: the touch controls: PlayStation, before anything is used and once pressed");
+
+    /* The desktop's first guess does not follow a pad plugged in later (no touch controls). */
+    memset(&st, 0, sizeof st);
+    s = rest(PAD_GLYPH_NONE);
+    pad_glyph_step(&st, &s);
+    s = rest(PAD_GLYPH_PLAYSTATION);
+    assert(pad_glyph_step(&st, &s) == PAD_GLYPH_KEYBOARD);
+    puts("PASS: without the touch controls the first guess stays");
     return 0;
 }

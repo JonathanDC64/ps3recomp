@@ -13,6 +13,7 @@
 #include "ps3emu/ppu_lift.h"   /* ppu_context */
 #include "ps3emu/nid.h"     /* ps3_compute_nid */
 #include "ps3emu/ps3_net.h" /* ps3_net_online */
+#include "ps3emu/wait_prof.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -198,7 +199,7 @@ static struct LwmSlot* lwm_find(uint32_t addr){
     if(!addr) return nullptr;
     uint32_t h=(addr*2654435761u)&(LWM_HASH-1);
     for(uint32_t i=0;i<LWM_HASH;i++){ uint32_t idx=(h+i)&(LWM_HASH-1);
-        long cur=g_lwm[idx].addr;
+        long cur=__atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);   /* pairs with lwm_slot's publish */
         if((uint32_t)cur==addr) return &g_lwm[idx];
         if(cur==0) return nullptr; }
     return nullptr;
@@ -209,14 +210,19 @@ static LwmSlot* lwm_slot(uint32_t addr)
     uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
     for (uint32_t i = 0; i < LWM_HASH; i++) {
         uint32_t idx = (h + i) & (LWM_HASH - 1);
-        long cur = g_lwm[idx].addr;
+        /* Acquire: a slot seen with its address is seen with its count set (on arm64 a plain load lets the
+         * later read of cnt see the zeroed word). */
+        long cur = __atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);
         if ((uint32_t)cur == addr) return &g_lwm[idx];
         if (cur == 0) {
             while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
             LwmSlot* r = nullptr;
             if (g_lwm[idx].addr == 0) {
                 g_lwm[idx].cnt = 1;             /* free */
-                g_lwm[idx].addr = (long)addr;   /* publish AFTER init (x86 TSO: readers see init) */
+                /* Published after the count with a release store: lock-free readers load it with acquire. A plain
+                 * store was enough on x86 only; on arm64 a locker could see the address before cnt = 1 and sleep
+                 * in lwm_wait with nothing to wake it until a later unlock. */
+                __atomic_store_n(&g_lwm[idx].addr, (long)addr, __ATOMIC_RELEASE);
                 r = &g_lwm[idx];
             } else if ((uint32_t)g_lwm[idx].addr == addr) {
                 r = &g_lwm[idx];
@@ -266,7 +272,10 @@ static void sys_lwmutex_lock(ppu_context* ctx)
             long long _blk_start = lwm_trace() ? lwm_now_us() : 0;
             DWORD ms = INFINITE;
             if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
-            if (!lwm_wait(s, ms, lwm_fifo(lwm))) {             /* honor the timeout: ETIMEDOUT, no acquire */
+            const int64_t wp0 = wp_on() ? wait_prof_now() : 0;
+            const int got = lwm_wait(s, ms, lwm_fifo(lwm));
+            if (wp0) wait_prof_add(WP_MUTEX, wp0);
+            if (!got) {             /* honor the timeout: ETIMEDOUT, no acquire */
                 if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
                     (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;
@@ -385,8 +394,10 @@ static void sys_lwcond_wait(ppu_context* ctx)
         vm_write32(lwmutex + LWM_RECUR, 0);
         vm_write32(lwmutex + LWM_OWNER, 0);
         lwm_release(s, lwm_fifo(lwmutex));
+        const int64_t wp0 = wp_on() ? wait_prof_now() : 0;
         Sleep(1);
         lwm_wait(s, INFINITE, lwm_fifo(lwmutex));
+        if (wp0) wait_prof_add(WP_COND, wp0);
         vm_write32(lwmutex + LWM_OWNER, own);
         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
     }

@@ -602,7 +602,7 @@ jobs:
       - name: Run the PPU/SPU lock-line coherence tests
         run: |
           clang -std=gnu17 -I include -I runtime/spu \
-                -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c
+                -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c runtime/diag/wait_prof.c
           /tmp/test_spu_coherency
 
       # The other writer: an SPU. Five SPURS kernels share one management line,
@@ -619,7 +619,7 @@ jobs:
             runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
             runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_lockline_peer
 
@@ -637,7 +637,7 @@ jobs:
             runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
             runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_taskset_wake
 
@@ -663,7 +663,7 @@ jobs:
             runtime/spu/spu_interp.c runtime/spu/spu_lifted_thread.c \
             runtime/syscalls/spu_fallback.c runtime/syscalls/sdk_version_weak.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_lifted_start
 
@@ -686,7 +686,7 @@ jobs:
             runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
             runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_mfc_slots
 

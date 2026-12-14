@@ -86,7 +86,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 }
                 dr->tex_slot = -1;
                 dr->vs_idx = vp_get_vs(st);
-                dr->fetch = 0; dr->fdesc = 0;
+                dr->fetch = 0; dr->fdesc = 0; dr->vlay = 0;
                 dr->is_clear = 0;
                 /* Records are reused frame to frame without a reset: a slot that
                  * held a depth clear kept its Z/S flags, and a soft-particle draw in
@@ -217,7 +217,7 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
             }
             dr->tex_slot = -1;
             dr->vs_idx = vp_get_vs(st);
-            dr->fetch = 0; dr->fdesc = 0;
+            dr->fetch = 0; dr->fdesc = 0; dr->vlay = 0;
             dr->is_clear = 0;
             dr->clr_flags = 0;
             dr->blend = st ? st->blend_enable : 1;
@@ -362,6 +362,8 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
             if (mpv && mpv->fetch == (u32)fetch && mpv->fdesc == s_up_fdesc) {
                 mpv->index_count  += (u32)ni;
                 mpv->vertex_count += (u32)ni;
+                if (mpv->vlay != s_up_vlay) mpv->vlay = 0;   /* (RSX_VRAW: same records, same layout) */
+                if (s_up_vlo < mpv->vlo) mpv->vlo = s_up_vlo;
                 return;
             }
             emitted = (u32)ni; rec = 0;
@@ -454,6 +456,8 @@ static void d3d12_draw_indexed(void* ud, u32 primitive, u32 first, u32 count)
         dr->vs_idx = fetch ? vp_get_vs_fetch(st)
                            : vp_get_vs(st);
         dr->fetch = (u32)fetch; dr->fdesc = fetch ? s_up_fdesc : 0;
+        dr->vlay = fetch ? s_up_vlay : 0; dr->vmask = 0; dr->vlo = s_up_vlo;
+        if (dr->vlay) memcpy(dr->vx, s_up_vx, sizeof dr->vx);
         dr->is_clear = 0;
         dr->clr_flags = 0;
         dr->blend = st ? st->blend_enable : 1;

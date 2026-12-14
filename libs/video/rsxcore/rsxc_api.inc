@@ -162,6 +162,7 @@ static void rc_backend_shutdown(void)
 static void rc_release_device(void)
 {
     fg_stop();   /* (RSX_FG: its contexts and AMD's swap chain first; nothing without it) */
+    tex_heaps_ahead_stop();   /* (RSX_TEX_HEAPS_AHEAD: no heap made on a device going) */
     /* Release D3D12 resources */
     /* The write-back's buffer over guest memory (the GPU layer's, step C5b)
      * goes here, as today, while guest memory is there; the GPU is idle. */

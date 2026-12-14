@@ -533,7 +533,7 @@ static uint64_t kept_key(const gpu_pipeline_desc* desc, const uint64_t code[3])
     gpu_pipeline_desc k;
     memcpy(&k, desc, sizeof k);
     k.vs.id = k.gs.id = k.ps.id = 0;
-    uint64_t h = fnv_more(1469598103934665603ull, &k, sizeof k);
+    uint64_t h = fnv_more(1469598103934665603ull, &k, gpu_pipeline_desc_name_bytes(&k));
     h = fnv_more(h, code, 3 * sizeof code[0]);
     return h ? h : 1u;
 }
@@ -589,6 +589,7 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     VkPipelineCache cache;
     uint32_t vs_in = ~0u, ps_out = 0, ps_st = 0, ps_nwords = 0;   /* (step VC1) */
     const uint32_t* ps_words = NULL;
+    uint32_t vs_st = 0;   /* (RSX_VRAW: the vertex shader's specialization) */
     uint64_t code[3] = {0, 0, 0};   /* (kept_key) */
     memset(st, 0, sizeof st);
     gpu_vk_lock(&dd->lock);
@@ -605,7 +606,10 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
         st[nst].stage = stage[k];
         st[nst].module = s->module;
         st[nst].pName = s->entry;   /* (kept: shader_destroy waits for no pipeline_create) */
-        if (k == 0) vs_in = s->in_mask;
+        if (k == 0) {
+            vs_in = s->in_mask;
+            vs_st = nst;
+        }
         if (k == 2) {
             ps_out = s->out_mask;
             ps_words = s->words;   /* (kept, as the entry is) */
@@ -665,6 +669,53 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
         vi.pVertexBindingDescriptions = &vb;
         vi.vertexAttributeDescriptionCount = na;
         vi.pVertexAttributeDescriptions = va;
+    }
+    /* A raw vertex input (gpu.h's vraw_*): binding k for the shader's input
+     * k, the guest's bytes as unsigned integers, and the kinds as the vertex
+     * shader's specialization constants 0-15 (it decodes them itself). */
+    VkVertexInputBindingDescription vbr[GPU_MAX_VERTEX_ATTRS];
+    VkSpecializationMapEntry spec_e[GPU_MAX_VERTEX_ATTRS];
+    uint32_t spec_v[GPU_MAX_VERTEX_ATTRS];
+    VkSpecializationInfo spec;
+    if (!desc->vertex.count && gpu_pipeline_desc_name_bytes(desc) == sizeof *desc) {
+        static const VkFormat fmt8[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT,
+                                         VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_UINT};
+        static const VkFormat fmt16[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT,
+                                          VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_UINT};
+        static const VkFormat fmt32[5] = {VK_FORMAT_UNDEFINED, VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT,
+                                          VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT};
+        uint32_t na = 0;
+        for (uint32_t k = 0; k < GPU_MAX_VERTEX_ATTRS; k++) {
+            spec_e[k].constantID = k;
+            spec_e[k].offset = k * 4u;
+            spec_e[k].size = 4;
+            spec_v[k] = desc->vraw_kind[k];
+            if (!((vs_in >> k) & 1u)) continue;
+            const uint32_t f = desc->vraw_fmt[k], bytes = f >> 4, n = f & 15u;
+            VkFormat vf = VK_FORMAT_R32G32B32A32_UINT;
+            if (f) {
+                if (n < 1 || n > 4) return r;
+                vf = bytes == 1 ? fmt8[n] : bytes == 2 ? fmt16[n] : bytes == 4 ? fmt32[n] : VK_FORMAT_UNDEFINED;
+                if (vf == VK_FORMAT_UNDEFINED) return r;
+            }
+            vbr[na].binding = k;
+            vbr[na].stride = f ? desc->vraw_stride[k] : 0u;
+            vbr[na].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+            va[na].location = k;
+            va[na].binding = k;
+            va[na].format = vf;
+            va[na].offset = 0;
+            na++;
+        }
+        vi.vertexBindingDescriptionCount = na;
+        vi.pVertexBindingDescriptions = vbr;
+        vi.vertexAttributeDescriptionCount = na;
+        vi.pVertexAttributeDescriptions = va;
+        spec.mapEntryCount = GPU_MAX_VERTEX_ATTRS;
+        spec.pMapEntries = spec_e;
+        spec.dataSize = sizeof spec_v;
+        spec.pData = spec_v;
+        st[vs_st].pSpecializationInfo = &spec;
     }
     VkPipelineInputAssemblyStateCreateInfo ia;
     memset(&ia, 0, sizeof ia);
@@ -804,7 +855,10 @@ gpu_pipeline gpu_vk_pipeline_create(gpu_device* d, const gpu_pipeline_desc* desc
     gpu_vk_lock(&dd->pso_lock);   /* (step VC2: PS3_PSO_LOG's figures, gpu_vk_pipe_release) */
     dd->pso_made++;
     if (made == GPU_PIPELINE_LOADED) dd->pso_hits++;
-    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) dd->pso_ns += fb.duration;
+    if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) {
+        dd->pso_ns += fb.duration;
+        dd->pso_fb++;
+    }
     gpu_vk_unlock(&dd->pso_lock);
     if (flags & GPU_PIPELINE_STORE_ONLY) {
         int kept = 0;
@@ -932,13 +986,6 @@ int gpu_vk_pipeline_cache_save(gpu_device* d, const char* path)
     gpu_vk_unlock(&dd->pso_lock);
     size_t size = 0;
     if (dd->vk.vkGetPipelineCacheData(dd->device, cache, &size, NULL) != VK_SUCCESS || !size) return 0;
-    void* data = malloc(size);
-    if (!data) return 0;
-    VkResult vr = dd->vk.vkGetPipelineCacheData(dd->device, cache, &size, data);
-    if (vr != VK_SUCCESS && vr != VK_INCOMPLETE) {
-        free(data);
-        return 0;
-    }
     pcache_head h;
     memset(&h, 0, sizeof h);
     memcpy(h.magic, PCACHE_MAGIC, 8);
@@ -949,7 +996,61 @@ int gpu_vk_pipeline_cache_save(gpu_device* d, const char* path)
     h.driver = dd->props.driverVersion;
     memcpy(h.uuid, dd->props.pipelineCacheUUID, VK_UUID_SIZE);
     h.size = size;
+    pcache_head old;
+    int got = 0;
+    {
+        FILE* of = fopen(path, "rb");
+        if (of) {
+            got = fread(&old, sizeof old, 1, of) == 1;
+            fclose(of);
+        }
+    }
+    uint32_t fb;
+    gpu_vk_lock(&dd->pso_lock);
+    fb = dd->pso_fb;
+    gpu_vk_unlock(&dd->pso_lock);
+    /* Without feedback, the same length is the same pipelines: a pipeline cache only gains
+     * entries, and the Retroid Pocket 4 Pro's Mali hands back the ones it has in another
+     * order at each start (64 MB written every time). That is told from the length alone,
+     * before the data is read: such a driver has every pipeline counted new, so a save
+     * follows each run of new draws, and reading back and summing a cache of a few hundred
+     * MB each time made the game's frames late for seconds (PS3_PSO_SAVE_READ=1: read and
+     * summed all the same, as before). */
+    {
+        static int rd = -1;
+        if (rd < 0) {
+            const char* e = getenv("PS3_PSO_SAVE_READ");
+            rd = (e && e[0] == '1') ? 1 : 0;
+        }
+        if (!rd && !fb && got && old.size == h.size) {
+            pcache_head o = old;
+            o.fnv = 0;
+            if (!memcmp(&o, &h, sizeof h)) return 2;
+        }
+    }
+    void* data = malloc(size);
+    if (!data) return 0;
+    VkResult vr = dd->vk.vkGetPipelineCacheData(dd->device, cache, &size, data);
+    if (vr != VK_SUCCESS && vr != VK_INCOMPLETE) {
+        free(data);
+        return 0;
+    }
+    h.size = size;
     h.fnv = gpu_vk_fnv(GPU_VK_FNV_BASIS, data, size);
+    {   /* The file holds these bytes already (same header: length and sum): not written again. A driver without
+         * creation feedback (the 1.1 path's Mali) has every pipeline counted new, so a start would save its
+         * whole cache (tens of MB) each time. */
+        int same = got && !memcmp(&old, &h, sizeof h);
+        if (!same && got && old.size == h.size) {   /* (without feedback, the same length: above) */
+            pcache_head o = old;
+            o.fnv = h.fnv;
+            same = !fb && !memcmp(&o, &h, sizeof h);
+        }
+        if (same) {
+            free(data);
+            return 2;
+        }
+    }
     /* (step P3S: named by the process and thread, so two saving at once,
      * two games or the save thread and the shutdown, never share one) */
     char tmp[1024];

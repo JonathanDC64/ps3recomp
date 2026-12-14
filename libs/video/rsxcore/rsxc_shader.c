@@ -1150,9 +1150,12 @@ static int vp_vs_text(const rsxc_vs_program* vp, int fetch, char* hlsl, u32 cap,
 {
     extern int rsx_vp_decompile(const uint8_t*, u32, char*, u32);
     extern int rsx_vp_decompile_fetch(const uint8_t*, u32, char*, u32);
+    extern int rsx_vp_decompile_raw(const uint8_t*, u32, char*, u32, u32*);
     const u8* vuc = vp->code;
     const u32 vlen = vp->vlen;
-    int ni = fetch ? rsx_vp_decompile_fetch(vuc, vlen, hlsl, cap)
+    /* fetch 3: the raw-input form (RSX_VRAW) */
+    int ni = fetch == 3 ? rsx_vp_decompile_raw(vuc, vlen, hlsl, cap, NULL)
+           : fetch ? rsx_vp_decompile_fetch(vuc, vlen, hlsl, cap)
                    : rsx_vp_decompile(vuc, vlen, hlsl, cap);
     if (ni <= 0) return ni;
     /* VP_BYPASS=1: replace the guest transform with a direct map of attribute 0
@@ -1294,12 +1297,66 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max)
     return n;
 }
 
-/* The draw path's entry points (rsxc_shader.h), over the copies above. */
+/* The draw path's entry points (rsxc_shader.h), over the copies above.
+ *
+ * RSX_FP_TEXT_MEMO (live; default 1; 0 = off): the draw path's fragment
+ * program texts are kept, by the program's code without its inline
+ * constants (rsx_fp_code_hash64) and its variant (exp32, the sampled units'
+ * cube and depth masks), which is all fp_build_hlsl's text depends on. A
+ * pipeline the draws lacked decompiled its fragment program again, though
+ * another pipeline (another vertex program, blend or target) had it a
+ * moment before: on the Retroid (Mali-G77) a decompile took about a third
+ * of a millisecond: 34 ms of the Nexus arrival's 64 ms of pipeline misses
+ * (103 decompiles, 65 of them texts that frame had made already). Not
+ * kept: a program whose constants are in its text (more than b1 holds),
+ * and anything past FPM_BYTES of text (decompiled as before). A kept text
+ * is the decompile's, so the pipelines are the same. The draw path's
+ * thread only. */
+#define FPM_SLOTS 4096u   /* (a power of two) */
+#define FPM_PROBE 16u
+#define FPM_BYTES (32u << 20)
+typedef struct { u64 hash; u32 exp32, cube, d2c; int n; u32 len; char* text; } FpTextMemo;
+static FpTextMemo s_fpm[FPM_SLOTS];
+static u32 s_fpm_bytes;
+static int s_fpm_calls, s_fpm_hits;
 int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
                        char* hlsl, size_t cap, u32 fp_addr, int note)
 {
-    return fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note);
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("RSX_FP_TEXT_MEMO", 1));
+    s_fpm_calls++;
+    if (!on) return fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note);
+    /* (fp_build_hlsl's own masks: only the units the program samples) */
+    const u32 used = rsx_fp_texture_units(ucode, RSX_FP_MAX_BYTES);
+    const u32 e = exp32 ? 1u : 0u, cube = cube_mask & (used | (used << 16)), d2c = d2c_mask & used;
+    const u64 h = rsx_fp_code_hash64(ucode, RSX_FP_MAX_BYTES);
+    const u32 at = (u32)(h ^ (h >> 32)) ^ (cube * 0x9E3779B1u) ^ (d2c * 0x85EBCA6Bu) ^ e;
+    FpTextMemo* room = NULL;
+    for (u32 i = 0; i < FPM_PROBE; i++) {
+        FpTextMemo* m = &s_fpm[(at + i) & (FPM_SLOTS - 1u)];
+        if (!m->text) { room = m; break; }
+        if (m->hash == h && m->exp32 == e && m->cube == cube && m->d2c == d2c) {
+            if ((size_t)m->len >= cap) break;
+            memcpy(hlsl, m->text, (size_t)m->len + 1);
+            s_fp_baked = 0;   /* (only a text from b1 is kept; its variant was noted when it was made) */
+            s_fpm_hits++;
+            return m->n;
+        }
+    }
+    const int n = fp_build_hlsl(ucode, exp32, cube_mask, d2c_mask, hlsl, cap, fp_addr, note);
+    if (n > 0 && !s_fp_baked && room && s_fpm_bytes < FPM_BYTES) {
+        const size_t len = strlen(hlsl);
+        char* t = (char*)malloc(len + 1);
+        if (t) {
+            memcpy(t, hlsl, len + 1);
+            room->hash = h; room->exp32 = e; room->cube = cube; room->d2c = d2c; room->n = n;
+            room->len = (u32)len; room->text = t;
+            s_fpm_bytes += (u32)len + 1u;
+        }
+    }
+    return n;
 }
+void rsxc_fp_memo_counts(int* calls, int* hits) { *calls = s_fpm_calls; *hits = s_fpm_hits; }
 int rsxc_fp_baked(void) { return s_fp_baked; }
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap) { return fp_inject_uvclamp(hlsl, cap); }
 /* The camera cut test, apart from the state so a unit test can run it (libs/video/tests/test_mv_cut.c;

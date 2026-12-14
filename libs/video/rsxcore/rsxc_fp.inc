@@ -191,7 +191,7 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
             q->cull == k->cull && q->depth == k->depth &&
             q->cube_mask == k->cube_mask && q->d2c_mask == k->d2c_mask &&
             q->uvclamp == k->uvclamp && q->hdrv == k->hdrv && q->fxv == k->fxv &&
-            q->mv == k->mv)
+            q->mv == k->mv && q->vlay == k->vlay)
             return q;
     }
     return NULL;
@@ -205,22 +205,34 @@ static VPFPEntry* vp_fp_find(const VPFPEntry* k)
  * when it has not), and on a first start a camera turn brings tens at once:
  * 32 in one Tutorial frame took 55 ms in a row. The frames are the same,
  * since every pipeline exists before the draw loop records anything either
- * way; only the wait is shorter. The decompile and the shader cache stay on
- * the render thread (guest memory, static buffers); the workers build the
- * pipeline, load it from the library or store it there, and add it to the
- * manifest (pso_create_cached). Step C3b: a job holds a gpu_pipeline_desc;
- * its vertex shader (the VS cache's, or vp_vs_shader) and the uvclamp GS are
- * never freed while a batch builds, and its pixel shader is its own, freed in
- * psj_finish once the pipeline is made (gpu_pipeline_create is
- * thread-safe). */
+ * way; only the wait is shorter. The decompile stays on the render thread
+ * (guest memory); the workers compile the pixel shader through the shader
+ * cache (PSO_JOBS_PS below), build the pipeline, load it from the library or
+ * store it there, and add it to the manifest (pso_create_cached). Step C3b: a
+ * job holds a gpu_pipeline_desc; its vertex shader (the VS cache's, or
+ * vp_vs_shader) and the uvclamp GS are never freed while a batch builds, and
+ * its pixel shader is its own, freed in psj_finish once the pipeline is made
+ * (gpu_pipeline_create is thread-safe).
+ *
+ * PSO_JOBS_PS (live; default 1; 0 = on the render thread, as before): the
+ * job takes the pixel shader's text and compiles it itself, as the
+ * background builder's jobs do (rsxc_fp.inc's mvb_worker). On the Retroid
+ * (Mali-G77) the shader cache's load and the module took about a quarter
+ * of a millisecond a pipeline, on the render thread one after another: 28 ms
+ * of the Nexus arrival's frame (103 pipelines). A text that does not
+ * compile leaves the entry without a pipeline, as before (its draws are
+ * skipped). */
 #define PSJ_MAX 256
 #define PSJ_THREADS_MAX 15
 typedef struct {
     gpu_pipeline_desc pd;
     gpu_shader ps;                      /* the job's own, freed in psj_finish */
+    char* hlsl;                         /* PSO_JOBS_PS: ps's text, compiled by the job (pd.ps then), else NULL */
+    size_t hlsl_n;
     gm_rec rec;                         /* step P3S: its neutral manifest record (pso_create_cached) */
     int entry;                          /* its VPFPEntry */
     gpu_pipeline pso;
+    char what[sizeof t_pso_what];       /* which pipeline, for the waited lines (vp_get_fp_pso's) */
 } PsjJob;
 static PsjJob s_psj[PSJ_MAX];
 static int s_psj_n;                     /* jobs this frame (render thread) */
@@ -258,7 +270,19 @@ static void psj_take(LONG n)
 {
     for (LONG i; (i = InterlockedIncrement(&s_psj_next) - 1) < n; ) {
         PsjJob* j = &s_psj[i];
-        j->pso = pso_create_cached(&j->pd, &j->rec);
+        memcpy(t_pso_what, j->what, sizeof t_pso_what);
+        if (j->hlsl) {   /* (PSO_JOBS_PS: its pixel shader first; none if it fails) */
+            j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
+            j->pd.ps = j->ps;
+            if (!GPU_VALID(j->ps)) {
+                static volatile LONG said;
+                if (InterlockedIncrement(&said) <= 16)
+                    printf("[FP] PS compile FAIL (%s): %s\n", j->what, sc_msg("?"));
+            }
+            free(j->hlsl);
+            j->hlsl = NULL;
+        }
+        j->pso = GPU_VALID(j->pd.ps) ? pso_create_cached(&j->pd, &j->rec) : k_rc_no_pipe;
         if (InterlockedDecrement(&s_psj_left) == 0) {
             AcquireSRWLockExclusive(&s_psjp.lk);   /* the render thread waits or has not looked yet */
             ReleaseSRWLockExclusive(&s_psjp.lk);
@@ -267,10 +291,27 @@ static void psj_take(LONG n)
     }
 }
 
+/* RSX_BG_LITTLE (diagnostic, default 0): where a phone has big and little cores, 1 keeps the background
+ * builders (RSX_MV_BG, RSX_VRAW_BG) on the little ones, 2 the pipeline jobs as well, so that a build does not
+ * take a big core from the game's threads. Their draws keep the form they have until the build lands, as now. */
+#include "../../../runtime/platform/plat.h"   /* plat_thread_slow_cpus */
+static void bg_little(int level)
+{
+    static int lv = -1;
+    PS3_KNOB(lv, ps3_env_int("RSX_BG_LITTLE", 0));
+    if (lv < level) return;
+    const int n = plat_thread_slow_cpus();
+    static volatile LONG said;
+    if (n && InterlockedIncrement(&said) <= 2)
+        printf("[RSX] RSX_BG_LITTLE=%d: a background %s on the %d slowest CPUs%c", lv,
+               level > 1 ? "pipeline job" : "builder", n, 10);
+}
+
 static DWORD WINAPI psj_worker(LPVOID arg)
 {
     const int me = (int)(intptr_t)arg;
     u32 seen = 0;
+    bg_little(2);
     for (;;) {
         AcquireSRWLockExclusive(&s_psjp.lk);
         while (s_psjp.gen == seen)
@@ -286,23 +327,58 @@ static DWORD WINAPI psj_worker(LPVOID arg)
 
 /* vp_get_fp_pso in the pre-pass, on a miss: the key goes into the cache as
  * pending and the pipeline into this frame's batch, which takes the caller's
- * ps (pd's pixel shader), with its record (rec). The entry's index, or -1
- * (full: build it now). */
-static int psj_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key)
+ * ps (pd's pixel shader), or with hlsl its text to compile (PSO_JOBS_PS; ps
+ * none then), with its record (rec). The entry's index, or -1 (full: build
+ * it now). */
+static int psj_add(const gpu_pipeline_desc* pd, gpu_shader ps, const char* hlsl, const gm_rec* rec,
+                   const VPFPEntry* key)
 {
     if (s_psj_n >= PSJ_MAX) return -1;
+    char* text = NULL;
+    size_t tn = 0;
+    if (hlsl) {
+        tn = strlen(hlsl);
+        if (!(text = (char*)malloc(tn + 1))) return -1;
+        memcpy(text, hlsl, tn + 1);
+    }
     const int at = s_d3d.vp_fp_n;
     VPFPEntry e = *key;
     e.pso = k_rc_no_pipe; e.pending = 1;
     vp_fp_insert(&e);
-    if (s_d3d.vp_fp_n != at + 1) return -1;   /* the cache could not grow */
+    if (s_d3d.vp_fp_n != at + 1) { free(text); return -1; }   /* the cache could not grow */
     PsjJob* j = &s_psj[s_psj_n++];
     j->pd = *pd;
     j->ps = ps;
+    j->hlsl = text;
+    j->hlsl_n = tn;
     j->rec = *rec;
+    memcpy(j->what, t_pso_what, sizeof j->what);
     j->entry = at;
     j->pso = k_rc_no_pipe;
     return at;
+}
+
+/* PSO_JOBS_PS (above): whether the pre-pass's batch compiles its pixel
+ * shaders. */
+static int psj_ps_on(void)
+{
+    static int on = -1;
+    PS3_KNOB(on, ps3_env_int("PSO_JOBS_PS", 1));
+    return on != 0;
+}
+
+/* vp_get_fp_pso's pixel shader on the render thread: compiled from hlsl
+ * into *pb, timed for the slow-frame line. 0 (said) if it did not
+ * compile. */
+static int vp_fp_ps(gpu_shader* pb, const char* hlsl, u32 fp_addr)
+{
+    const double t0 = perf_on() ? perf_now() : 0.0;
+    *pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
+    if (t0 > 0.0) s_perf_pm_sc += perf_now() - t0;
+    if (GPU_VALID(*pb)) return 1;
+    static int said = 0;
+    if (said < 16 && ++said) printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr, sc_msg("?"));
+    return 0;
 }
 
 /* End of the draw pre-pass: build the batch, then give its pipelines to
@@ -394,8 +470,9 @@ typedef struct {
                                          * then), else NULL */
     size_t vtext_n;
     int vslot;                          /* its VS cache slot (vtext's), else -1 */
+    int vraw;                           /* RSX_VRAW_BG: vtext is the slot's raw form (vsr), the whole job (entry -1) */
     gpu_shader vs;                      /* vtext compiled: the slot's from mvb_collect */
-    int entry;                          /* its VPFPEntry, pending 2 until taken */
+    int entry;                          /* its VPFPEntry, pending 2 until taken; -1: a vertex shader only */
     gpu_pipeline pso;
     volatile LONG state;                /* 0 free, 1 queued, 2 building, 3 built */
 } MvbJob;
@@ -415,24 +492,27 @@ static DWORD WINAPI mvb_worker(LPVOID arg)
 {
     (void)arg;
     t_mvb_builder = 1;
+    bg_little(1);
     for (;;) {
         WaitForSingleObject(s_mvb_sem, INFINITE);
         for (int i = 0; i < MVB_MAX; i++) {
             MvbJob* j = &s_mvb[i];
             if (j->state != 1 || InterlockedCompareExchange(&j->state, 2, 1) != 1) continue;
             if (j->vtext) {   /* (a twin's vertex program without its motion-vector form yet: that first) */
-                j->vs = sc_shader(GPU_SC_VS, j->vtext, j->vtext_n, "guest_vpmv", NULL, 0);
+                j->vs = sc_shader(GPU_SC_VS, j->vtext, j->vtext_n, j->vraw ? "guest_vp2" : "guest_vpmv", NULL, 0);
                 free(j->vtext);
                 j->vtext = NULL;
                 j->pd.vs = j->vs;
                 if (!GPU_VALID(j->vs)) {
                     static int said;
                     if (said < 4 && ++said)
-                        printf("[VP] RSX_MV: slot %d's motion-vector form did not build%s%s%c", j->vslot,
-                               t_sc_msg[0] ? ": " : "", t_sc_msg, 10);
+                        printf("[VP] %s: slot %d's %s form did not build%s%s%c", j->vraw ? "RSX_VRAW" : "RSX_MV",
+                               j->vslot, j->vraw ? "raw" : "motion-vector", t_sc_msg[0] ? ": " : "", t_sc_msg, 10);
                 }
             }
-            if (j->vslot >= 0 && !GPU_VALID(j->vs))
+            if (j->entry < 0)
+                ;   /* (a raw form's vertex shader alone) */
+            else if (j->vslot >= 0 && !GPU_VALID(j->vs))
                 j->pso = k_rc_no_pipe;   /* (no twin) */
             else if (j->hlsl) {   /* (a soft-edge variant or a twin: its text first; none if it fails) */
                 j->ps = shader_compile_cached(j->hlsl, j->hlsl_n, "guest_fp", "ps_5_0");
@@ -457,10 +537,10 @@ static DWORD WINAPI mvb_worker(LPVOID arg)
  * by the builder first (pd.vs none; the job takes it when queued, else it
  * stays the caller's), else NULL. */
 static int mvb_can(void) { return s_mvb_pass && s_mvb_threads >= 0 && mvb_on(); }
-static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key,
-                   const char* hlsl, int vslot, char* vtext)
+/* The builders, started at their first job: 1 if there are some. */
+static int mvb_start(void)
 {
-    if (!s_mvb_pass || s_mvb_threads < 0 || !mvb_on()) return 0;
+    if (s_mvb_threads < 0) return 0;
     if (!s_mvb_threads) {
         if (!s_mvb_sem && !(s_mvb_sem = CreateSemaphoreW(NULL, 0, MVB_MAX, NULL))) { s_mvb_threads = -1; return 0; }
         const int want = psj_threads() > 1 ? 2 : 1;   /* below normal: the game's threads come first */
@@ -473,6 +553,12 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
         }
         if (!s_mvb_threads) { s_mvb_threads = -1; return 0; }
     }
+    return 1;
+}
+static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec, const VPFPEntry* key,
+                   const char* hlsl, int vslot, char* vtext)
+{
+    if (!s_mvb_pass || !mvb_on() || !mvb_start()) return 0;
     int slot = -1;
     for (int i = 0; i < MVB_MAX; i++)
         if (s_mvb[i].state == 0) { slot = i; break; }
@@ -495,6 +581,7 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
     j->vtext = vtext;
     j->vtext_n = vtext ? strlen(vtext) : 0;
     j->vslot = vtext ? vslot : -1;
+    j->vraw = 0;
     j->vs = (gpu_shader){0};
     j->entry = at;
     j->pso = k_rc_no_pipe;
@@ -506,6 +593,11 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
         if (said < 1 && ++said)
             printf("[D3D12] RSX_SHADOW_SOFT: the soft-edge variants build in the background; their draws keep "
                    "the original shadow until then (RSX_MV_BG)%c", 10);
+    } else if (key->vlay) {
+        static int said;
+        if (said < 1 && ++said)
+            printf("[D3D12] RSX_VRAW: raw forms build in the background; their draws keep the fetch pipeline "
+                   "until then (RSX_VRAW_BG)%c", 10);
     } else {
         static int said;
         if (said < 1 && ++said)
@@ -514,40 +606,91 @@ static int mvb_add(const gpu_pipeline_desc* pd, gpu_shader ps, const gm_rec* rec
     return 1;
 }
 
+/* RSX_VRAW_BG: VS cache slot vslot's raw form, its text (copied) compiled
+ * by the builders; mvb_collect gives the slot it (vsr), and until then the
+ * program's draws keep the fetch form. At draw-record time, on the thread
+ * the pre-pass runs on. 1 if queued (vsr_bg is the caller's to set). */
+static int mvb_add_vs(int vslot, const char* text)
+{
+    if (!mvb_on() || !mvb_start()) return 0;
+    int slot = -1;
+    for (int i = 0; i < MVB_MAX; i++)
+        if (s_mvb[i].state == 0) { slot = i; break; }
+    if (slot < 0) return 0;
+    const size_t tn = strlen(text);
+    char* copy = (char*)malloc(tn + 1);
+    if (!copy) return 0;
+    memcpy(copy, text, tn + 1);
+    MvbJob* j = &s_mvb[slot];
+    memset(&j->pd, 0, sizeof j->pd);
+    memset(&j->rec, 0, sizeof j->rec);
+    j->ps = (gpu_shader){0};
+    j->hlsl = NULL;
+    j->hlsl_n = 0;
+    j->vtext = copy;
+    j->vtext_n = tn;
+    j->vslot = vslot;
+    j->vraw = 1;
+    j->vs = (gpu_shader){0};
+    j->entry = -1;
+    j->pso = k_rc_no_pipe;
+    InterlockedIncrement(&s_mvb_live);
+    InterlockedExchange(&j->state, 1);
+    ReleaseSemaphore(s_mvb_sem, 1, NULL);
+    { static int said;
+      if (said < 1 && ++said)
+          printf("[VP] RSX_VRAW: raw vertex shaders compile in the background; their draws keep the fetch form "
+                 "until then (RSX_VRAW_BG)%c", 10); }
+    return 1;
+}
+
 /* Before the draw pre-pass, on the render thread: the built twins into their
- * cache entries (a failed one stays none, and its draws plain). */
+ * cache entries (a failed one stays none, and its draws plain), and the raw
+ * forms' vertex shaders into their slots (a failed one none: the fetch form). */
 static void mvb_collect(void)
 {
     if (!s_mvb_live) return;
-    int took = 0;
+    int took = 0, vtook = 0;
     for (int i = 0; i < MVB_MAX; i++) {
         MvbJob* j = &s_mvb[i];
         if (j->state != 3) continue;
-        VPFPEntry* e = &s_d3d.vp_fp[j->entry];
-        e->pso = j->pso;
-        e->pending = 0;
-        if (!j->pso.v) {
-            static int said;
-            if (said < 16 && ++said)
-                printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
-                       (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original" : "motion-vector twin", 10);
-        }
-        if (j->vslot >= 0) {   /* (the slot's motion-vector form from now: none if it failed, as mv_vs) */
+        if (j->entry >= 0) {
+            VPFPEntry* e = &s_d3d.vp_fp[j->entry];
+            e->pso = j->pso;
+            e->pending = 0;
+            if (!j->pso.v) {
+                static int said;
+                if (said < 16 && ++said)
+                    printf("[FP] PSO FAIL (fp=0x%08X, %s)%c", e->fp_addr,
+                           (e->fxv & FXV_PCF) ? "soft-edge variant; drawn with the original"
+                           : e->vlay ? "raw form; drawn with the fetch pipeline" : "motion-vector twin", 10);
+            }
+            took++;
+        } else
+            vtook++;
+        if (j->vslot >= 0) {   /* (the slot's form from now: none if it failed, as mv_vs) */
             VPVSEntry* const ve = &s_d3d.vp_vs[j->vslot];
-            ve->vsm = j->vs;
-            ve->vsm_bg = 0;
-            free(ve->vsm_code);
-            ve->vsm_code = NULL;
+            if (j->vraw) {
+                ve->vsr = j->vs;
+                ve->vsr_bg = 0;
+            } else {
+                ve->vsm = j->vs;
+                ve->vsm_bg = 0;
+                free(ve->vsm_code);
+                ve->vsm_code = NULL;
+            }
             j->vs = (gpu_shader){0};
             j->vslot = -1;
         }
         sc_shader_drop(&j->ps);
         InterlockedExchange(&j->state, 0);
         InterlockedDecrement(&s_mvb_live);
-        took++;
     }
     { static int said;
       if (took && said < 3 && ++said) printf("[D3D12] %d pipelines built in the background (RSX_MV_BG)%c", took, 10); }
+    { static int said;
+      if (vtook && said < 3 && ++said)
+          printf("[VP] %d raw vertex shaders compiled in the background (RSX_VRAW_BG)%c", vtook, 10); }
 }
 
 /* The fragment programs' texts are rsxc_shader.c's (step C3a): the b1

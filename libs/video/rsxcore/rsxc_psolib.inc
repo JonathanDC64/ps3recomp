@@ -391,6 +391,7 @@ static void pso_index_build_start(void);
  * the library (pso_prebuild_one). */
 static void pso_lib_save(void)
 {
+    const double t0 = perf_now();
     const LONG pending = s_pso_lib_new;
     AcquireSRWLockShared(&s_pso_man_lock);
     const u32 recs = s_pso_man_n;
@@ -405,7 +406,8 @@ static void pso_lib_save(void)
     ReleaseSRWLockShared(&s_gm_lock);
     char path[MAX_PATH + 32];
     pso_lib_path(path, sizeof path, rc_be_lib_file(s_rc_dev));   /* (step VC2: the instance file's name) */
-    if (!gpu_pipeline_cache_save(s_rc_dev, path)) return;
+    const int saved = gpu_pipeline_cache_save(s_rc_dev, path);   /* (2: the file held them already) */
+    if (!saved) return;
     char np[MAX_PATH + 160], txt[16];
     pso_lib_path(np, sizeof np, "pipelines.n");
     if (rc_be_cache_files)   /* (step VC2: no manifest on Vulkan, so no count of its records) */
@@ -413,8 +415,9 @@ static void pso_lib_save(void)
     gm_count_path(np, sizeof np);
     pso_write_file(np, txt, (size_t)snprintf(txt, sizeof txt, "%u", gm_recs));
     InterlockedExchangeAdd(&s_pso_lib_new, -pending);
-    printf("[D3D12] pipeline library saved: %lu KB, %u pipelines; draws so far: %u loaded, %u compiled\n",
-           (unsigned long)(pso_file_size(path) >> 10), recs, (unsigned)s_pso_lib_hits, (unsigned)s_pso_lib_live);
+    printf("[D3D12] pipeline library saved: %lu KB, %u pipelines; draws so far: %u loaded, %u compiled (%.0f ms%s)\n",
+           (unsigned long)(pso_file_size(path) >> 10), recs, (unsigned)s_pso_lib_hits, (unsigned)s_pso_lib_live,
+           (perf_now() - t0) * 1000.0, saved == 2 ? ", the file had them" : "");
 }
 static DWORD WINAPI pso_lib_save_thread(LPVOID unused)
 {
@@ -772,14 +775,23 @@ static void pso_count_print(const char* when)
  * then the pipeline index's. Each builds only what the library does not
  * have by then. The warm-up starts with the index's, after the neutral
  * manifest's. */
+static int s_pso_hold_wide;   /* the start's hold (pso_hold): the game waits, so the builds take more threads */
+/* Threads for each of the start's builds: a quarter of the processors (1 to 4), as the game runs beside them; while
+ * the hold waits for them, all but two (1 to 6). */
+static int pso_build_threads(void)
+{
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    const int n = (int)si.dwNumberOfProcessors;
+    const int nt = s_pso_hold_wide ? n - 2 : n / 4, most = s_pso_hold_wide ? 6 : 4;
+    return nt < 1 ? 1 : nt > most ? most : nt;
+}
+static void pso_hold(void);
 static void pso_builds_step(void)
 {
     if (!s_pso_pre_started && GPU_VALID(s_d3d.vp_layout)) {
         s_pso_pre_started = 1;
         if (s_pso_man_read > s_pso_lib_have && ps3_env_int("PS3_PSO_PREBUILD", 1)) {
-            SYSTEM_INFO si; GetSystemInfo(&si);
-            int nt = (int)si.dwNumberOfProcessors / 4;
-            if (nt < 1) nt = 1; if (nt > 4) nt = 4;
+            const int nt = pso_build_threads();
             s_pso_pre_t0 = perf_now();
             s_pso_pre_live = nt;
             for (int t = 0; t < nt; t++) {
@@ -799,6 +811,7 @@ static void pso_lib_tick(void)
       static LONG seen = -1;
       const LONG t = s_rc_pipe_loaded + s_rc_pipe_made + s_rc_pipe_store_only;
       if (lg && t != seen) { seen = t; pso_count_print("so far"); } }
+    pso_hold();
     if (!s_pso_lib_on) return;
     pso_builds_step();
     pso_index_tick();
@@ -818,6 +831,10 @@ static void pso_lib_tick(void)
  * none), is added once it is made, however it was. None on failure.
  * Thread-safe. */
 static __declspec(thread) int t_mvb_builder;   /* RSX_MV_BG: set on the background builders (mvb_worker) */
+/* The pipeline this thread is making, for the waited lines below: its
+ * fragment program, form and pipeline index row (vp_get_fp_pso; a batch's
+ * builders take their job's, psj_take). */
+static __declspec(thread) char t_pso_what[224];
 static gpu_pipeline pso_create_cached(const gpu_pipeline_desc* pd, const gm_rec* rec)
 {
     uint32_t how = GPU_PIPELINE_FAILED;
@@ -828,10 +845,11 @@ static gpu_pipeline pso_create_cached(const gpu_pipeline_desc* pd, const gm_rec*
     { const double ms = (perf_now() - t0) * 1000.0;
       static volatile LONG said;
       if (ms >= 8.0 && !t_mvb_builder && InterlockedIncrement(&said) <= 32)
-          printf("[D3D12] a draw waited %.0f ms for a pipeline %s (warm-up %s)\n", ms,
+          printf("[D3D12] a draw waited %.0f ms for a pipeline %s (warm-up %s)%s%s\n", ms,
                  how == GPU_PIPELINE_LOADED ? "loaded from the library" : "compiled",
                  !s_pso_warm_started ? "not started" : s_pso_warm_off ? "off"
-                                     : s_pso_warm_live ? "running" : "done"); }
+                                     : s_pso_warm_live ? "running" : "done",
+                 t_pso_what[0] ? ": " : "", t_pso_what); }
     if (!s_pso_lib_on || !pso.v) return pso;
     gm_add(rec);
     if (how == GPU_PIPELINE_LOADED) { InterlockedIncrement(&s_pso_lib_hits); return pso; }

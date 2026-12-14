@@ -21,6 +21,8 @@
 static double s_perf_cpso = 0.0;           /* CreateGraphicsPipelineState, guest-FP PSOs */
 static int    s_perf_cpso_n = 0;
 static double s_perf_pmiss = 0.0;          /* whole vp_get_fp_pso calls that missed */
+static double s_perf_pm_dec = 0.0;         /* of them: the fragment program's decompile */
+static double s_perf_pm_sc = 0.0;          /* and its pixel shader from the cache (or the compiler) */
 static const char* shader_cache_dir(void) { return rc_be_cache_files ? gpu_sc_cache_dir() : ""; }
 static void shader_cache_warm(void) { if (rc_be_cache_files) gpu_sc_warm(); }
 

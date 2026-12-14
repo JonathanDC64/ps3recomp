@@ -253,7 +253,10 @@ FIELD(gpu_viewport, max_depth, D3D12_VIEWPORT, MaxDepth);
 
 /* Pinned: these bytes are a pipeline's name in the cache, and a view's
  * description is what a table entry is compared by. */
-GPU_STATIC_ASSERT(sizeof(gpu_pipeline_desc) == 536, "gpu_pipeline_desc's size (the pipeline cache's names)");
+/* (536: the bytes every name without a raw vertex input hashes, as before
+ * the raw fields; gpu_pipeline_desc_name_bytes) */
+GPU_STATIC_ASSERT(offsetof(gpu_pipeline_desc, vraw_stride) == 536, "gpu_pipeline_desc's named bytes (the pipeline cache's names)");
+GPU_STATIC_ASSERT(sizeof(gpu_pipeline_desc) == 600, "gpu_pipeline_desc's size with the raw vertex input");
 GPU_STATIC_ASSERT(sizeof(gpu_view_desc) == 20, "gpu_view_desc's size");
 GPU_STATIC_ASSERT(sizeof(gpu_vertex_attr) == 28, "gpu_vertex_attr's size");
 GPU_STATIC_ASSERT(sizeof(gpu_pipeline) == 8 && sizeof(gpu_table) == 8, "the native handles");

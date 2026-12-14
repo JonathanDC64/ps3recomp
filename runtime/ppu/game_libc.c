@@ -49,7 +49,7 @@
  * Compiled only into a freestanding module; elsewhere it is empty.
  */
 #if defined(PS3_GAME_FREESTANDING) && \
-    (defined(_WIN64) || (defined(__x86_64__) && defined(__ELF__)) || (defined(__aarch64__) && defined(__APPLE__)))
+    (defined(_WIN64) || (defined(__x86_64__) && defined(__ELF__)) || defined(__aarch64__))
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>

@@ -194,6 +194,16 @@ int ps3_game_module_init(const ps3_host_api* host, ps3_game_api* game);
             "\t.type " #name ", @function\n"                                        \
             "\t.p2align 4\n" #name ":\n\tjmpq *ps3_gt_" #name "(%rip)\n"             \
             "\t.size " #name ", . - " #name "\n");
+#elif defined(PS3_GAME_MODULE) && defined(__aarch64__) && defined(__ELF__)
+/* arm64 ELF (Android, docs/200): as the Mach-O one below, hidden, with no leading underscore. */
+#define PS3_GAME_THUNK(name)                                                     \
+    __asm__(".text\n\t.globl " #name "\n\t.hidden " #name "\n"                     \
+            "\t.type " #name ", %function\n"                                        \
+            "\t.p2align 2\n" #name ":\n"                                           \
+            "\tadrp x16, ps3_gt_" #name "\n"                                       \
+            "\tldr x16, [x16, :lo12:ps3_gt_" #name "]\n"                           \
+            "\tbr x16\n"                                                           \
+            "\t.size " #name ", . - " #name "\n");
 #elif defined(PS3_GAME_MODULE) && defined(__aarch64__) && defined(__APPLE__)
 #define PS3_GAME_THUNK(name)                                                     \
     __asm__(".text\n\t.globl _" #name "\n\t.private_extern _" #name "\n"        \

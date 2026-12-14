@@ -24,6 +24,10 @@
 #define IDLE_MS  SPU_ASYNC_POOL_IDLE_MS
 #define MAX_IDLE SPU_ASYNC_POOL_MAX_IDLE
 
+/* The pool's SPU_JOB_RAISE (off here) calls the runtime's thread raise
+ * (sys_ppu_thread.c), which this test does not link. */
+int ps3_host_raise_current(int level) { (void)level; return 0; }
+
 /* ---- test helpers (the test's own, not plat.h's) ------------------------- */
 
 static int g_fail;

@@ -113,6 +113,14 @@ static int gh_exe_dir(char* out, size_t size)
     free(path);
     return ok;
 }
+#elif defined(__ANDROID__)
+/* An app has no exe folder: the module is in the app's private folder, which the Java side names (DES_ANDROID_FILES,
+ * docs/200). */
+static int gh_exe_dir(char* out, size_t size)
+{
+    const char* dir = getenv("DES_ANDROID_FILES");
+    return dir && *dir && snprintf(out, size, "%s/", dir) < (int)size;
+}
 #else
 static int gh_exe_dir(char* out, size_t size)
 {

@@ -195,7 +195,9 @@ static void pxr_load(void)
 static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u32 cube, u32 d2c, int clamp,
                            u32 blend, int nrt, gpu_format rtfmt, u32 cmask, u32 cull, u32 depth, u32 hdrv, u32 fxv)
 {
-    if (!pso_index_on() || !vs->code64 || rsxc_fp_baked() || !shader_cache_dir()[0]) return;
+    if (!pso_index_on() || !vs->code64 || rsxc_fp_baked()) return;
+    /* (Vulkan keeps no index today: the row is only named, for the waited lines) */
+    const int keep = shader_cache_dir()[0] != 0;
     const u32 used = rsx_fp_texture_units(fp_ucode, RSX_FP_MAX_BYTES);
     cube &= used | (used << 16); d2c &= used;
     if ((hdrv & HDRV_SAT) && !(hdrv & used)) hdrv = 0;   /* no promoted target sampled: the plain text */
@@ -209,9 +211,12 @@ static void pso_index_note(const VPVSEntry* vs, const u8* fp_ucode, int exp32, u
     if (n > 0 && n < (int)sizeof row && (hdrv || fxv)) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", hdrv);
     if (n > 0 && n < (int)sizeof row && fxv) n += snprintf(row + n, sizeof row - (size_t)n, "\t%x", fxv);
     if (n <= 0 || n >= (int)sizeof row) return;
+    if (!keep) { snprintf(t_pso_what, sizeof t_pso_what, "index row (not kept): %.*s", n, row); return; }
     AcquireSRWLockExclusive(&s_pxr_lock);
     if (!s_pxr_loaded) pxr_load();
-    if (pxr_seen_add(fnv_bytes(14695981039346656037ull, row, (size_t)n))) {
+    const int fresh = pxr_seen_add(fnv_bytes(14695981039346656037ull, row, (size_t)n));
+    snprintf(t_pso_what, sizeof t_pso_what, "index row %s: %.*s", fresh ? "new" : "known", n, row);
+    if (fresh) {
         if (s_pxr_pend_n + (size_t)n + 1 > s_pxr_pend_cap) {
             const size_t cap = s_pxr_pend_cap ? s_pxr_pend_cap * 2 : 16384;
             char* g = (char*)realloc(s_pxr_pend, cap);
@@ -284,6 +289,7 @@ static volatile LONG s_pxb_next, s_pxb_built, s_pxb_had, s_pxb_failed;
 static int           s_pxb_started;
 static double        s_pxb_t0;
 
+extern int rsx_shader_precompile_rows_pending(void);   /* (rsx_shader_precompile.h: the start hold, pso_hold) */
 static void rc_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
                              u32 blend, int nrt, u32 rtfmt, u32 cmask, u32 cull, u32 depth)
 {
@@ -292,7 +298,8 @@ static void rc_pso_index_add(int vs_fetch, u64 vs_key, int clamp, u64 ps_key,
     memset(&it, 0, sizeof it);
     it.vs_key = vs_key;
     it.ps_key = ps_key;
-    it.fetch = vs_fetch ? 1u : 0u; it.clamp = clamp ? 1u : 0u;
+    it.fetch = vs_fetch ? 1u : 0u;
+    it.clamp = clamp == 2 ? 2u : clamp ? 1u : 0u;   /* (2: the clamp in the vertex shader, kind 4's or 5's) */
     it.blend = blend; it.nrt = (u32)nrt; it.rtfmt = rtfmt; it.cmask = cmask; it.cull = cull; it.depth = depth;
     AcquireSRWLockExclusive(&s_pxb_lock);
     if (!s_pxb_started) {
@@ -330,11 +337,21 @@ static PxiItem gm_item(const gm_rec* r)
     return it;
 }
 /* 1 built, 0 there already, -1 not built: a shader missing from the cache,
- * -2 a clamp row of the form this run does not draw (step V5; the index's
- * rows are the GS form's; step P3S: the neutral manifest's clamp 2 is kind
- * 4's), -3 the driver refused it. The shaders are the GPU layer's, made for
+ * -2 a clamp row of the form this run does not draw (step V5: the pass
+ * hands each clamp row over in both forms, the GS form's as clamp 1 and
+ * kind 4's or 5's as clamp 2, as the neutral manifest's), -3 the driver refused it. The shaders are the GPU layer's, made for
  * the row and freed after; gs is the uvclamp GS (never freed). A row built,
  * or there already, goes into the neutral manifest (step P3S). */
+/* RSX_PXI_TRACE=1 (diagnostic): rows built one at a time, each named before
+ * the driver sees it, so a driver crash names the row it died on. */
+static SRWLOCK s_pxi_trace_lock = SRWLOCK_INIT;
+static int pxi_trace_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_PXI_TRACE"); on = (e && e[0] == '1') ? 1 : 0; }
+    return on;
+}
+
 static int pxi_build_one(const PxiItem* it, gpu_shader gs)
 {
     if (it->clamp && (it->clamp == 2) != (s_uvc_vs != 0)) return -2;
@@ -357,7 +374,27 @@ static int pxi_build_one(const PxiItem* it, gpu_shader gs)
         else {
             /* Only into the library (step C3c): today's releases the pipeline
              * once stored, and a draw loads it from there. */
+            const int trace = pxi_trace_on();
+            if (trace) {
+                AcquireSRWLockExclusive(&s_pxi_trace_lock);
+                printf("[D3D12] index row: building vs %016llx ps %016llx fetch %u clamp %u blend %08x nrt %u rtfmt %u cmask %x cull %u depth %08x\n",
+                       (unsigned long long)it->vs_key, (unsigned long long)it->ps_key, it->fetch, it->clamp, it->blend,
+                       it->nrt, it->rtfmt, it->cmask, it->cull, it->depth);
+#ifdef PS3RECOMP_RSX_HAL_SPV
+                {   /* the SPIR-V files (gpu/spv/<stage>_<this>.spv) */
+                    extern uint64_t gpu_spv_key(uint64_t k, const gpu_layout_desc* layout);
+                    printf("[D3D12] index row: files vs_%016llx ps_%016llx\n",
+                           (unsigned long long)gpu_spv_key(it->vs_key, NULL), (unsigned long long)gpu_spv_key(it->ps_key, NULL));
+                }
+#endif
+                fflush(stdout);
+            }
             const uint32_t how = rc_pipeline_store(&pd);
+            if (trace) {
+                printf("[D3D12] index row: done (%u)\n", how);
+                fflush(stdout);
+                ReleaseSRWLockExclusive(&s_pxi_trace_lock);
+            }
             if (how == GPU_PIPELINE_LOADED) r = 0;
             else if (how != GPU_PIPELINE_FAILED) {
                 if (how == GPU_PIPELINE_STORED) InterlockedIncrement(&s_pso_lib_new);   /* stored in the library */
@@ -415,10 +452,12 @@ static DWORD WINAPI pxi_build_thread(LPVOID gs_id)
                s_pxb_built, s_pxb_had, s_pxb_failed, s_pxb_n, 1000.0 * (perf_now() - s_pxb_t0));
         pxi_why_print(s_pxb_why, "pipeline index", s_pxb_failed);
         if (done == s_pxb_n && s_pxb_hash && !(s_rc_dev->caps.bits & GPU_CAP_PIPELINES_KEPT)) {
-            char path[MAX_PATH + 32], txt[24];
+            char path[MAX_PATH + 32], txt[160];
             pso_lib_path(path, sizeof path, "index.built");   /* (the GPU layer's library's own) */
-            pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx\n",
-                                                       (unsigned long long)s_pxb_hash));
+            /* The list's hash, and the library it went into: on Vulkan one file per driver, which the start's
+             * pass checks before this renderer opens it (rsx_shader_precompile_index_built). */
+            pso_write_file(path, txt, (size_t)snprintf(txt, sizeof txt, "%016llx %s\n",
+                                                       (unsigned long long)s_pxb_hash, rc_be_lib_file(s_rc_dev)));
         }
     }
     InterlockedDecrement(&s_pxb_live);
@@ -435,9 +474,7 @@ static gpu_shader pxi_gs_for(int any_gs_row)
 /* Threads for a start's build (as the manifest's). */
 static int pxi_threads(void)
 {
-    SYSTEM_INFO si; GetSystemInfo(&si);
-    const int nt = (int)si.dwNumberOfProcessors / 4;
-    return nt < 1 ? 1 : nt > 4 ? 4 : nt;
+    return pso_build_threads();
 }
 
 /* pso_lib_tick: the build, once the pass has handed over the list; on as many
@@ -522,6 +559,61 @@ static void pso_builds_finish(void)
     }
 }
 
+#if defined(__ANDROID__)
+#include "../../../runtime/platform/plat.h"   /* plat_android_hold_set */
+#endif
+/* PS3_PSO_HOLD (1 by default on Android, 0 elsewhere): the first present waits until the start's builds
+ * (pso_builds_step) are done, on all but two of the processors (pso_build_threads), while the app shows how far they
+ * are (plat_android_hold_set). On a phone a draw that makes its pipeline costs the GPU thread about 1.5 ms. Without
+ * the hold, the start's builds on a quarter of the processors ran on into the first area: 97 s on 2 threads at a first
+ * start, with 32 draws waiting 44-369 ms on pipelines. The game has drawn nothing worth seeing at its first present.
+ * The quit (s_pso_pre_abort) ends the hold. */
+static void pso_hold(void)
+{
+    static int held;
+    if (held) return;
+    held = 1;
+#if defined(__ANDROID__)
+    const int knob = ps3_env_int("PS3_PSO_HOLD", 1);
+#else
+    const int knob = ps3_env_int("PS3_PSO_HOLD", 0);
+#endif
+    if (knob && s_pso_lib_on && GPU_VALID(s_d3d.vp_layout)) {
+        const double t0 = perf_now();
+        s_pso_hold_wide = 1;
+        const int threads = pso_build_threads();
+        const u32 n0 = s_pso_man_read > s_pso_lib_have ? s_pso_man_read - s_pso_lib_have : 0;
+        const u32 n1 = s_gm_read - s_gm_have;
+        u32 done = 0, total = 0;
+        for (;;) {
+            pso_builds_step();
+            const u32 n2 = s_pxb_ready ? s_pxb_n : 0;
+            const u32 d0 = (u32)s_pso_pre_next < n0 ? (u32)s_pso_pre_next : n0;
+            const u32 d1 = (u32)(s_gmb_built + s_gmb_had + s_gmb_failed);
+            const u32 d2 = (u32)(s_pxb_built + s_pxb_had + s_pxb_failed);
+            total = n0 + n1 + n2;
+            done = d0 + (d1 < n1 ? d1 : n1) + (d2 < n2 ? d2 : n2);
+#if defined(__ANDROID__)
+            plat_android_hold_set(1, done, total);
+#endif
+            /* A list the pass is still handing over is waited for (rsx_shader_precompile_rows_pending): with
+             * nothing else to build, the first present came before it, and the list was built during play. */
+            if (s_pso_pre_abort ||
+                (!s_pso_pre_live && s_gmb_started && !s_gmb_live &&
+                 ((!s_pxb_ready && !rsx_shader_precompile_rows_pending()) || (s_pxb_ready && s_pxb_started && !s_pxb_live)) &&
+                 !s_pso_warm_live))
+                break;
+            Sleep(20);
+        }
+        s_pso_hold_wide = 0;
+        printf("[D3D12] the start's builds held the first present %.0f ms (%u of %u, %d threads)\n",
+               1000.0 * (perf_now() - t0), done, total, threads);
+    }
+#if defined(__ANDROID__)
+    plat_android_hold_set(2, 0, 0);
+#endif
+}
+
 /* Compiled guest-FP pipeline for a draw (VS by cache slot + the FP at fp_addr). */
 static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
                                 gpu_format rtfmt, int exp32, u32 cmask, u32 cull,
@@ -545,6 +637,16 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     }
     if (!GPU_VALID(vsb)) { vsb = s_d3d.vp_vs_shader; vs_idx = -1; }
     if (!GPU_VALID(vsb)) return k_rc_no_pipe;
+    /* RSX_VRAW: the fetch pipeline's variant whose vertex shader takes the
+     * guest's bytes from vertex buffers (the VS entry's vsr) in the layout
+     * s_fp_vlay names. None for the clamp forms, twins and background
+     * variants: the caller then draws with the pipeline. */
+    const u32 vlay = s_fp_vlay;
+    if (vlay) {
+        if (uvclamp || mv || (fxv & FXV_PCF) || vs_idx < 0 || !s_d3d.vp_vs[vs_idx].fetch ||
+            !GPU_VALID(s_d3d.vp_vs[vs_idx].vsr) || vlay >= s_vrl_n) return k_rc_no_pipe;
+        vsb = s_d3d.vp_vs[vs_idx].vsr;
+    }
 
     /* SET_SHADER_PROGRAM low bits = location+1 (same as textures): 1 = LOCAL
      * (VRAM), 2 = MAIN (gcm/cube emits 0x00B90001 for its VRAM-resident FP). */
@@ -580,6 +682,7 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     key.cmask = cmask; key.cull = cull; key.depth = depth; key.cube_mask = cube_mask;
     key.d2c_mask = d2c_mask; key.uvclamp = uvclamp != 0; key.hdrv = hdrv; key.fxv = fxv;
     key.mv = mv != 0;
+    key.vlay = vlay;
     key.pso = k_rc_no_pipe;
     { const VPFPEntry* hit = vp_fp_find(&key);
       /* RSX_SHADOW_SOFT: a soft-edge variant still building in the background
@@ -657,7 +760,9 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
      * run while the title re-patched them per material (Demon's Souls's level
      * surfaces drew black or saturated). The cube mask goes to the decompiler
      * so cube units are declared and sampled as cubes. */
+    const double dec_t0 = perf_on() ? perf_now() : 0.0;
     int n = fp_build_hlsl(vm_base + off, exp32, cube_mask, d2c_mask, hlsl, sizeof hlsl, fp_addr, 1);
+    if (dec_t0 > 0.0) s_perf_pm_dec += perf_now() - dec_t0;
     if (n <= 0) return vp_fp_insert(&key);
     /* FP_LIST=1: every program the title actually compiles, with its size. A
      * fragment program that hangs the GPU shows up here as an implausible
@@ -897,12 +1002,10 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
             }
         }
     }
-    gpu_shader pb = shader_compile_cached(hlsl, strlen(hlsl), "guest_fp", "ps_5_0");
-    if (!GPU_VALID(pb)) {
-        static int _e2=0; if (_e2 < 16 && ++_e2)
-            printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr, sc_msg("?"));
-        return vp_fp_insert(&key);
-    }
+    /* PSO_JOBS_PS (rsxc_fp.inc): in the pre-pass, the batch's job compiles it (pb none until below) */
+    const int ps_late = s_psj_defer && !key.mv && !vlay && psj_ps_on();
+    gpu_shader pb = {0};
+    if (!ps_late && !vp_fp_ps(&pb, hlsl, fp_addr)) return vp_fp_insert(&key);
 
     gpu_pipeline_desc pd;
     vp_fp_desc(&pd, vsb, key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch),
@@ -911,17 +1014,33 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
         pd.rt_format[pd.nrt] = GPU_FORMAT_R16G16_FLOAT;
         pd.nrt++;
     }
-    /* (Not the twins: the index and the manifest name today's pipelines.) */
-    if (!key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
+    if (vlay)   /* RSX_VRAW: the vertex buffers' layout and the shader's decode kinds */
+        for (int k = 0; k < GPU_MAX_VERTEX_ATTRS && k < 16; k++) {
+            pd.vraw_stride[k] = s_vrl[vlay].stride[k];
+            pd.vraw_fmt[k] = s_vrl[vlay].fmt[k];
+            pd.vraw_kind[k] = s_vrl[vlay].kind[k];
+        }
+    t_pso_what[0] = 0;   /* (pso_index_note's row, if it notes one) */
+    /* (Not the twins or RSX_VRAW's variants: the index and the manifest name
+     * today's pipelines.) */
+    if (!key.mv && !vlay && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n)   /* a row for the pipeline index (either clamp form's) */
         pso_index_note(&s_d3d.vp_vs[vs_idx], vm_base + off, exp32, cube_mask, d2c_mask,
                        GPU_VALID(gsb) || key.vs4, blend, nrt, rtfmt, cmask, cull, depth, hdrv, fxv);
+    {   /* which pipeline, for pso_create_cached's waited lines */
+        char row[sizeof t_pso_what];
+        memcpy(row, t_pso_what, sizeof row);
+        snprintf(t_pso_what, sizeof t_pso_what, "fp 0x%08X, %s form, %s", fp_addr,
+                 key.mv ? "motion-vector" : vlay ? "raw"
+                 : (key.vs4 || (vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n && s_d3d.vp_vs[vs_idx].fetch)) ? "fetch" : "plain",
+                 row[0] ? row : "no index row");
+    }
     s_fp_vs4 = (int)key.vs4;
     /* Step P3S: its record in the neutral manifest: the two texts' keys and
      * vp_fp_desc's state (a draw on vp_vs_shader, which no key names, has
      * none). */
     gm_rec rec;
     memset(&rec, 0, sizeof rec);
-    if (s_gm_on && !key.mv && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
+    if (s_gm_on && !key.mv && !vlay && vs_idx >= 0 && vs_idx < s_d3d.vp_vs_n) {
         const VPVSEntry* const ve = &s_d3d.vp_vs[vs_idx];
         rec.vs_key = key.vs4 ? ve->vs4_key : ve->vs_key;
         rec.ps_key = rsxc_shader_key(1, hlsl);
@@ -935,7 +1054,19 @@ static gpu_pipeline vp_get_fp_pso(int vs_idx, u32 fp_addr, u32 blend, int nrt,
     /* In the draw pre-pass: built with the frame's other missing pipelines
      * (psj_finish), which has pb from here. */
     if (key.mv && mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) return k_rc_no_pipe;
-    if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, &rec, &key)) >= 0) return k_rc_no_pipe;
+    /* RSX_VRAW_BG: a raw form in the background too, its draw on the fetch
+     * pipeline meanwhile (the caller's); with no room, its next draw asks
+     * again. */
+    if (vlay && vraw_bg_on() && mvb_can()) {
+        if (!mvb_add(&pd, pb, &rec, &key, NULL, -1, NULL)) sc_shader_drop(&pb);
+        return k_rc_no_pipe;
+    }
+    if (ps_late) {   /* (the batch full: compiled and built now, as before) */
+        if ((s_psj_last = psj_add(&pd, pb, hlsl, &rec, &key)) >= 0) return k_rc_no_pipe;
+        if (!vp_fp_ps(&pb, hlsl, fp_addr)) return vp_fp_insert(&key);
+        pd.ps = pb;
+    } else if (s_psj_defer && (s_psj_last = psj_add(&pd, pb, NULL, &rec, &key)) >= 0)
+        return k_rc_no_pipe;
     const double cp_t0 = perf_on() ? perf_now() : 0.0;
     const gpu_pipeline pso = pso_create_cached(&pd, &rec);
     if (perf_on()) { s_perf_cpso += perf_now() - cp_t0; s_perf_cpso_n++; }

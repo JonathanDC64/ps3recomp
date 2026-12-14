@@ -866,6 +866,10 @@ jobs:
           /tmp/test_rsx_fg_auto
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -UNDEBUG -I libs/video/rsxcore -o /tmp/test_rsx_up_rules libs/video/tests/test_rsx_up_rules.c
           /tmp/test_rsx_up_rules
+          # The present hold (gpu_present_hold.h): interval 2-4's present times where no present can be waited
+          # for (Android). Header only, numbers only.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -UNDEBUG -I libs/video/gpu -o /tmp/test_present_hold libs/video/tests/test_present_hold.c
+          /tmp/test_present_hold
 
       # The Win32 shim every POSIX host runs the runtime through: interlocked
       # widths and return conventions, SRW/CS/condition variables, events,
@@ -950,7 +954,7 @@ jobs:
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         run: |
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include -I runtime/spu \
-                -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c
+                -o /tmp/test_spu_coherency runtime/spu/tests/test_spu_coherency.c runtime/diag/wait_prof.c
           /tmp/test_spu_coherency
 
       # The host inflate that replaces an SPU title's lifted zlib: its output
@@ -977,7 +981,7 @@ jobs:
             runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
             runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_lockline_peer
 
@@ -996,7 +1000,7 @@ jobs:
             runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
             runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_taskset_wake
 
@@ -1023,7 +1027,7 @@ jobs:
             runtime/spu/spu_interp.c runtime/spu/spu_lifted_thread.c \
             runtime/syscalls/spu_fallback.c runtime/syscalls/sdk_version_weak.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_lifted_start
 
@@ -1047,7 +1051,7 @@ jobs:
             runtime/spu/spu_tsp_weak.c runtime/spu/spu_vm_pagemap.c \
             runtime/spu/spurs_policy_blob_weak.c runtime/spu/spu_interp.c \
             runtime/spu/spu_async_pool.c runtime/platform/plat_posix.c \
-            runtime/platform/win32_compat.c \
+            runtime/platform/win32_compat.c runtime/diag/wait_prof.c \
             -lpthread -lm
           /tmp/test_spu_mfc_slots
 

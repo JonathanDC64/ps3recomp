@@ -83,8 +83,11 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max);
  *                       inline constants from b1 (ucode readable for
  *                       RSX_FP_MAX_BYTES); note = 1 records the variant in
  *                       fp_variants.txt. Returns the instruction count.
+ *                       Texts are kept (RSX_FP_TEXT_MEMO, rsxc_shader.c).
  *  rsxc_fp_baked        1 if the last one had more constants than b1 holds
  *                       (baked into its text).
+ *  rsxc_fp_memo_counts  rsxc_fp_build_hlsl's calls so far, and of them
+ *                       those answered with a kept text.
  *  rsxc_fp_inject_uvclamp  the pixel half of the sprite-edge clamp; 0 leaves
  *                       the text as it was.
  *  rsxc_uvclamp_gs_hlsl the geometry half's source (gs_5_0, entry "main").
@@ -103,6 +106,7 @@ int rsxc_shader_fp_variants(const u8* ucode, u32 ucode_len, u32* out, int max);
 int rsxc_fp_build_hlsl(const u8* ucode, int exp32, u32 cube_mask, u32 d2c_mask,
                        char* hlsl, size_t cap, u32 fp_addr, int note);
 int rsxc_fp_baked(void);
+void rsxc_fp_memo_counts(int* calls, int* hits);
 int rsxc_fp_inject_uvclamp(char* hlsl, size_t cap);
 const char* rsxc_uvclamp_gs_hlsl(size_t* len);
 int rsxc_vs_inject_uvclamp(char* hlsl, size_t cap, int fetch);

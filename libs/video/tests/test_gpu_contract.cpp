@@ -24,7 +24,8 @@ static int g_fail = 0;
 static_assert(GPU_FORMAT_R8G8B8A8_UNORM == 28 && GPU_FORMAT_D24_UNORM_S8_UINT == 45, "formats");
 static_assert(GPU_STATE_PIXEL_SHADER_RESOURCE == 0x80 && GPU_STATE_GENERIC_READ == 0xAC3, "states");
 static_assert(GPU_SWIZZLE_IDENTITY == GPU_SWIZZLE(0, 1, 2, 3), "swizzle");
-static_assert(sizeof(gpu_pipeline_desc) == 536, "the pipeline cache's names");
+static_assert(offsetof(gpu_pipeline_desc, vraw_stride) == 536 && sizeof(gpu_pipeline_desc) == 600,
+              "the pipeline cache's names");
 
 GPU_CMD_CHECK(vt_cpp);
 

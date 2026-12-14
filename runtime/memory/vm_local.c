@@ -14,6 +14,8 @@
 
 static volatile uint32_t s_local_size;   /* 0 until the first call */
 
+volatile int32_t vm_guarded_pages;   /* vm.h: vm_touch_host */
+
 uint32_t vm_rsx_local_size(void)
 {
     uint32_t size = s_local_size;

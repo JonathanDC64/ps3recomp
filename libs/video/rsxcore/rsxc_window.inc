@@ -590,9 +590,14 @@ static unsigned win_vk(SDL_Keycode c)
     case SDLK_BACKSLASH:    return 0xDC;   /* VK_OEM_5 */
     case SDLK_RIGHTBRACKET: return 0xDD;   /* VK_OEM_6 */
     case SDLK_APOSTROPHE:   return 0xDE;   /* VK_OEM_7 */
+    case SDLK_AC_BACK:      return 0xA6;   /* VK_BROWSER_BACK: Android's Back (the button or the gesture) */
     default:                return 0;
     }
 }
+
+/* 1 once the overlay took a finger (WM_RSX_FINGER), or said it would (RSX_FINGER_ASK): it handles the touch screen
+ * itself, so SDL's mouse made from touches is left out from then on. (The window thread only.) */
+static int s_fingers_own;
 
 /* Hands the overlay one message; 1 when it took it. */
 static int win_overlay(unsigned msg, unsigned long long wp, long long lp)
@@ -600,6 +605,15 @@ static int win_overlay(unsigned msg, unsigned long long wp, long long lp)
     if (!s_overlay_on || !s_overlay.wndproc) return 0;
     long long r = 0;
     return s_overlay.wndproc(s_overlay.user, s_sdl_window, msg, wp, lp, &r);
+}
+
+/* 1 when SDL's mouse made from a touch is left out: the overlay takes the fingers. Until it has taken one it is asked
+ * (RSX_FINGER_ASK) before each such mouse event, as SDL queues a touch's mouse ahead of its finger: the first touch
+ * would otherwise reach it twice, a click and a finger. */
+static int win_touch_mouse_out(void)
+{
+    if (!s_fingers_own && win_overlay(WM_RSX_FINGER, 0xFFFFull | 3ull << 16 | RSX_FINGER_ASK, 0)) s_fingers_own = 1;
+    return s_fingers_own;
 }
 
 /* A position as Win32 packs it in a message's lParam (signed 16-bit x low, y high). */
@@ -648,8 +662,22 @@ static int win_overlay_event(const SDL_Event* e)
         }
         return 0;
     }
-    case SDL_EVENT_MOUSE_MOTION: {
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_MOTION:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED: {   /* (x and y: 0-1 across the window) */
         if (!input) return 0;
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(s_sdl_window, &w, &h);
+        const unsigned what = e->type == SDL_EVENT_FINGER_DOWN ? 0 : e->type == SDL_EVENT_FINGER_MOTION ? 1
+                            : e->type == SDL_EVENT_FINGER_UP ? 2 : 3;
+        const unsigned long long wp = (unsigned long long)(u16)e->tfinger.fingerID | (unsigned long long)what << 16;
+        if (win_overlay(WM_RSX_FINGER, wp, win_xy((int)(e->tfinger.x * (float)w), (int)(e->tfinger.y * (float)h))))
+            s_fingers_own = 1;
+        return 0;
+    }
+    case SDL_EVENT_MOUSE_MOTION: {
+        if (!input || (e->motion.which == SDL_TOUCH_MOUSEID && win_touch_mouse_out())) return 0;
         win_overlay(WM_MOUSEMOVE, 0, win_pt((int)e->motion.x, (int)e->motion.y));
         const int dx = (int)e->motion.xrel, dy = (int)e->motion.yrel;   /* (SDL3: floats) */
         if (dx || dy) win_overlay(WM_RSX_MOUSE_MOTION, (unsigned long long)(long long)dx, (long long)dy);
@@ -657,7 +685,7 @@ static int win_overlay_event(const SDL_Event* e)
     }
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        if (!input) return 0;
+        if (!input || (e->button.which == SDL_TOUCH_MOUSEID && win_touch_mouse_out())) return 0;
         const int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         unsigned msg;
         unsigned long long wp = 0;
@@ -755,12 +783,24 @@ static SDL_Window* create_window(u32 width, u32 height, const char* title)
         if (own) SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, own);
     }
 #endif
+#if defined(__ANDROID__)
+    /* The whole screen, with the status and navigation bars hidden (SDL's immersive mode) (docs/200). Landscape
+     * only, either way up: SDL lets a resizable window take any orientation, the manifest's notwithstanding. */
+    const SDL_WindowFlags whole = SDL_WINDOW_FULLSCREEN;
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#else
+    const SDL_WindowFlags whole = 0;
+#endif
     SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (D3D12)", cw, ch,
-                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized);
+                                     SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | maximized |
+                                         whole);
     if (w) {
         SDL_SetWindowPosition(w, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         SDL_SetWindowMinimumSize(w, 640, 360);   /* below that an overlay's text overlaps */
+#if !defined(__ANDROID__)
+        /* (Not on Android: there it opens the on-screen keyboard over the game.) */
         SDL_StartTextInput(w);   /* (SDL3: text input is off until asked for, per window) */
+#endif
     }
     rsx_window_icon_sdl(w);   /* the game's own icon (rsx_window_icon.h) */
     return w;
@@ -814,6 +854,18 @@ static int video_start(void)
 
 typedef struct { u32 w, h; const char* title; HANDLE ready; } window_thread_args;
 
+/* The next event, waiting for one. On Android SDL's wait has nothing to block on and checks for events without a
+ * pause, a whole core for nothing (and a hotter phone): there it looks every 2 ms (docs/200). */
+static bool win_wait_event(SDL_Event* e)
+{
+#if defined(__ANDROID__)
+    while (!SDL_PollEvent(e)) SDL_Delay(2);
+    return true;
+#else
+    return SDL_WaitEvent(e);
+#endif
+}
+
 static DWORD WINAPI window_thread(LPVOID p)
 {
     window_thread_args* a = (window_thread_args*)p;
@@ -847,7 +899,7 @@ static DWORD WINAPI window_thread(LPVOID p)
      * sees each event first, as its messages (win_overlay_event); a close it
      * takes is not one. */
     SDL_Event e;
-    while (SDL_WaitEvent(&e)) {
+    while (win_wait_event(&e)) {
         if (e.type == SDL_EVENT_QUIT) {
             s_d3d.window_closed = 1;
         } else if (s_sdl_mail && e.type == s_sdl_mail) {
