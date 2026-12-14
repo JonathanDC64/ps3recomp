@@ -500,7 +500,9 @@ static inline int plat_on_first_thread(void (*fn)(void*), void* arg) { (void)fn;
  * caches), and DES_ANDROID_HOME, the folder the player sees (logs, saves, the knob file). Each returns NULL when the
  * variable is not set. plat_android_start is what SDL_main does first: the two folders from SDL when the variables
  * are not set (an arm64 build under ARM translation does not see the Java side's environment), the log (fds 1 and 2
- * to logcat and <home>/logs/des.log), the knobs in <home>/knobs.txt, then defaults for PS3_SAVEDATA_ROOT,
+ * to logcat and <home>/logs/des.log), the knobs in <home>/knobs.txt, what a restart handed over in <files>/start.env
+ * (an app cannot start its own program again: the game writes there what the new start sets, KEY=VALUE, and what it
+ * does not, -KEY, and has the app started again; read once, then removed), then defaults for PS3_SAVEDATA_ROOT,
  * PS3_HDD0_ROOT, PS3_HDD1_ROOT, PS3_SHADER_CACHE, PS3_GAME_MODULE and PS3_EDAT_PLAIN, each only when it is not set. */
 #if defined(__ANDROID__)
 const char* plat_android_files(void);

@@ -207,12 +207,40 @@ static void android_read_knobs(void)
     fclose(f);
 }
 
-/* What SDL_main does first: the folders, the log, the knobs, then the folder defaults. */
+/* What a restart hands over (plat.h): <files>/start.env, lines of KEY=VALUE (set) or -KEY (unset). Read once: the file
+ * goes first, so a start that fails does not take it again. After the knobs, so the restart's choices win. */
+static void android_read_start_env(void)
+{
+    const char* files = plat_android_files();
+    char path[1100], line[4200];
+    if (!files || snprintf(path, sizeof path, "%s/start.env", files) >= (int)sizeof path) return;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    unlink(path);
+    while (fgets(line, sizeof line, f)) {
+        char* end = line + strlen(line);
+        while (end > line && (end[-1] == '\n' || end[-1] == '\r')) *--end = 0;
+        if (line[0] == '-' && line[1]) {
+            unsetenv(line + 1);
+            fprintf(stderr, "[android] start: %s not set (a restart's)\n", line + 1);
+            continue;
+        }
+        char* eq = strchr(line, '=');
+        if (!eq || eq == line) continue;
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        fprintf(stderr, "[android] start: %s=%s (a restart's)\n", line, eq + 1);
+    }
+    fclose(f);
+}
+
+/* What SDL_main does first: the folders, the log, the knobs, a restart's handover, then the folder defaults. */
 void plat_android_start(void)
 {
     android_find_folders();
     plat_android_log_start();
     android_read_knobs();
+    android_read_start_env();
     android_env_defaults();
 }
 
