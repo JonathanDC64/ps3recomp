@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include "ps3emu/vfs_pack.h"
 
 #ifdef _WIN32
   #include <direct.h>
@@ -23,6 +24,13 @@
   #include <unistd.h>
   #include <dirent.h>
   #include <time.h>     /* nanosleep: the delay in the open-retry loop */
+#endif
+
+/* Game files may lie in the game pack (ps3emu/vfs_pack.h): host_stat is stat() for any other path, and on Windows. */
+#ifdef _WIN32
+  #define host_stat stat
+#else
+  #define host_stat ps3_vfs_stat
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -93,7 +101,7 @@ static void fs_normalize_sep(char* p) {
 static void ps3game_shape(char* path, size_t cap)
 {
     struct stat st;
-    if (!path || !*path || stat(path, &st) == 0)
+    if (!path || !*path || host_stat(path, &st) == 0)
         return;
     char* p = strstr(path, "/PS3_GAME/");
     if (!p) {
@@ -109,7 +117,7 @@ static void ps3game_shape(char* path, size_t cap)
         memcpy(alt, path, head);
         snprintf(alt + head, sizeof alt - head, "/PS3_GAME%s", u);
         fs_normalize_sep(alt);
-        if (stat(alt, &st) == 0) snprintf(path, cap, "%s", alt);
+        if (host_stat(alt, &st) == 0) snprintf(path, cap, "%s", alt);
         return;
     }
     char alt[1024];
@@ -118,7 +126,7 @@ static void ps3game_shape(char* path, size_t cap)
         return;
     memcpy(alt, path, head);
     snprintf(alt + head, sizeof alt - head, "/%s", p + 10);
-    if (stat(alt, &st) != 0)
+    if (host_stat(alt, &st) != 0)
         return;
     snprintf(path, cap, "%s", alt);
 }
@@ -373,13 +381,13 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
      * USRDIR-relative path under <root>/extracted does, use that. Additive: only
      * affects paths unresolved at the primary location. */
     struct stat st;
-    if (stat(host_path, &st) != 0) {
+    if (host_stat(host_path, &st) != 0) {
         const char* usr = strstr(ps3_path, "/USRDIR/");
         if (usr) {
             char alt[1024];
             snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
             fs_normalize_sep(alt);
-            if (stat(alt, &st) == 0)
+            if (host_stat(alt, &st) == 0)
                 snprintf(host_path, (size_t)host_path_size, "%s", alt);
         }
     }
@@ -399,11 +407,11 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
     /* Use the STRIPPED path and do not require a relative spelling: the title
      * reports Working Path "/" and opens "/Data/Resources/first.xml", which is
      * absolute but still means "relative to my USRDIR". */
-    if (stat(host_path, &st) != 0) {
+    if (host_stat(host_path, &st) != 0) {
         char alt2[1024];
         snprintf(alt2, sizeof(alt2), "%s/USRDIR/%s", g_sys_fs_root, rel);
         fs_normalize_sep(alt2);
-        if (stat(alt2, &st) == 0)
+        if (host_stat(alt2, &st) == 0)
             snprintf(host_path, (size_t)host_path_size, "%s", alt2);
     }
     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
@@ -514,7 +522,7 @@ int64_t sys_fs_open(ppu_context* ctx)
             mode = "rb";
     }
 
-    FILE* fp = fopen(host_path, mode);
+    FILE* fp = ps3_vfs_fopen(host_path, mode);
 
     /* Transient open failures: on Windows an existing, correctly-pathed file can
      * intermittently fail to open (AV/indexer holding a share lock, or momentary
@@ -528,7 +536,7 @@ int64_t sys_fs_open(ppu_context* ctx)
      * libxml2 probes /etc/xml/catalog there, and that file is absent by design.
      * A share-lock/handle-pressure failure (the case this retry exists for)
      * reports EACCES/EBUSY, not ENOENT, so the recovery still works. */
-    if (!fp && errno != ENOENT &&
+    if (!fp && errno != ENOENT && !ps3_vfs_pack_owns(host_path) &&
         !(flags & (CELL_FS_O_CREAT | CELL_FS_O_WRONLY | CELL_FS_O_TRUNC))) {
         for (int _r = 0; !fp && _r < 3000; _r++) {
 #ifdef _WIN32
@@ -541,7 +549,7 @@ int64_t sys_fs_open(ppu_context* ctx)
              * and the recovery this exists for never happens. */
             { struct timespec _d = { 0, 1000 * 1000 }; nanosleep(&_d, NULL); }
 #endif
-            fp = fopen(host_path, mode);
+            fp = ps3_vfs_fopen(host_path, mode);
         }
         if (fp) fprintf(stderr, "[sys_fs] open recovered after retry: %s\n", host_path);
     }
@@ -559,14 +567,14 @@ int64_t sys_fs_open(ppu_context* ctx)
      * correctly; sys_fs is the third filesystem path and never got it. */
     if (!fp) {
         struct stat _sd;
-        if (stat(host_path, &_sd) == 0 && (_sd.st_mode & S_IFMT) == S_IFDIR) {
+        if (host_stat(host_path, &_sd) == 0 && (_sd.st_mode & S_IFMT) == S_IFDIR) {
             fprintf(stderr, "[sys_fs] open -> EISDIR (directory): %s\n", host_path);
             return (int64_t)(int32_t)CELL_EISDIR;
         }
     }
 
     if (!fp) {
-        { struct stat _s2; int _ex = (stat(host_path,&_s2)==0);
+        { struct stat _s2; int _ex = (host_stat(host_path,&_s2)==0);
           fprintf(stderr, "[sys_fs] open FAILED: %s (errno=%d %s, exists=%d, size=%lld)\n",
                   host_path, errno, strerror(errno), _ex, _ex?(long long)_s2.st_size:-1LL); }
         return (int64_t)(int32_t)CELL_ENOENT;
@@ -835,7 +843,7 @@ int64_t sys_fs_stat(ppu_context* ctx)
 #ifdef _WIN32
     if (_stat64(host_path, (struct _stat64*)&st) != 0)
 #else
-    if (stat(host_path, &st) != 0)
+    if (ps3_vfs_stat(host_path, &st) != 0)
 #endif
     {
         return (int64_t)(int32_t)CELL_ENOENT;
@@ -869,8 +877,7 @@ int64_t sys_fs_fstat(ppu_context* ctx)
     int fno = _fileno(f->fp);
     if (_fstat64(fno, (struct _stat64*)&st) != 0)
 #else
-    int fno = fileno(f->fp);
-    if (fstat(fno, &st) != 0)
+    if (ps3_vfs_fstat(f->fp, &st) != 0)
 #endif
     {
         return (int64_t)(int32_t)CELL_EBADF;
@@ -916,8 +923,9 @@ int64_t sys_fs_opendir(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ENOENT;
     d->first_read = 1;
 #else
-    d->dp = opendir(host_path);
-    if (!d->dp)
+    d->pk = ps3_vfs_pack_owns(host_path) ? ps3_vfs_opendir(host_path) : NULL;
+    if (!d->pk) d->dp = opendir(host_path);
+    if (!d->dp && !d->pk)
         return (int64_t)(int32_t)CELL_ENOENT;
 #endif
 
@@ -969,13 +977,17 @@ int64_t sys_fs_readdir(ppu_context* ctx)
         is_dir = (d->find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
     }
 #else
-    struct dirent* entry = readdir(d->dp);
-    if (!entry) {
+    struct dirent* entry = d->pk ? NULL : readdir(d->dp);
+    if (d->pk && d->pk_dots < 2) { name = d->pk_dots++ ? ".." : "."; is_dir = 1; }   /* as a plain folder lists them */
+    else if (d->pk) name = ps3_vfs_readdir(d->pk, &is_dir);
+    if (d->pk ? !name : !entry) {
         if (nread_addr != 0) write_be64(nread_addr, 0);
         return CELL_OK;
     }
-    name = entry->d_name;
-    is_dir = (entry->d_type == DT_DIR) ? 1 : 0;
+    if (entry) {
+        name = entry->d_name;
+        is_dir = (entry->d_type == DT_DIR) ? 1 : 0;
+    }
 #endif
 
     if (dirent_addr != 0 && name != NULL) {
@@ -1017,6 +1029,7 @@ int64_t sys_fs_closedir(ppu_context* ctx)
     if (d->find_handle != INVALID_HANDLE_VALUE)
         FindClose(d->find_handle);
 #else
+    if (d->pk) ps3_vfs_closedir(d->pk);
     if (d->dp) closedir(d->dp);
 #endif
 
@@ -1183,6 +1196,7 @@ void sys_fs_init(lv2_syscall_table* tbl)
 {
     memset(g_sys_fs_fds,  0, sizeof(g_sys_fs_fds));
     memset(g_sys_fs_dirs, 0, sizeof(g_sys_fs_dirs));
+    (void)ps3_vfs_pack_active();   /* mount a game pack now, not inside the first guest call */
 
     lv2_syscall_register(tbl, SYS_FS_OPEN,      sys_fs_open);
     lv2_syscall_register(tbl, SYS_FS_READ,       sys_fs_read);

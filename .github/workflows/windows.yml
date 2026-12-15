@@ -432,6 +432,15 @@ jobs:
           .\test_vfs_any_case.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # The game pack read in place: there is no pack on Windows, the test checks the calls pass through.
+      - name: Run the game pack test
+        if: ${{ !cancelled() }}
+        run: |
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_vfs_pack.exe libs/filesystem/tests/test_vfs_pack.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_vfs_pack.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       # A save file that another program holds (a virus scanner or a sync
       # client reading it the moment it is written): the swap of its temp file
       # waits the hold out, a longer one gets the file written in place, and a

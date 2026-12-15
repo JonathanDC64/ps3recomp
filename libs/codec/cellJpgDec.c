@@ -12,6 +12,7 @@
 
 #include "cellJpgDec.h"
 #include "cellFs.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,7 +91,7 @@ static int jpgdec_load_source(JpgDecSubState* sub)
             return -1;
         }
 
-        FILE* f = fopen(host_path, "rb");
+        FILE* f = ps3_vfs_fopen(host_path, "rb");
         if (!f) {
             printf("[cellJpgDec] Cannot open file: %s (host: %s)\n",
                    sub->src.fileName, host_path);

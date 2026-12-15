@@ -16,7 +16,7 @@ target_include_directories(test_cellPamf PRIVATE "${PROJECT_SOURCE_DIR}/include"
 add_test(NAME pamf_reader COMMAND test_cellPamf)
 
 # cellAtrac's stand-in tracks: a WAV in place of an ATRAC3plus track, through the title's API.
-add_executable(test_atrac_standin test_atrac_standin.c ../atrac_host.c)
+add_executable(test_atrac_standin test_atrac_standin.c ../atrac_host.c ../../filesystem/vfs_pack.c)
 target_include_directories(test_atrac_standin PRIVATE "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(test_atrac_standin PRIVATE ${VDEC_TEST_LIBS})
 add_test(NAME atrac_standin COMMAND test_atrac_standin)
@@ -55,7 +55,7 @@ set_tests_properties(vdec_ffmpeg_missing PROPERTIES ENVIRONMENT
 # A stand-in track's file through FFmpeg's readers (atrac_host.c): a FLAC the
 # test writes. Skipped (77) when the headers have no libavformat and
 # libswresample; with them, a missing library fails.
-add_executable(test_atrac_host_ffmpeg test_atrac_host_ffmpeg.c ../atrac_host.c ../ffmpeg_runtime.c)
+add_executable(test_atrac_host_ffmpeg test_atrac_host_ffmpeg.c ../atrac_host.c ../ffmpeg_runtime.c ../../filesystem/vfs_pack.c)
 target_include_directories(test_atrac_host_ffmpeg PRIVATE
     "${PROJECT_SOURCE_DIR}/include" "${PS3RECOMP_FFMPEG_INCLUDE_DIR}")
 target_compile_definitions(test_atrac_host_ffmpeg PRIVATE PS3RECOMP_FFMPEG_RUNTIME)
@@ -72,7 +72,8 @@ if(NOT WIN32 AND PS3RECOMP_AVCODEC_LIBRARY AND PS3RECOMP_AVUTIL_LIBRARY)
     find_package(Threads REQUIRED)
     add_executable(test_sail_movie test_sail_movie.cpp
         "${PROJECT_SOURCE_DIR}/libs/codec/sail_movie.cpp"
-        "${PROJECT_SOURCE_DIR}/libs/codec/ffmpeg_runtime.c")
+        "${PROJECT_SOURCE_DIR}/libs/codec/ffmpeg_runtime.c"
+        "${PROJECT_SOURCE_DIR}/libs/filesystem/vfs_pack.c")
     target_include_directories(test_sail_movie PRIVATE
         "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/libs/codec" "${PS3RECOMP_FFMPEG_INCLUDE_DIR}")
     target_compile_definitions(test_sail_movie PRIVATE PS3RECOMP_FFMPEG_RUNTIME)

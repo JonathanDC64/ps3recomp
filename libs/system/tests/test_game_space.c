@@ -21,6 +21,7 @@ static int test_statvfs(const char* path, struct statvfs* out)
 }
 #define statvfs(path, out) test_statvfs(path, out)
 #include "../cellGame.c"
+#include "../../filesystem/tests/vfs_pack_stub.h"   /* (no game pack in this test) */
 uint8_t* vm_base;
 const char* ppu_vfs_root;   /* (content_root's fallback; unused once the content path is set) */
 uint32_t ppu_vm_size;

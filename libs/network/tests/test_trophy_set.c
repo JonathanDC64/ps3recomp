@@ -6,6 +6,7 @@
  */
 #include "../sceNpTrophy.c"
 #include "../np_trophy_set.c"
+#include "../../filesystem/tests/vfs_pack_stub.h"   /* (no game pack in this test) */
 
 #ifdef _WIN32
 #define test_rmdir(p) _rmdir(p)

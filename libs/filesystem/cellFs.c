@@ -9,6 +9,7 @@
 #include "../../runtime/platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 #include "ps3emu/endian.h"
 #include "ps3emu/vfs_path.h"
+#include "ps3emu/vfs_pack.h"   /* a game folder read in place */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -44,7 +45,7 @@
 #  include <dirent.h>
 #  include <sys/types.h>
 #  define HOST_MKDIR(p)   mkdir(p, 0755)
-#  define HOST_STAT       stat
+#  define HOST_STAT       ps3_vfs_stat   /* (stat() for a path outside the game pack) */
 #  define HOST_STAT_T     struct stat
 #  define HOST_FSTAT      fstat
 #endif
@@ -324,6 +325,8 @@ typedef struct {
     int              done;
 #else
     DIR* host_dir;
+    ps3_vfs_dir* pk;   /* a folder of the game pack, in place of host_dir */
+    int pk_dots;       /* its "." and ".." given so far */
 #endif
 } FsDirSlot;
 
@@ -436,7 +439,7 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     }
 
     const char* mode = flags_to_mode(flags);
-    FILE* fp = fopen(host_path, mode);
+    FILE* fp = ps3_vfs_fopen(host_path, mode);
 
     /* If open for read failed and CREAT is set, try creating */
     if (!fp && (flags & CELL_FS_O_CREAT)) {
@@ -604,9 +607,8 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
             return CELL_OK;
         }
 #else
-        int file_no = fileno(s_files[fd].host_fp);
         HOST_STAT_T hst;
-        if (HOST_FSTAT(file_no, &hst) == 0) {
+        if (ps3_vfs_fstat(s_files[fd].host_fp, &hst) == 0) {
             fill_cellfs_stat(sbh, &hst);
             return CELL_OK;
         }
@@ -799,8 +801,9 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
         s_dirs[slot].done = 0;
     }
 #else
-    s_dirs[slot].host_dir = opendir(host_path);
-    if (!s_dirs[slot].host_dir) {
+    s_dirs[slot].pk = ps3_vfs_pack_owns(host_path) ? ps3_vfs_opendir(host_path) : NULL;
+    if (!s_dirs[slot].pk) s_dirs[slot].host_dir = opendir(host_path);
+    if (!s_dirs[slot].host_dir && !s_dirs[slot].pk) {
         s_dirs[slot].in_use = 0;
         printf("[cellFs] Opendir: opendir('%s') failed: %s\n", host_path, strerror(errno));
         return (s32)CELL_ENOENT;
@@ -850,21 +853,26 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 
     *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));
 #else
-    struct dirent* de = readdir(s_dirs[fd].host_dir);
-    if (!de) {
+    int pk_dir = 0;
+    struct dirent* de = s_dirs[fd].pk ? NULL : readdir(s_dirs[fd].host_dir);
+    const char* de_name = NULL;
+    if (s_dirs[fd].pk && s_dirs[fd].pk_dots < 2) { de_name = s_dirs[fd].pk_dots++ ? ".." : "."; pk_dir = 1; }   /* as a plain folder lists them */
+    else if (s_dirs[fd].pk) de_name = ps3_vfs_readdir(s_dirs[fd].pk, &pk_dir);
+    else if (de) de_name = de->d_name;
+    if (!de_name) {
         *(u64*)gptr(nread) = 0;
         return CELL_OK;
     }
 
     memset(ent, 0, sizeof(*ent));
     char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de->d_name);
+    snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de_name);
     HOST_STAT_T hst;
-    if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
+    if (s_dirs[fd].pk ? pk_dir : (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR)))
         ent->d_type = CELL_FS_TYPE_DIRECTORY;
     else
         ent->d_type = CELL_FS_TYPE_REGULAR;
-    strncpy(ent->d_name, de->d_name, CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1);
+    strncpy(ent->d_name, de_name, CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1);
     ent->d_name[CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1] = '\0';
     ent->d_namlen = (u8)strlen(ent->d_name);
 
@@ -888,6 +896,10 @@ s32 cellFsClosedir(CellFsDir fd)
         s_dirs[fd].find_handle = INVALID_HANDLE_VALUE;
     }
 #else
+    if (s_dirs[fd].pk) {
+        ps3_vfs_closedir(s_dirs[fd].pk);
+        s_dirs[fd].pk = NULL;
+    }
     if (s_dirs[fd].host_dir) {
         closedir(s_dirs[fd].host_dir);
         s_dirs[fd].host_dir = NULL;

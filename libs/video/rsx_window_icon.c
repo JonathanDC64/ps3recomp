@@ -2,6 +2,7 @@
  * ps3recomp - the window's icon from the game's own ICON0.PNG (rsx_window_icon.h).
  */
 #include "rsx_window_icon.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,7 @@ static unsigned char* read_file(const char* path, size_t* size)
     if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof wide / sizeof wide[0])) > 0)
         f = _wfopen(wide, L"rb");
 #else
-    f = fopen(path, "rb");
+    f = ps3_vfs_fopen(path, "rb");
 #endif
     if (!f) return NULL;
     unsigned char* data = NULL;

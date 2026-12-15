@@ -10,6 +10,7 @@
  */
 #define PS3RECOMP_NO_DECRYPT 1
 #include "../edat.c"
+#include "vfs_pack_stub.h"   /* (no game pack in this test) */
 
 #ifdef _WIN32
 #define rmdir _rmdir

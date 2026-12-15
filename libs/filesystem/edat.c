@@ -4,6 +4,7 @@
  */
 
 #include "edat.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -36,7 +37,7 @@ static uint64_t hdr_be64(const uint8_t* p)
 
 int edat_is_npd(const char* host_path)
 {
-    FILE* f = fopen(host_path, "rb");
+    FILE* f = ps3_vfs_fopen(host_path, "rb");
     if (!f) return 0;
     uint8_t m[4] = {0};
     size_t n = fread(m, 1, 4, f);
@@ -74,7 +75,7 @@ static void make_dirs(const char* dir)
 /* The plaintext's size, as the NPD file's header gives it. 0 if it cannot be read. */
 static int edat_plain_size(const char* host_path, uint64_t* size)
 {
-    FILE* f = fopen(host_path, "rb");
+    FILE* f = ps3_vfs_fopen(host_path, "rb");
     if (!f) return 0;
     uint8_t hdr[0x90];
     const size_t n = fread(hdr, 1, sizeof hdr, f);
@@ -109,11 +110,11 @@ int edat_mod_plain_copy(const char* locked_path, char* buf, size_t cap)
 static int same_bytes(const char* a, const char* b, uint64_t size)
 {
     struct stat st;
-    if (stat(b, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || (uint64_t)st.st_size != size) return 0;
+    if (ps3_vfs_stat(b, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || (uint64_t)st.st_size != size) return 0;
     enum { CHUNK = 65536 };
     uint8_t* buf = (uint8_t*)malloc(2 * CHUNK);   /* (not on the stack: any guest thread may open a file) */
-    FILE* fa = buf ? fopen(a, "rb") : NULL;
-    FILE* fb = fa ? fopen(b, "rb") : NULL;
+    FILE* fa = buf ? ps3_vfs_fopen(a, "rb") : NULL;
+    FILE* fb = fa ? ps3_vfs_fopen(b, "rb") : NULL;
     int same = fa && fb;
     while (same) {
         const size_t n = fread(buf, 1, CHUNK, fa);
@@ -164,6 +165,15 @@ static int mod_game_twin_search(const char* mod_path, const char* game_path, uin
     } while (!found && FindNextFileA(h, &fd));
     FindClose(h);
 #else
+    if (ps3_vfs_pack_owns(dir)) {   /* the game's folder in the game pack */
+        ps3_vfs_dir* pd = ps3_vfs_opendir(dir);
+        const char* nm;
+        if (!pd) return 0;
+        while (!found && (nm = ps3_vfs_readdir(pd, NULL)) != NULL)
+            if (nm[0] != '.') found = twin_in(mod_path, size, dir, nm, buf, cap);
+        ps3_vfs_closedir(pd);
+        return found;
+    }
     DIR* d = opendir(dir);
     if (!d) return 0;
     for (struct dirent* e; !found && (e = readdir(d)) != NULL;)
@@ -321,11 +331,19 @@ const char* edat_resolve(const char* host_path, char* buf, size_t cap)
     /* PS3_EDAT_CACHE=<folder>: the decrypted copies go there, not beside their sources (the game folder is only read). */
     const char* dir = getenv("PS3_EDAT_CACHE");
     if (dir && !dir[0]) dir = NULL;
+    if (!dir && ps3_vfs_pack_owns(host_path)) {   /* a copy beside it would go below the game pack, which is only read */
+        static int said;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[edat] %s is encrypted, in the game pack; without PS3_EDAT_PLAIN or PS3_EDAT_CACHE it is not decrypted\n", host_path);
+        }
+        return host_path;
+    }
     const int n = edat_cache_path(host_path, dir, buf, cap);
     if (n < 0 || (size_t)n >= cap) return host_path;
 
     struct stat ss, ds;
-    if (stat(host_path, &ss) == 0 && stat(buf, &ds) == 0 && ds.st_mtime >= ss.st_mtime)
+    if (ps3_vfs_stat(host_path, &ss) == 0 && stat(buf, &ds) == 0 && ds.st_mtime >= ss.st_mtime)
         return buf;                                    /* cache still valid */
     if (dir) make_dirs(dir);                           /* (the first time it is needed) */
 

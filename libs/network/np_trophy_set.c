@@ -9,6 +9,7 @@
  */
 
 #include "np_trophy_set.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -437,7 +438,7 @@ int np_trophy_set_load(np_trophy_set* set, const char* trp_path, int lang)
     FILE* f;
 
     memset(set, 0, sizeof *set);
-    f = fopen(trp_path, "rb");
+    f = ps3_vfs_fopen(trp_path, "rb");
     if (!f)
         return NP_TROPHY_SET_ERR_OPEN;
 
@@ -528,7 +529,7 @@ int np_trophy_set_read_blob(const char* trp_path, uint64_t offset, uint64_t size
     *out_size = 0;
     if (size == 0 || size > TRP_MAX_BLOB)
         return NP_TROPHY_SET_ERR_FORMAT;
-    f = fopen(trp_path, "rb");
+    f = ps3_vfs_fopen(trp_path, "rb");
     if (!f)
         return NP_TROPHY_SET_ERR_OPEN;
     buf = malloc((size_t)size);
@@ -572,7 +573,7 @@ static void consider_folder(const char* dir, const char* n, char* best)
     if (!folder_name_ok(n) || (best[0] && strcmp(n, best) >= 0))
         return;
     snprintf(path, sizeof path, "%s/%s/TROPHY.TRP", dir, n);
-    f = fopen(path, "rb");
+    f = ps3_vfs_fopen(path, "rb");
     if (!f)
         return;
     fclose(f);
@@ -596,13 +597,21 @@ int np_trophy_set_find_folder(const char* host_tropdir, char* name, size_t cap)
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 #else
-    DIR* d = opendir(host_tropdir);
+    ps3_vfs_dir* pd = ps3_vfs_pack_owns(host_tropdir) ? ps3_vfs_opendir(host_tropdir) : NULL;   /* (a game pack) */
+    DIR* d = pd ? NULL : opendir(host_tropdir);
     struct dirent* de;
-    if (!d)
+    if (!d && !pd)
         return -1;
-    while ((de = readdir(d)) != NULL)
-        consider_folder(host_tropdir, de->d_name, best);
-    closedir(d);
+    if (pd) {
+        const char* pn;
+        while ((pn = ps3_vfs_readdir(pd, NULL)) != NULL)
+            consider_folder(host_tropdir, pn, best);
+        ps3_vfs_closedir(pd);
+    } else {
+        while ((de = readdir(d)) != NULL)
+            consider_folder(host_tropdir, de->d_name, best);
+        closedir(d);
+    }
 #endif
     if (!best[0] || cap < sizeof best)
         return -1;

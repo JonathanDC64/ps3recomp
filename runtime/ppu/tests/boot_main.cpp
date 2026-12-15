@@ -24,6 +24,7 @@
 #include <stdarg.h>
 #include "ps3emu/ppu_lift.h"     /* ppu_context, function_table: the lift's fixed part */
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_ms_kv -- boot milestone log */
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 /* PPU_THREAD_LOCAL only -- NOT ppu_context.h, which would redefine the struct
  * ps3emu/ppu_lift.h already declares. The fixed header defines the qualifier
  * too; the #ifndef in both makes the pair harmless. */
@@ -2945,7 +2946,7 @@ int main(int argc, char** argv)
         int found = 0;
         for (size_t i = 0; i < sizeof kSfoLayouts / sizeof kSfoLayouts[0]; i++) {
             snprintf(sfo, sizeof sfo, kSfoLayouts[i], ppu_vfs_root);
-            FILE* f = fopen(sfo, "rb");
+            FILE* f = ps3_vfs_fopen(sfo, "rb");
             if (f) { fclose(f); found = 1; break; }
         }
         if (!found)

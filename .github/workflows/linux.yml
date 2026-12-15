@@ -697,6 +697,14 @@ jobs:
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_any_case libs/filesystem/tests/test_vfs_any_case.c
           (cd /tmp && /tmp/test_vfs_any_case)
 
+      # The game pack read in place: a small pack written and read back (names in any case, streams, listings,
+      # a bad stamp or a missing part refused, paths outside the pack passed through).
+      - name: Run the game pack test
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -o /tmp/test_vfs_pack libs/filesystem/tests/test_vfs_pack.c
+          (cd /tmp && /tmp/test_vfs_pack)
+
       # A host stick to the PS3's axis bytes: the radial deadzone and RPCS3's
       # squircling (pad_stick.h), on directions, lengths and the deadzone's edge.
       - name: Run the stick conversion test

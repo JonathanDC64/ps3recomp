@@ -16,6 +16,7 @@
 #include "ps3emu/ppu_lift.h"   /* ppu_context */
 #include "ps3emu/ps3_knob.h"
 #include "ps3emu/vfs_path.h"
+#include "ps3emu/vfs_pack.h"   /* a game folder read in place */
 #include "../../libs/filesystem/edat.h"
 #include "ps3emu/nid.h"      /* ps3_compute_nid */
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
@@ -183,6 +184,8 @@ static FILE* g_files[FS_MAX];
 static uint8_t g_fd_usm[FS_MAX];
 static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */   /* 1 if this fd is an open .usm movie (read tracker) */
 static DIR*  g_dirs[FS_MAX];
+static int g_pdots[FS_MAX];   /* its "." and ".." given so far */
+static ps3_vfs_dir* g_pdirs[FS_MAX];   /* a folder of the game pack, in place of g_dirs[] */
 
 /* FS_TIME=1: a timestamped open/close timeline. Each close reports what the
  * descriptor did while open (reads, bytes, host time inside fread/fwrite, time
@@ -203,12 +206,17 @@ static char  g_dir_path[FS_MAX][1024];   /* host path per open dir (for readdir 
 
 static int fd_alloc_file(FILE* f)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_files[i] = f; return i; }
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i] && !g_pdirs[i]) { g_files[i] = f; return i; }
     return -1;
 }
 static int fd_alloc_dir(DIR* d)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_dirs[i] = d; return i; }
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i] && !g_pdirs[i]) { g_dirs[i] = d; return i; }
+    return -1;
+}
+static int fd_alloc_pdir(ps3_vfs_dir* d)
+{
+    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i] && !g_pdirs[i]) { g_pdirs[i] = d; g_pdots[i] = 0; return i; }
     return -1;
 }
 
@@ -247,12 +255,15 @@ static void cellFsOpen(ppu_context* ctx)
      * S_IFMT/S_IFDIR rather than S_ISDIR: MSVC's CRT does not define the macro. */
     {
         struct stat _dst;
-        if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+        if (ps3_vfs_stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
             ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
             return;
         }
     }
-    int hfd = open(hpath, oflags | O_BINARY, 0666);
+    /* A file of the game pack is read in place: a stream, no descriptor. */
+    const bool packed = ps3_vfs_pack_owns(hpath);
+    FILE* pf = packed ? ps3_vfs_fopen(hpath, oflags == O_RDONLY ? "rb" : "wb") : nullptr;
+    int hfd = packed ? (pf ? 0 : -1) : open(hpath, oflags | O_BINARY, 0666);
     if (hfd < 0) {
         fprintf(stderr, "[fs] open FAIL '%s' -> '%s' (flags=0x%X errno=%d)\n",
                 gpath, hpath, flags, errno);
@@ -263,9 +274,9 @@ static void cellFsOpen(ppu_context* ctx)
                         : (acc == CELL_FS_O_WRONLY)
                           ? ((flags & CELL_FS_O_APPEND) ? "ab" : "wb")
                           : "rb";
-    FILE* f = fdopen(hfd, fmode);
+    FILE* f = packed ? pf : fdopen(hfd, fmode);
     if (!f) {
-        close(hfd);
+        if (!packed) close(hfd);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;
     }
     int fd = fd_alloc_file(f);
@@ -334,14 +345,16 @@ static void cellFsSdataOpen(ppu_context* ctx)
       const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
       if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
 
-    int hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
+    const bool packed = ps3_vfs_pack_owns(hpath);
+    FILE* pf = packed ? ps3_vfs_fopen(hpath, "rb") : nullptr;
+    int hfd = packed ? (pf ? 0 : -1) : open(hpath, O_RDONLY | O_BINARY, 0666);
     if (hfd < 0) {
         fprintf(stderr, "[fs] SdataOpen FAIL '%s' -> '%s'\n", gpath, hpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
     if (g_fs_open_hook) g_fs_open_hook(gpath);
-    FILE* f = fdopen(hfd, "rb");
-    if (!f) { close(hfd); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    FILE* f = packed ? pf : fdopen(hfd, "rb");
+    if (!f) { if (!packed) close(hfd); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     /* If the file IS still NPD-encrypted, we can't serve it plaintext here --
      * warn loudly rather than hand back ciphertext the title will choke on.
      * Use portable fread/fseek (POSIX read()/ssize_t aren't available under the
@@ -605,7 +618,7 @@ static void cellFsStat(ppu_context* ctx)
     uint32_t sb = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
     struct stat st;
-    if (stat(hpath, &st) != 0) {
+    if (ps3_vfs_stat(hpath, &st) != 0) {
         if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
@@ -651,11 +664,12 @@ static void cellFsOpendir(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
     host_path(hpath, sizeof hpath, gpath);
-    DIR* d = opendir(hpath);
-    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
-    if (!d) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
-    int fd = fd_alloc_dir(d);
-    if (fd < 0) { closedir(d); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    ps3_vfs_dir* pd = ps3_vfs_pack_owns(hpath) ? ps3_vfs_opendir(hpath) : nullptr;   /* (a game pack folder) */
+    DIR* d = pd ? nullptr : opendir(hpath);
+    if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, (d || pd) ? "OK" : "ENOENT");
+    if (!d && !pd) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+    int fd = pd ? fd_alloc_pdir(pd) : fd_alloc_dir(d);
+    if (fd < 0) { if (pd) ps3_vfs_closedir(pd); else closedir(d); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     strncpy(g_dir_path[fd], hpath, sizeof g_dir_path[fd] - 1);
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
     ctx->gpr[3] = CELL_OK;
@@ -667,17 +681,29 @@ static void cellFsReaddir(ppu_context* ctx)
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t dirent = (uint32_t)ctx->gpr[4];
     uint32_t nread_ptr = (uint32_t)ctx->gpr[5];
-    if (fd < 0 || fd >= FS_MAX || !g_dirs[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    struct dirent* e = readdir(g_dirs[fd]);
-    if (!e) { if (nread_ptr) vm_write64(nread_ptr, 0); ctx->gpr[3] = CELL_OK; return; }
-    char full[1300]; struct stat st;
-    snprintf(full, sizeof full, "%s/%s", g_dir_path[fd], e->d_name);
-    uint8_t type = (stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
-                   ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
-    size_t nl = strlen(e->d_name); if (nl > 255) nl = 255;
+    if (fd < 0 || fd >= FS_MAX || (!g_dirs[fd] && !g_pdirs[fd])) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    const char* ename = nullptr;
+    uint8_t type = CELL_FS_TYPE_REG;
+    if (g_pdirs[fd]) {   /* a game pack folder: the pack says which are folders */
+        int is_dir = 0;
+        if (g_pdots[fd] < 2) { ename = g_pdots[fd]++ ? ".." : "."; is_dir = 1; }   /* as a plain folder lists them */
+        else ename = ps3_vfs_readdir(g_pdirs[fd], &is_dir);
+        if (is_dir) type = CELL_FS_TYPE_DIR;
+    } else {
+        struct dirent* e = readdir(g_dirs[fd]);
+        if (e) ename = e->d_name;
+    }
+    if (!ename) { if (nread_ptr) vm_write64(nread_ptr, 0); ctx->gpr[3] = CELL_OK; return; }
+    if (!g_pdirs[fd]) {
+        char full[1300]; struct stat st;
+        snprintf(full, sizeof full, "%s/%s", g_dir_path[fd], ename);
+        type = (stat(full, &st) == 0 && (st.st_mode & S_IFDIR))
+               ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
+    }
+    size_t nl = strlen(ename); if (nl > 255) nl = 255;
     vm_base[dirent + 0] = type;
     vm_base[dirent + 1] = (uint8_t)nl;
-    for (size_t i = 0; i < nl; i++) vm_base[dirent + 2 + i] = (uint8_t)e->d_name[i];
+    for (size_t i = 0; i < nl; i++) vm_base[dirent + 2 + i] = (uint8_t)ename[i];
     vm_base[dirent + 2 + nl] = 0;
     if (nread_ptr) vm_write64(nread_ptr, 0x102);
     ctx->gpr[3] = CELL_OK;
@@ -687,6 +713,7 @@ static void cellFsClosedir(ppu_context* ctx)
 {
     int fd = (int)(uint32_t)ctx->gpr[3];
     if (fd >= 0 && fd < FS_MAX && g_dirs[fd]) { closedir(g_dirs[fd]); g_dirs[fd] = nullptr; }
+    if (fd >= 0 && fd < FS_MAX && g_pdirs[fd]) { ps3_vfs_closedir(g_pdirs[fd]); g_pdirs[fd] = nullptr; }
     ctx->gpr[3] = CELL_OK;
 }
 

@@ -22,6 +22,7 @@
  */
 
 #include "edat.h"
+#include "ps3emu/vfs_pack.h"   /* the encrypted file may lie in the game pack */
 
 #include <ctype.h>
 #include <stdio.h>
@@ -435,7 +436,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
         }
     }
 
-    FILE* in = fopen(in_path, "rb");
+    FILE* in = ps3_vfs_fopen(in_path, "rb");
     if (!in) return -1;
 
     uint8_t hdr[0x100];

@@ -19,6 +19,7 @@
 #include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
 #include "cellPamf.h"           /* pamf_reader_init_host: a PAMF database is a reader */
 #include "sail_movie.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "ps3emu/ps3_knob.h"            /* ps3_env_int */
 /* runtime/syscalls/sys_fs.c: the guest -> host path mapping cellFs uses too. */
@@ -430,7 +431,7 @@ static void sail_open_movie(int slot)
         char guest_webm[1024], host_webm[1024];
         snprintf(guest_webm, sizeof guest_webm, "%.*s.webm", (int)(dot - guest_path), guest_path);
         sys_fs_translate_path(guest_webm, host_webm, (int)sizeof host_webm);
-        FILE* probe = fopen(host_webm, "rb");
+        FILE* probe = ps3_vfs_pack_owns(host_webm) ? NULL : ps3_vfs_fopen(host_webm, "rb");   /* (a pack file has no OS path to open) */
         if (probe) {
             fclose(probe);
             m = sail_movie_open_file(host_webm, host, coding);
@@ -943,7 +944,7 @@ static void* sail_read_pamf_header(const char* uri, u32* out_size)
                            ? uri + sizeof scheme - 1 : uri;
     char host[1024];
     sys_fs_translate_path(guest_path, host, (int)sizeof host);
-    FILE* f = fopen(host, "rb");
+    FILE* f = ps3_vfs_fopen(host, "rb");
     if (!f) {
         printf("[cellSail] cannot open %s (host %s)\n", guest_path, host);
         return NULL;

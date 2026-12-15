@@ -5,6 +5,7 @@
  * base, then register every lifted function in the host dispatch table.
  */
 #include "prx_loader.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,7 +146,7 @@ prx_load_result prx_load_module(const prx_module* m, prx_register_fn reg)
 
 uint8_t* prx_image_load_file(const char* path, uint32_t* out_size)
 {
-    FILE* f = fopen(path, "rb");
+    FILE* f = ps3_vfs_fopen(path, "rb");
     if (!f) {
         fprintf(stderr, "[prx] cannot open image '%s'\n", path);
         return NULL;
