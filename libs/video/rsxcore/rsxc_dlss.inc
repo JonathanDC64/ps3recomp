@@ -354,7 +354,7 @@ static int dlss_load(void* dev)
  * NVIDIA's start (the bridge's load and NGX's init: about 2.3 s on the test PC, and RSX_FG=2's Streamline start the
  * same kind) is slow and needs only the device, so a thread begins it as soon as the device exists (dlss_bg_start,
  * from init_d3d12) and it overlaps the game's own start. The render thread never calls into NGX or Streamline while
- * the thread runs (they must not be called from two threads at once, and the thread does the two in a row):
+ * the thread runs (they must not be called from two threads at once, and the thread does the two in a row, DLSS's first):
  * dlss_load says "not yet" (0, nothing marked) and dlss_prewarm asks again at the next batch; the first frame that
  * really runs DLSS (dlss_run) waits for the thread, so the picture is never TAA instead. The thread reads no
  * environment: the folders and options are read here, before it starts. Streamline's part ends in the plain swap
@@ -382,6 +382,16 @@ static DWORD WINAPI dlss_bg_main(LPVOID unused)
 {
     (void)unused;
     LARGE_INTEGER a, b;
+    /* DLSS first: NGX started after Streamline's start (before Streamline has the device) does not find
+     * nvngx_dlss.dll (FeatureInitResult 0xBAD00004, "feature not found"), and DLSS chosen with DLSS frame generation
+     * was TAA at every start (issue #979). In this order both run, as when DLSS is on before frame generation is
+     * switched on in the menu. */
+    if (s_bg.dl) {
+        QueryPerformanceCounter(&a);
+        s_bg.dl_res = dlss_load_work(s_bg.dev);
+        QueryPerformanceCounter(&b);
+        s_bg.dl_ms = bg_ms(a, b);
+    }
 #if defined(RC_FG_D3D12)
     if (s_bg.sl) {
         QueryPerformanceCounter(&a);
@@ -390,12 +400,6 @@ static DWORD WINAPI dlss_bg_main(LPVOID unused)
         s_bg.sl_ms = bg_ms(a, b);
     }
 #endif
-    if (s_bg.dl) {
-        QueryPerformanceCounter(&a);
-        s_bg.dl_res = dlss_load_work(s_bg.dev);
-        QueryPerformanceCounter(&b);
-        s_bg.dl_ms = bg_ms(a, b);
-    }
     return 0;
 }
 
