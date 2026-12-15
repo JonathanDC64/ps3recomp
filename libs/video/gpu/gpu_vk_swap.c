@@ -925,13 +925,65 @@ static int surface_again(gpu_vk_device* dd, gpu_vk_swap* s)
     return -1;
 }
 
+#if defined(__ANDROID__)
+/* Step AW: the game's first swap chain on a window Android has not given (yet). SDL's window has no ANativeWindow from
+ * Android's surfaceDestroyed to the next surfaceCreated: an app started while the screen still turns (after a settings
+ * page held upright) or sent to the background. A swap chain made then fails, and the start falls back to the legacy
+ * renderer, which fails the same way ("Vulkan failed to start: ... (swap chain)"). This waits until SDL holds a
+ * window again (Android's Java thread sets it), at most ANDROID_WINDOW_WAIT_MS, which is only there so that a window
+ * that never comes still ends in the start's error. 1 once there. */
+#define ANDROID_WINDOW_WAIT_MS 10000u
+static int android_window_wait(void* window)
+{
+    const Uint64 t0 = SDL_GetTicks();
+    int said = 0;
+    while (!android_window_of(window)) {
+        if (!said++) printf("[VK] Android has not given the window its surface yet: the swap chain waits for it\n");
+        if (SDL_GetTicks() - t0 >= ANDROID_WINDOW_WAIT_MS) {
+            printf("[VK] Android gave the window no surface in %u ms: no swap chain\n", ANDROID_WINDOW_WAIT_MS);
+            return 0;
+        }
+        SDL_Delay(5);
+    }
+    if (said) printf("[VK] the window's surface came after %llu ms\n", (unsigned long long)(SDL_GetTicks() - t0));
+    return 1;
+}
+
+/* The first surface (step AW): on Android's window once it has one. A surface that cannot be made says why (SDL's
+ * reason, and whether Android's window was there); when the window went away meanwhile, made again on the next one,
+ * a few times at most. A window that is there and still takes no surface is not tried again. */
+static VkSurfaceKHR android_surface_make(gpu_vk_device* dd, void* window)
+{
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        if (!android_window_wait(window)) return VK_NULL_HANDLE;
+        void* const was = android_window_of(window);
+        SDL_ClearError();
+        const VkSurfaceKHR surface = surface_make(dd, window);
+        if (surface) {
+            if (attempt > 1) printf("[VK] the window's surface made at try %d\n", attempt);
+            return surface;
+        }
+        void* const now = android_window_of(window);
+        printf("[VK] the window's surface could not be made (try %d): %s; Android's window %s\n", attempt,
+               *SDL_GetError() ? SDL_GetError() : "the queue cannot present to it",
+               now == was ? "is the same" : now ? "is a new one" : "went away");
+        if (now == was) break;   /* (the same window: trying again gives the same) */
+    }
+    return VK_NULL_HANDLE;
+}
+#endif
+
 gpu_swapchain gpu_vk_swap_create(gpu_device* d, const gpu_swapchain_desc* desc)
 {
     gpu_vk_device* const dd = GPU_VK_DEV(d);
     gpu_swapchain r = {0};
     const VkFormat vkfmt = vkfmt_of(desc->format);
     if (!dd->has_surface || !desc->window || !vkfmt) return r;
+#if defined(__ANDROID__)
+    const VkSurfaceKHR surface = android_surface_make(dd, desc->window);
+#else
     const VkSurfaceKHR surface = surface_make(dd, desc->window);
+#endif
     if (!surface) return r;
     gpu_vk_lock(&dd->lock);
     r.id = gpu_vk_slot_alloc(&dd->swap_slots);
@@ -955,7 +1007,18 @@ gpu_swapchain gpu_vk_swap_create(gpu_device* d, const gpu_swapchain_desc* desc)
     s->colour_space = desc->colour_space;
     s->cs = cs_of(desc->colour_space);
     s->current = -1;
-    if (chain_make(dd, s) < 0) {   /* (step VW: a minimized window's has its images once it is shown) */
+    int made = chain_make(dd, s);
+#if defined(__ANDROID__)
+    /* (step AW) The surface lost while the swap chain was made: Android took the window away meanwhile. A new surface
+     * on the window Android gives back, as surface_again does for a running game; a few times at most. */
+    for (int again = 0; made < 0 && s->surface_lost && again < 3; again++) {
+        printf("[VK] the window's surface was lost while its swap chain was made: made again on Android's next window\n");
+        if (!android_window_wait(s->window)) break;
+        made = surface_again(dd, s);
+    }
+    if (made < 0) printf("[VK] the swap chain could not be made (the surface %s)\n", s->surface_lost ? "lost" : "there");
+#endif
+    if (made < 0) {   /* (step VW: a minimized window's has its images once it is shown) */
         gpu_vk_swap_destroy(d, r);
         r.id = 0;
     }
