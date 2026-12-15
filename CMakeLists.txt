@@ -693,6 +693,11 @@ if(PS3RECOMP_BUILD_TESTS)
     target_include_directories(test_vfs_any_case PRIVATE include)
     add_test(NAME vfs_any_case COMMAND test_vfs_any_case)
     set_tests_properties(vfs_any_case PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    # The game pack read in place (vfs_pack.c): the test includes the source and writes a small pack.
+    add_executable(test_vfs_pack libs/filesystem/tests/test_vfs_pack.c)
+    target_include_directories(test_vfs_pack PRIVATE include)
+    add_test(NAME vfs_pack COMMAND test_vfs_pack)
+    set_tests_properties(vfs_pack PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     # Controller slots must survive SDL device changes and non-gamepad devices, by instance ID (pad_sdl3_slots.h).
     add_executable(test_pad_sdl3_slots libs/input/tests/test_pad_sdl3_slots.c)
     target_include_directories(test_pad_sdl3_slots PRIVATE libs/input)

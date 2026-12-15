@@ -37,6 +37,7 @@
  * +3 sampling-frequency code (1 = 48 kHz), +4 b6-7 bit-length code (1 = 16).
  */
 #include "sail_movie.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 
 #include <cstdlib>
 
@@ -1178,7 +1179,7 @@ void demux(SailMovie* m)
 
 extern "C" SailMovie* sail_movie_open(const char* host_path, int coding)
 {
-    FILE* f = fopen(host_path, "rb");
+    FILE* f = ps3_vfs_fopen(host_path, "rb");
     if (!f) return nullptr;
     SailMovie* m = new SailMovie();
     m->f = f;
@@ -1203,7 +1204,7 @@ extern "C" SailMovie* sail_movie_open_file(const char* host_path, const char* or
     m->coding = coding;
     /* The title sees the original's sizes: its picture size and sound layout (1280x720 with stereo sound when the
      * original can't be read) */
-    FILE* o = original_path ? fopen(original_path, "rb") : nullptr;
+    FILE* o = original_path ? ps3_vfs_fopen(original_path, "rb") : nullptr;
     m->f = o;
     const bool orig = o && read_header(m);
     if (o) fclose(o);

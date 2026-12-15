@@ -10,7 +10,8 @@
  *     indirect-call dispatch.
  *
  * Build (link the lifted output as C++):
- *   g++ -std=c++17 -O2 -I <lift_out> test_loader.cpp ../ppu_loader.cpp \
+ *   g++ -std=c++17 -O2 -I <lift_out> -I ../../../include test_loader.cpp ../ppu_loader.cpp \
+ *       ../../../libs/filesystem/vfs_pack.c \
  *       <lift_out>/ppu_recomp.c -x c++ -o test_loader.exe
  * Run:
  *   ./test_loader.exe "<path to EBOOT.elf>"

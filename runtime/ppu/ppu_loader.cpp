@@ -22,6 +22,7 @@
  * have to be visible from here rather than 160 lines further down. */
 #include <stdint.h>
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3895,7 +3896,7 @@ static uint64_t be64(const uint8_t* p) { return ((uint64_t)be32(p) << 32) | be32
 
 extern "C" uint32_t ppu_load_elf(const char* path)
 {
-    FILE* f = fopen(path, "rb");
+    FILE* f = ps3_vfs_fopen(path, "rb");
     if (!f) { fprintf(stderr, "[ppu] cannot open %s\n", path); return 0; }
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);

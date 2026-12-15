@@ -5,6 +5,7 @@
  */
 
 #include "cellGame.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32 (guest mem) */
 #include "ps3emu/guest_call.h"              /* g_ps3_guest_caller (funcStat dispatch) */
 #include <stdio.h>
@@ -242,7 +243,7 @@ void cellGame_set_content_path(const char* path)
 static int sfo_read_string(const char* sfo_path, const char* key,
                            char* out, int out_size)
 {
-    FILE* fp = fopen(sfo_path, "rb");
+    FILE* fp = ps3_vfs_fopen(sfo_path, "rb");
     if (!fp) return -1;
     fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
     if (sz < 0x14 || sz > (1 << 20)) { fclose(fp); return -1; }

@@ -110,6 +110,8 @@ typedef struct sys_fs_dir_info {
     int              first_read;
 #else
     DIR*   dp;
+    struct ps3_vfs_dir* pk;   /* a folder of the game pack (ps3emu/vfs_pack.h), else dp */
+    int    pk_dots;           /* its "." and ".." given so far */
 #endif
 
 } sys_fs_dir_info;

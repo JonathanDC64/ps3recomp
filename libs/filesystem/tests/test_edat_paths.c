@@ -13,6 +13,7 @@
  */
 #include "../edat.c"
 #include "../edat_decrypt.c"
+#include "vfs_pack_stub.h"   /* (no game pack in this test) */
 
 #include <time.h>
 #ifdef _WIN32

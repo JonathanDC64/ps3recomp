@@ -12,6 +12,7 @@
 
 #include <stdlib.h>   /* calloc, free */
 #include "ps3emu/ps3_knob.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 #include "ps3emu/nid.h"   /* ps3_compute_nid (static inline) */
 #include "lv2_syscall_table.h"
 #include "sys_ppu_thread.h"
@@ -2276,7 +2277,7 @@ static int64_t sys_spu_image_open_handler(ppu_context* ctx)
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
 
-    FILE* f = fopen(host_path, "rb");
+    FILE* f = ps3_vfs_fopen(host_path, "rb");
     if (!f) {
         fprintf(stderr, "[SPU] image_open img=0x%08X path='%s' (host: %s) — open failed\n",
                 img_ea, ps3_path, host_path);

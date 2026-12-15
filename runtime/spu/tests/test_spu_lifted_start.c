@@ -98,6 +98,7 @@ static void guard_fault(int sig)
  * linked so the test can call the static syscall handlers directly and read
  * the group and thread tables to check what they did. */
 #include "../../syscalls/lv2_register.c"
+#include "../../../libs/filesystem/tests/vfs_pack_stub.h"   /* (no game pack in this test) */
 #include "../spu_helpers.h"
 void spu_wrch(spu_context*, uint32_t, u128);
 void spu_overlay_register_region(uint32_t, uint32_t, int);

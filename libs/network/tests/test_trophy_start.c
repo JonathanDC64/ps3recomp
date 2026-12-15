@@ -3,6 +3,7 @@
  */
 #include "../sceNpTrophy.c"
 #include "../np_trophy_set.c"
+#include "../../filesystem/tests/vfs_pack_stub.h"   /* (no game pack in this test) */
 #include <assert.h>
 uint8_t* vm_base;
 uint32_t ppu_vm_size;

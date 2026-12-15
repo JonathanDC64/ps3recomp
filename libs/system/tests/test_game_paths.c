@@ -1,6 +1,7 @@
 /* clang -std=gnu17 -I include libs/system/tests/test_game_paths.c
  * -Wl,-dead_strip -o /tmp/test_game_paths && /tmp/test_game_paths */
 #include "../cellGame.c"
+#include "../../filesystem/tests/vfs_pack_stub.h"   /* (no game pack in this test) */
 #include <assert.h>
 #include <unistd.h>
 uint8_t* vm_base;

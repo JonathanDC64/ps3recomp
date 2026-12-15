@@ -12,6 +12,7 @@
  * Build (PS3RECOMP_DIR = ps3recomp checkout, FLOW = flOw checkout):
  *   clang++ -std=c++17 -O1 \
  *     $PS3RECOMP_DIR/runtime/prx/prx_loader.c \
+ *     $PS3RECOMP_DIR/libs/filesystem/vfs_pack.c -I$PS3RECOMP_DIR/include \
  *     $FLOW/prx/libsre_ns/ppu_recomp.c \
  *     $PS3RECOMP_DIR/runtime/prx/tests/test_prx_loader.cpp \
  *     -I$PS3RECOMP_DIR/runtime/prx -I$FLOW/prx/libsre_ns \

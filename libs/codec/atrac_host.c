@@ -17,6 +17,7 @@
 #define _POSIX_C_SOURCE 200809L   /* fseeko, ftello and off_t in a strict ISO C build */
 #endif
 #include "atrac_host.h"
+#include "ps3emu/vfs_pack.h"   /* the game folder may be a pack */
 
 #ifdef PS3RECOMP_FFMPEG_RUNTIME
 #include "ffmpeg_runtime.h"
@@ -253,7 +254,7 @@ static FILE* open_utf8(const char* path)
     if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof wide / sizeof wide[0])) <= 0) return NULL;
     return _wfopen(wide, L"rb");
 #else
-    return fopen(path, "rb");
+    return ps3_vfs_fopen(path, "rb");
 #endif
 }
 
